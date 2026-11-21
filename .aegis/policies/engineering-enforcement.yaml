@@ -1,0 +1,61 @@
+version: 1
+policy_id: aegis.engineering_enforcement
+default_mode: observe
+scope_policy:
+  legacy_code: observe
+  new_or_changed_code: warn
+  critical_security_or_data_integrity_rule: require_explicit_review_before_blocking
+modes: [observe, warn, block_new, enforce]
+gates:
+  local:
+    purpose: fast_feedback
+    checks: [format, focused_lint, focused_tests]
+  pre_commit:
+    purpose: prevent_accidental_bad_commits
+    checks: [secret_scan, staged_diff_review]
+  pull_request:
+    purpose: deterministic_quality_and_architecture_verification
+    checks: [build, relevant_tests, static_analysis, architecture_tests, contract_checks]
+  release:
+    purpose: production_readiness
+    checks: [release_tests, security_review, migration_review, compatibility_review, recovery_readiness]
+rule_requirements:
+  required_fields:
+    - rule_id
+    - rationale
+    - scope
+    - enforcement_mode
+    - verification_method
+    - owner
+    - baseline_or_exception_policy
+    - review_date
+result_states: [PASS, FAIL, SKIP, BLOCKED, UNKNOWN]
+rules:
+  - id: QUALITY-NEW-CODE
+    mode: warn
+    scope: new_or_changed_code
+    verification_method: project_quality_pipeline
+  - id: ARCH-DEPENDENCY-CYCLES
+    mode: observe
+    scope: declared_business_modules
+    verification_method: architecture_fitness_function
+  - id: ARCH-BOUNDARIES
+    mode: observe
+    scope: declared_business_modules
+    verification_method: architecture_fitness_function
+  - id: DATA-OWNERSHIP
+    mode: observe
+    scope: declared_persistent_domain_entities
+    verification_method: architecture_review_and_tests
+  - id: API-COMPATIBILITY
+    mode: observe
+    scope: public_api_contracts
+    verification_method: schema_diff_and_contract_tests
+  - id: DB-MIGRATION-SAFETY
+    mode: observe
+    scope: schema_and_data_migrations
+    verification_method: migration_review_and_integration_tests
+notes:
+  - This policy does not install tools or define project commands.
+  - Promote rules only after a verified baseline and false-positive review.
+  - Do not make the whole legacy repository fail because of pre-existing violations.

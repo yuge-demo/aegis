@@ -1,0 +1,447 @@
+# AEGIS Engineering Quality Governance — Unified Rule Registry
+# Version: 0.2.0-draft | Status: pilot | Mode: observe
+#
+# 本文件是 AEGIS 全仓治理规则统一索引。规则正文位于各 definition_ref
+# 指向的权威源文件，本文件不重复正文。Layer 1 规则在此完整列出。
+
+version: "0.2.0-draft"
+status: pilot
+mode: observe
+layers:
+  layer_0:
+    description: External standards referenced, not owned by AEGIS
+    sources:
+      - iso_25010_2023: "ISO/IEC 25010:2023 (Quality Model)"
+      - iso_12207_2026: "ISO/IEC/IEEE 12207:2026 (SW Life Cycle Processes, Ed.2)"
+      - iso_24748_1_2024: "ISO/IEC/IEEE 24748-1:2024 (Life Cycle Mgmt Guidelines)"
+      - owasp_samm_v2_1: "OWASP SAMM v2.1"
+      - openssf_scorecard: "OpenSSF Best Practices Scorecard"
+      - google_eng_practices: "Google Engineering Practices"
+      - arc42: "arc42 Architecture Documentation"
+  layer_1:
+    description: AEGIS Core — normative rules with authoritative source files
+    source_files:
+      eq_standard: standards/engineering-quality-standard.md
+      arch_rules: policies/architecture-rules.yaml
+      uer_rules: standards/universal-engineering-rules.md
+      risk_policy: policies/risk-tiering.yaml
+      lifecycle: governance/lifecycle-model.md
+  layer_2:
+    description: Project-specific — must trace to Layer 1 or Layer 0
+    source_files:
+      - architecture/module-map.md
+      - architecture/dependency-map.md
+      - assessments/architecture/exceptions.md
+      - assessments/technical-debt.md
+      - governance/profiles/java-spring/profile.yaml
+      - governance/profiles/vue-typescript/profile.yaml
+
+rules:
+  # ==================== EQ Series (16 rules) ====================
+  - rule_id: EQ-01
+    name: Requirement and Behavior Clarity
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [intake]
+    enforcement: [agent-semantic]
+    definition_ref: standards/engineering-quality-standard.md#eq-01
+    evidence_requirement: "Acceptance criteria captured before implementation begins"
+    exception_policy: "Material ambiguity surfaced to product owner; no self-resolution"
+
+  - rule_id: EQ-02
+    name: Responsibility and Cohesion
+    normative_level: MUST
+    severity: medium
+    lifecycle_stages: [discovery, design, implementation, in-progress-review]
+    enforcement: [agent-semantic]
+    definition_ref: standards/engineering-quality-standard.md#eq-02
+    evidence_requirement: "Primary responsibility stated; independent change reasons identified if split recommended"
+    exception_policy: "Multiple responsibilities allowed when they change for the same reason"
+
+  - rule_id: EQ-03
+    name: Dependency Direction and Boundaries
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [discovery, design]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/engineering-quality-standard.md#eq-03
+    evidence_requirement: "Dependency graph check against module-map; cycles flagged"
+    exception_policy: "Cross-module mapper access must be registered per ARCH-002/003"
+
+  - rule_id: EQ-04
+    name: Abstraction Must Earn Its Place
+    normative_level: MUST
+    severity: medium
+    lifecycle_stages: [design, implementation, in-progress-review]
+    enforcement: [agent-semantic]
+    definition_ref: standards/engineering-quality-standard.md#eq-04
+    evidence_requirement: "Each new abstraction must name the real capability it provides"
+    exception_policy: "Pass-through wrappers for external API isolation allowed with rationale"
+
+  - rule_id: EQ-05
+    name: Business Rules Have One Authoritative Owner
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [discovery, design]
+    enforcement: [agent-semantic]
+    definition_ref: standards/engineering-quality-standard.md#eq-05
+    evidence_requirement: "No duplicate business invariant, validation, or status transition across layers"
+    exception_policy: "Duplication for performance caching allowed if authoritative source documented"
+
+  - rule_id: EQ-06
+    name: Change Scope and Blast Radius
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [discovery, design, implementation]
+    enforcement: [agent-semantic]
+    definition_ref: standards/engineering-quality-standard.md#eq-06
+    evidence_requirement: |
+      For any change: list affected consumers and assets.
+      For deletion/relocation: grep output of all text references.
+      For mass deletion (GT 20 files or GT 1000 lines effective deletion,
+      excluding generated/formatting/blank/comment-only changes):
+      full-suite regression baseline.
+    exception_policy: "Mass deletion exception requires per-file justification of zero references"
+
+  - rule_id: EQ-07
+    name: Complexity Is a Signal, Not a Numeric Law
+    normative_level: SHOULD
+    severity: low
+    lifecycle_stages: [in-progress-review, review]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/engineering-quality-standard.md#eq-07
+    evidence_requirement: "For files GT 800 LOC or functions GT 100 LOC: cohesion explanation or extraction plan"
+    exception_policy: "LOC thresholds are review triggers, not blocks; exclude generated/test-fixture/data files"
+
+  - rule_id: EQ-08
+    name: Error and State Handling
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [implementation, in-progress-review]
+    enforcement: [agent-semantic]
+    definition_ref: standards/engineering-quality-standard.md#eq-08
+    evidence_requirement: |
+      Three-tier classification for every error path:
+      Tier 1 (dangerous degradation): ERROR log + halt/rollback/rethrow.
+      Tier 2 (safe but invisible): WARN log with exception type and fallback action.
+      Tier 3 (normal default): DEBUG log optional.
+      Silent Tier 2 recovery is a violation.
+    exception_policy: "Tier 3 parse-or-null utilities in documented contracts exempt from mandatory logging"
+
+  - rule_id: EQ-09
+    name: Testability and Behavioral Evidence
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [verification]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/engineering-quality-standard.md#eq-09
+    evidence_requirement: "Executed test counts, failures, skips, blocked prerequisites; not just exit code"
+    exception_policy: "Zero discovered tests when tests were expected is FAIL, not SKIP"
+
+  - rule_id: EQ-10
+    name: Compatibility and Evolution
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [design, review]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/engineering-quality-standard.md#eq-10
+    evidence_requirement: |
+      Assess consumers before breaking changes to: public APIs, persisted data,
+      events, configuration, external integrations, AND engineering assets
+      (DDL scripts, view definitions, test fixtures, deployment scripts).
+    exception_policy: "Deliberate DDL removal requires documented compensating control"
+
+  - rule_id: EQ-11
+    name: Security and Trust Boundaries
+    normative_level: MUST
+    severity: critical
+    lifecycle_stages: [design, implementation, verification]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/engineering-quality-standard.md#eq-11
+    evidence_requirement: "Negative tests for security-sensitive changes; gitleaks clean on staged files"
+    exception_policy: "No exception for security boundary bypass without human approval"
+
+  - rule_id: EQ-12
+    name: Maintainability and Local Quality Trend
+    normative_level: SHOULD
+    severity: low
+    lifecycle_stages: [review]
+    enforcement: [agent-semantic]
+    definition_ref: standards/engineering-quality-standard.md#eq-12
+    evidence_requirement: "Before/after comparison of responsibilities, complexity, coupling, testability"
+    exception_policy: "Reasonable complexity growth allowed when justified by business value"
+
+  - rule_id: EQ-13
+    name: Refactoring Preserves Behavior
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [implementation, verification]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/engineering-quality-standard.md#eq-13
+    evidence_requirement: "Baseline established before refactoring; regression tests pass; incremental changes"
+    exception_policy: "Broad rewrites require explicit plan and evidence; no rewrite-by-default"
+
+  - rule_id: EQ-14
+    name: Evidence-Based Completion
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [verification, review, delivery]
+    enforcement: [agent-semantic, automated-check, evidence-recording]
+    definition_ref: standards/engineering-quality-standard.md#eq-14
+    evidence_requirement: "Final diff review; exact check commands and outcomes; PASS requires execution evidence"
+    exception_policy: "SKIP, BLOCKED, UNKNOWN are not PASS; no claiming enforcement without actual tool execution"
+
+  - rule_id: EQ-15
+    name: Exceptions Are Explicit and Bounded
+    normative_level: MUST
+    severity: medium
+    lifecycle_stages: [review]
+    enforcement: [agent-semantic, human-approval]
+    definition_ref: standards/engineering-quality-standard.md#eq-15
+    evidence_requirement: "Exception registered with scope, rationale, risk, compensating control, owner, review_date"
+    exception_policy: "Existing exceptions do not authorize new violations; critical exceptions escalate"
+
+  - rule_id: EQ-16
+    name: Technical Debt Lifecycle Management
+    normative_level: SHOULD
+    severity: low
+    lifecycle_stages: [review]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/engineering-quality-standard.md#eq-16
+    evidence_requirement: |
+      Debt registry entries include: unique ID, scope, rationale, compensating
+      control, owner, revisit condition. Recording is SHOULD; format of
+      recorded entries is MUST. Overdue items flagged by T2 CI.
+    exception_policy: "Debt recording is voluntary; unrecorded debt is invisible debt (operational risk)"
+
+  # ==================== ARCH Series (3 rules) ====================
+  - rule_id: ARCH-001
+    name: No Circular Business Module Dependencies
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [discovery, design]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: policies/architecture-rules.yaml#ARCH-001
+    evidence_requirement: "Architecture fitness function validates no cycles"
+    exception_policy: "Documented cycles with bounded scope and review date may be registered"
+
+  - rule_id: ARCH-002
+    name: Cross-Module Public Interface Only
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [discovery, design, implementation]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: policies/architecture-rules.yaml#ARCH-002
+    evidence_requirement: "Cross-module calls use public Service interfaces; direct Mapper access registered as exception"
+    exception_policy: "Existing direct Mapper access registered in exceptions.md"
+
+  - rule_id: ARCH-003
+    name: Respect Data Ownership
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [discovery, design, implementation]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: policies/architecture-rules.yaml#ARCH-003
+    evidence_requirement: "Table writes go through owner module; cross-module reads via public interface or registered"
+    exception_policy: "Read-only cross-module access registered in exceptions.md per ARCH-003"
+
+  # ==================== UER Series (16 rules, from 1.6.1 universal-engineering-rules.md) ====================
+  # Names, levels, and severities verified against the authoritative source text (2026-11-18).
+
+  - rule_id: UER-01
+    name: Understand Before Changing
+    normative_level: MUST
+    severity: medium
+    lifecycle_stages: [intake, discovery]
+    enforcement: [agent-semantic]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Acceptance criteria, constraints, and out-of-scope recorded; implementation inspected before editing"
+    exception_policy: "Do not invent project facts or commands; record unknowns honestly"
+
+  - rule_id: UER-02
+    name: Preserve Behavior Unless Change Is Intended
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [implementation, verification]
+    enforcement: [agent-semantic]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Expected behavior stated before changing; regression test added for bug fixes"
+    exception_policy: "Avoid unrelated cleanup in the same change"
+
+  - rule_id: UER-03
+    name: Smallest Complete Change
+    normative_level: MUST
+    severity: medium
+    lifecycle_stages: [design, implementation]
+    enforcement: [agent-semantic]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Change is the smallest coherent unit that meets acceptance criteria"
+    exception_policy: "Avoid speculative abstractions, unnecessary layers, and broad rewrites"
+
+  - rule_id: UER-04
+    name: Responsibility and Cohesion
+    normative_level: SHOULD
+    severity: medium
+    lifecycle_stages: [design, implementation]
+    enforcement: [agent-semantic]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Each module owns a coherent capability; business invariants have a clear authoritative owner"
+    exception_policy: "Do not move code merely to satisfy line-count rules; shared modules must not be dumping grounds"
+
+  - rule_id: UER-05
+    name: Dependencies and Boundaries
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [discovery, design]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Dependencies are explicit, intentional, directed toward stable contracts; no circular deps"
+    exception_policy: "Cross-module interaction uses declared public interfaces or approved integration contracts"
+
+  - rule_id: UER-06
+    name: Duplication and Abstraction
+    normative_level: SHOULD
+    severity: medium
+    lifecycle_stages: [design, in-progress-review]
+    enforcement: [agent-semantic]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Before extracting or merging: compare business meaning, change reasons, validation, transactions"
+    exception_policy: "Extract only when it represents one stable concept with a clear owner"
+
+  - rule_id: UER-07
+    name: Data Integrity and Transactions
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [design, implementation, verification]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Write ownership defined; schema/constraint changes treated as behavioral; concurrency considered"
+    exception_policy: "Never run destructive production data ops without explicit authorization"
+
+  - rule_id: UER-08
+    name: API and Compatibility
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [design, review]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Public APIs/events/messages treated as contracts; consumers assessed before breaking changes"
+    exception_policy: "Breaking changes require migration/deprecation strategy and relevant contract tests"
+
+  - rule_id: UER-09
+    name: Errors, Retries and Resilience
+    normative_level: SHOULD
+    severity: medium
+    lifecycle_stages: [implementation]
+    enforcement: [agent-semantic]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Business vs infrastructure failures distinguished; retries safe and idempotent"
+    exception_policy: "Avoid swallowing exceptions or returning fake success"
+
+  - rule_id: UER-10
+    name: Security and Privacy by Design
+    normative_level: MUST
+    severity: critical
+    lifecycle_stages: [design, implementation, verification]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Auth/authz enforced at trust boundaries; input treated as untrusted; no secrets logged"
+    exception_policy: "No weakening security controls to make a test pass"
+
+  - rule_id: UER-11
+    name: Test the Behavior and the Boundary
+    normative_level: MUST
+    severity: medium
+    lifecycle_stages: [verification]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Tests prove observable behavior; regression test fails for defect it prevents; coverage is signal"
+    exception_policy: "Report tests not run, skipped, or blocked honestly"
+
+  - rule_id: UER-12
+    name: Operability and Observability
+    normative_level: SHOULD
+    severity: low
+    lifecycle_stages: [implementation, review]
+    enforcement: [agent-semantic]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Structured logs, metrics, traces for important operations; measurable quality scenarios"
+    exception_policy: "Avoid logging secrets and sensitive payloads"
+
+  - rule_id: UER-13
+    name: Dependencies and Supply Chain
+    normative_level: SHOULD
+    severity: low
+    lifecycle_stages: [design, review]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Supported, pinned dependencies; license/provenance/vulnerability reviewed"
+    exception_policy: "Vulnerability match is not proof of reachability; do not upgrade blindly"
+
+  - rule_id: UER-14
+    name: Refactoring and Technical Debt
+    normative_level: SHOULD
+    severity: low
+    lifecycle_stages: [implementation, review]
+    enforcement: [agent-semantic]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Baseline before refactoring; incremental changes; debt recorded with evidence and owner"
+    exception_policy: "Prioritize debt by risk and change cost, not aesthetic preference"
+
+  - rule_id: UER-15
+    name: Evidence-Based Completion
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [verification, review, delivery]
+    enforcement: [agent-semantic, evidence-recording]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Task-scoped diff reviewed; exact check results reported; PASS requires executed successful check"
+    exception_policy: "SKIP, BLOCKED, UNKNOWN are not PASS; do not claim work that did not occur"
+
+  - rule_id: UER-16
+    name: Continuous Architecture Health
+    normative_level: SHOULD
+    severity: low
+    lifecycle_stages: [review]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/universal-engineering-rules.md
+    evidence_requirement: "Architecture violations, cycles, complexity, debt tracked against dated baseline"
+    exception_policy: "Metrics trigger investigation, not replacement of semantic review; stop when acceptance met"
+
+  # ==================== Policy Rules ====================
+  - rule_id: RISK-TIER
+    name: Risk-Based Execution Depth
+    normative_level: MUST
+    severity: high
+    lifecycle_stages: [intake]
+    enforcement: [agent-semantic]
+    definition_ref: policies/risk-tiering.yaml
+    evidence_requirement: "Risk classification recorded before execution begins"
+    exception_policy: "Risk classification overridable by explicit user instruction"
+
+  - rule_id: LIFECYCLE
+    name: Development Lifecycle Governance
+    normative_level: MUST
+    severity: medium
+    lifecycle_stages: [all]
+    enforcement: [agent-semantic]
+    definition_ref: governance/lifecycle-model.md
+    evidence_requirement: "Stage completion evidence per lifecycle model; lightweight path for low-risk changes"
+    exception_policy: "Trivial changes may skip formal stage recording"
+
+# ==================== Conflict Resolution ====================
+conflict_resolution:
+  safety_override: |
+    Rules with severity: critical that protect safety, data integrity,
+    or security ALWAYS take precedence over non-critical rules,
+    regardless of scope.
+  scope_precedence: "Narrower scope wins. Identical scope: newer version wins."
+  recording: "All conflicts recorded in this registry with resolution rationale."
+
+# ==================== Rule Lifecycle States ====================
+rule_states: [defined, executed, verified, enforced]
+state_transition: |
+  defined -> executed (first real application) -> verified (evidence in
+  three or more changes) -> enforced (violation blocks delivery, with
+  exception process). No rule may be set to enforced without a documented
+  observe period and baseline assessment.

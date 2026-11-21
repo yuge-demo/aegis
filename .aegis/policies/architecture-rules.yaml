@@ -1,0 +1,32 @@
+version: 1
+policy_id: project.architecture
+mode: observe
+modules: []
+rules:
+  - id: ARCH-001
+    name: no-circular-business-module-dependencies
+    mode: observe
+    scope: declared_modules
+    verification_method: architecture_test
+    rationale: TBD
+  # S02 收尾整改（2026-11-17 用户拍板决策5）：补齐正式定义，语义与 exceptions.md/ADR-001 一致。
+  # 此前 1.6.1 升级删除旧规则集后，exceptions.md 引用的 ARCH-002/003 成悬空引用。
+  - id: ARCH-002
+    name: cross-module-public-interface-only
+    mode: observe
+    scope: declared_modules
+    verification_method: architecture_test
+    rationale: 跨模块访问须走被调方公共 service 接口（如 purchase → contract.SysContractAuditLogService），
+      不得直查他模块 mapper 或绕过 owner 接口写表；存量直查登记于 assessments/architecture/exceptions.md，
+      例外仅覆盖存量、不构成新增直插依据。
+  - id: ARCH-003
+    name: respect-data-ownership
+    mode: observe
+    scope: declared_modules
+    verification_method: architecture_test
+    rationale: 表数据所有权归拥有模块（module-map.md owns_data 列）；他模块读须经 owner 公共接口或登记
+      只读例外；新增跨模块写路径须走 owner 公共接口且形成材料性约束时创建 ADR（如 ADR-001 的
+      sys_contract_audit_log PUR_ 前缀域隔离）。
+exceptions: []
+notes:
+  - Do not define module boundaries until verified against source and project requirements.

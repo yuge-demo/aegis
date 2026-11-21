@@ -1,0 +1,112 @@
+# Java / Spring Technology Profile
+# AEGIS Engineering Quality Governance v0.2
+# This profile translates technology-neutral EQ/ARCH rules into Java/Spring-specific practices.
+# It does NOT contain RuoYi-specific package names or business assumptions.
+
+profile:
+  name: java-spring
+  version: "0.2.0-draft"
+  language: Java 17+
+  frameworks: [Spring Boot 3.x, MyBatis 3.x, JUnit 5]
+  build_tool: Maven 3.9+ (Gradle 8+ compatible)
+  min_tool_versions:
+    jdk: "17"
+    maven: "3.9"
+    surefire: "3.2"
+    archunit: "1.2"
+    checkstyle: "10.12"
+    gitleaks: "8.18"
+
+# ------ Architecture Rule Enforcement (ARCH-001/002/003) ------
+archunit:
+  description: >
+    ArchUnit rules for ARCH-001 (no cycles), ARCH-002 (public interface only),
+    ARCH-003 (respect data ownership). The template below uses placeholder
+    package names — projects must replace them with their actual base package.
+  template: archunit-rules.template.java
+
+# ------ Complexity Signals (EQ-07) ------
+checkstyle:
+  description: >
+    Checkstyle configuration for EQ-07 complexity signals. These are review
+    triggers, not hard blocks. Exclude generated code, test fixtures, and
+    data files from LOC thresholds.
+  rules:
+    # Method length — review signal (not block)
+    MethodLength:
+      max: 100
+      severity: warning
+      comment: "EQ-07: functions GT 100 LOC -> inspect branching and responsibility"
+    # File length — review signal (not block)
+    FileLength:
+      max: 800
+      severity: warning
+      comment: "EQ-07: files GT 800 LOC -> explain why cohesive or propose extraction"
+    # Nesting depth — review signal (not block)
+    NestedForDepth:
+      max: 4
+      severity: warning
+    NestedIfDepth:
+      max: 4
+      severity: warning
+    # Parameter count — review signal
+    ParameterNumber:
+      max: 7
+      severity: warning
+    # Exclusions
+    suppression_filter: |
+      Exclude *Test.java, *Tests.java (test code).
+      Exclude **/generated/** (generated code).
+      Exclude **/domain/** (data classes — large auto-generated domain objects
+        with negligible logic; project teams may adjust coverage).
+
+# ------ Test Discovery Verification (EQ-09) ------
+surefire:
+  description: >
+    Maven Surefire configuration for EQ-09 test discovery verification.
+    failIfNoSpecifiedTests=true prevents 0-match pseudo-green (S01 recorded trap).
+  configuration:
+    failIfNoSpecifiedTests: true
+    comment: "EQ-09: BUILD SUCCESS with 0 tests is NOT a pass"
+
+# ------ Secret Detection (EQ-11) ------
+gitleaks:
+  description: >
+    Gitleaks configuration for pre-commit and CI secret scanning (EQ-11).
+    Use --redact in CI to prevent secret leakage in reports.
+  pre_commit: "gitleaks protect --staged --redact"
+  ci_full: "gitleaks detect --source . --redact --no-banner --report-format json"
+
+# ------ Error Handling (EQ-08) ------
+error_handling:
+  description: >
+    EQ-08 three-tier classification for Java exception handling patterns.
+  tier_1_dangerous:
+    pattern: "catch block that swallows and continues without rethrow/rollback"
+    log_level: ERROR
+    action: "rethrow, rollback transaction, or halt with diagnostic message"
+  tier_2_safe_invisible:
+    pattern: "catch block with safe fallback value but no log statement"
+    log_level: WARN
+    action: "add log.warn() with exception type and fallback action"
+  tier_3_normal_default:
+    pattern: "parse-or-null utility with documented null contract"
+    log_level: DEBUG (optional)
+    action: "no mandatory logging beyond existing diagnostic context"
+  examples:
+    tier_1: "catch (DataAccessException e) { return false; } — swallows DB failure"
+    tier_2: "catch (NumberFormatException ignore) { seq = 1; } — safe fallback, invisible"
+    tier_3: "catch (NumberFormatException e) { return null; } — caller handles null"
+
+# ------ Dependency Injection Convention ------
+di_convention:
+  description: >
+    Spring dependency injection conventions. Not a rule — project-level
+    guidance derived from EQ-03 (explicit dependencies) and EQ-04 (no
+    pass-through wrappers).
+  prefer: "constructor injection over @Autowired field injection (where feasible)"
+  avoid: "injecting the ApplicationContext to manually fetch beans at runtime"
+  note: "@Autowired field injection is acceptable where the pattern is already
+    established and constructor migration would be a broad mechanical
+    refactor without behavioral improvement (EQ-13). New code should prefer
+    constructor injection where feasible."

@@ -1,0 +1,33 @@
+# baseline.yaml — AEGIS Project Baseline
+#
+# This file records the current state of your project for incremental governance.
+# Initial generation: python3 .aegis/scripts/baseline-check.py init
+#
+# Mode:
+#   observe  - Checkers run, findings are informational (no blocks)
+#   review   - REVIEW gate blocks commits, BLOCK gate blocks commits
+#   enforce  - Full enforcement, all gates active
+
+mode: observe
+version: 1.0.0
+project: <PROJECT_NAME>
+initialized: <YYYY-MM-DD>
+initial_commit: <GIT_HASH>
+
+sections:
+  architecture:
+    source: arch-check.py
+    findings_count: 0
+    compliant_modules: []
+    registered_exceptions: []
+  mapper_xml:
+    source: mapper-check.py
+    findings_count: 0
+    xml_files_scanned: 0
+    errors: 0
+    warnings: 0
+  code_health:
+    source: health-check.py
+    findings_count: 0
+    java_files_scanned: 0
+    vue_files_scanned: 0

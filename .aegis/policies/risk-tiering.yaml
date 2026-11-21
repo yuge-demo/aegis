@@ -1,0 +1,105 @@
+version: 1
+policy_id: aegis.risk_tiering
+purpose: Select proportional planning, verification and authorization depth for engineering tasks.
+tiers:
+  low:
+    intent: Local, reversible changes with limited blast radius.
+    examples: typo, isolated UI style, local bug fix, small internal refactor.
+    required:
+      - inspect_relevant_code
+      - focused_verification
+      - task_diff_review
+    planning: lightweight
+    architecture_review: only_if_boundary_impact_found
+    user_interruption: only_if_blocked_or_ambiguous
+  medium:
+    intent: Multiple components or behavior changes with bounded impact and practical rollback.
+    examples: new feature within one module, internal API change with known consumers, dependency minor update.
+    required:
+      - explicit_acceptance
+      - impact_analysis
+      - relevant_tests
+      - compatibility_review_when_applicable
+      - post_change_documentation_review
+    planning: concise
+    architecture_review: required_when_module_contract_or_data_ownership_changes
+    user_interruption: only_for_material_unknowns_or_scope_decisions
+  high:
+    intent: Broad blast radius, security/data integrity, significant compatibility or difficult recovery risk.
+    examples:
+      - authentication_or_authorization_change
+      - database_constraint_or_transaction_semantics_change
+      - public_api_breaking_change
+      - cross_module_architecture_change
+      - major_dependency_or_runtime_upgrade
+      - broad_refactor_of_critical_paths
+      - production_release_with_migration
+    required:
+      - explicit_scope_and_acceptance
+      - architecture_and_security_or_data_impact_review
+      - alternatives_and_reversibility_analysis
+      - targeted_regression_and_negative_tests
+      - post_change_documentation_review
+      - explicit_residual_risk_report
+    planning: structured
+    architecture_review: required
+    user_interruption: before_irreversible_or_external_side_effects; otherwise_continue_preparation
+  critical:
+    intent: Potential irreversible harm, destructive production action, broad privilege/security impact or material legal/financial exposure.
+    examples:
+      - destructive_production_data_operation
+      - production_deployment_or_migration_without_recovery
+      - credential_or_key_rotation_affecting_live_systems
+      - disabling_security_controls
+      - broad permission expansion
+      - irreversible external action
+    required:
+      - structured_plan
+      - threat_and_data_integrity_review
+      - recovery_or_compensation_plan
+      - independent_verification
+      - explicit_authorization_before_execution
+      - post_action_evidence_and_audit_record
+    planning: structured_with_checkpoints
+    architecture_review: required
+    user_interruption: explicit_authorization_required_before_execution
+
+classification:
+  rules:
+    - Evaluate impact, likelihood, blast_radius, reversibility, exposure, data_sensitivity and uncertainty.
+    - Use the highest applicable tier when a hard trigger is present.
+    - Do not lower risk because implementation is small if its consequence is severe.
+    - If evidence is insufficient, state uncertainty and use the safer tier for consequential actions.
+    - Risk tier governs process depth, not whether the agent can prepare code or analysis.
+    - Low and medium work should proceed autonomously when requirements are clear.
+    - High-risk preparation may proceed; pause only at an authorization boundary or a decision that materially changes scope.
+    - Critical actions require explicit authorization before execution.
+
+hard_triggers:
+  critical:
+    - destructive_production_data_change
+    - irreversible_production_action
+    - disabling_security_control
+    - broad_live_privilege_change
+    - irreversible_external_side_effect
+  high:
+    - authentication_or_authorization_semantics
+    - data_integrity_or_transaction_invariant
+    - public_contract_breaking_change
+    - cross_module_boundary_change
+    - major_runtime_or_dependency_upgrade
+    - sensitive_data_processing_change
+
+risk_dimensions:
+  impact: [low, moderate, high, critical]
+  likelihood: [unlikely, possible, likely]
+  blast_radius: [local, module, system, multi_system]
+  reversibility: [easy, planned, difficult, irreversible]
+  exposure: [internal, authenticated, public, production]
+  data_sensitivity: [public, internal, confidential, regulated]
+  uncertainty: [low, moderate, high]
+
+notes:
+  - No numeric score is required; avoid false precision.
+  - User approval is not required for every high-risk code edit. It is required at irreversible/external execution boundaries or unresolved product decisions.
+  - Tool execution permissions and approval rules remain owned by the Agent Runtime.

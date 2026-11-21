@@ -1,0 +1,20 @@
+version: 1
+policy_id: aegis.documentation_evolution
+review:
+  trigger: after_each_non_trivial_completed_development_task
+  timing: after_implementation_and_relevant_verification_before_final_commit
+  mandatory_review: true
+  mandatory_document_edit: false
+  skip_for: [pure_formatting, typo_or_copy_only_change, isolated_ui_styling, trivial_local_fix]
+  completion_report:
+    required: true
+    fields: [documentation_review, documentation_impact, documents_updated, documents_checked_but_unchanged, evidence, repository_revision, unresolved_inconsistencies]
+authoritative_mapping:
+  project_intent: .aegis/PROJECT.md
+  module_ownership: .aegis/architecture/module-map.md
+  observed_dependencies: .aegis/architecture/dependency-map.md
+  architecture_intent: .aegis/architecture/arc42/
+  decision_rationale: .aegis/architecture/adr/
+  project_commands: .aegis/project-contract.yaml
+  security_findings: .aegis/security/assessments/
+  technical_debt: .aegis/assessments/technical-debt/

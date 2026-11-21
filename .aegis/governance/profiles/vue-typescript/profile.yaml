@@ -1,0 +1,111 @@
+# Vue / TypeScript Technology Profile
+# AEGIS Engineering Quality Governance v0.2
+# This profile translates technology-neutral EQ rules into Vue/TS-specific practices.
+# It does NOT contain RuoYi-specific component names or business assumptions.
+
+profile:
+  name: vue-typescript
+  version: "0.2.0-draft"
+  language: TypeScript 5.x
+  frameworks: [Vue 3, Vite 6.x, Pinia]
+  test_framework: Vitest
+  min_tool_versions:
+    node: "20"
+    npm: "10"
+    vite: "6"
+    eslint: "9"
+    vitest: "2"
+
+# ------ Complexity Signals (EQ-07) ------
+eslint:
+  description: >
+    ESLint configuration for EQ-07 complexity signals. These are review
+    triggers, not hard blocks. LOC thresholds apply to .vue <script> blocks
+    and standalone .ts/.js files. Exclude generated code and test fixtures.
+  rules:
+    # File length — review signal (not block)
+    max-lines:
+      max: 800
+      severity: warn
+      skipBlankLines: true
+      skipComments: true
+      comment: "EQ-07: Vue SFC files GT 800 LOC -> inspect responsibility and change reasons"
+    # Function length — review signal (not block)
+    max-lines-per-function:
+      max: 100
+      severity: warn
+      skipBlankLines: true
+      skipComments: true
+      comment: "EQ-07: functions GT 100 LOC -> inspect branching and responsibility"
+    # Complexity — review signal (not block)
+    complexity:
+      max: 15
+      severity: warn
+      comment: "EQ-07: cyclomatic complexity GT 15 -> inspect control flow"
+    # Nesting depth — review signal
+    max-depth:
+      max: 4
+      severity: warn
+    # Parameter count
+    max-params:
+      max: 5
+      severity: warn
+    # Exclusions
+    overrides:
+      - files: ["*.test.ts", "*.spec.ts", "*.test.js", "*.spec.js"]
+        rules:
+          max-lines: "off"
+          max-lines-per-function: "off"
+
+# ------ Component Cohesion (EQ-02) ------
+component_cohesion:
+  description: >
+    EQ-02 guidance for Vue component responsibility assessment.
+    A single .vue file should represent one coherent UI concern.
+    Multiple independent change reasons in one file triggers review.
+  signals:
+    - "Template contains two or more independently rendered dialog/modal sections"
+    - "Script setup imports more than 8 different API modules"
+    - "Component handles both list query and complex multi-step form editing"
+    - "Pinia store is mutated directly from template (bypasses actions)"
+  extraction_guidance: >
+    Extract a sub-component when: (1) the extracted piece has an independent
+    change reason, (2) it has clear props/emits boundary, and (3) it can be
+    tested or reviewed independently. Do NOT extract sub-components purely
+    to reduce file LOC — a 400-line component with one responsibility is
+    better than three 130-line components connected by complex prop drilling.
+
+# ------ State Management (EQ-05) ------
+pinia_convention:
+  description: >
+    EQ-05 guidance: business rules (validation, status transitions, data
+    ownership checks) must have one authoritative owner. In Vue, this means
+    these rules live in the Pinia store (single owner) or in a dedicated
+    composable, not duplicated across page components.
+  prefer:
+    - "Business validation rules in Pinia actions or dedicated validators"
+    - "Status transition logic (can-edit/can-delete/can-submit) in one composable"
+  avoid:
+    - "Copying the same validation logic across multiple page components"
+    - "Hardcoding business rule values (status codes, role IDs) in templates"
+
+# ------ API Layer Boundaries (EQ-03) ------
+api_layer:
+  description: >
+    EQ-03 guidance: the API layer (src/api/) is a boundary between the
+    frontend and the backend. It should contain request/response type
+    definitions and HTTP call wrappers. Business orchestration logic
+    (chaining calls, transforming responses for multiple consumers)
+    belongs in composables or Pinia stores, not in the API layer.
+  signals:
+    - "API file GT 200 LOC: inspect for embedded business orchestration"
+    - "API file imports Pinia stores: boundary violation (API should not know state)"
+    - "API file contains data transformation functions used by only one consumer"
+
+# ------ Test Discovery (EQ-09) ------
+vitest:
+  description: >
+    Vitest configuration for EQ-09: verify test discovery, not just exit code.
+  configuration:
+    passWithNoTests: false
+    comment: "EQ-09: exit 0 with 0 tests is NOT a pass"

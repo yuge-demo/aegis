@@ -1,0 +1,31 @@
+version: 1
+policy_id: project.quality_gates
+mode: project_specific
+commands:
+  build: mvn -f RuoYi-Vue/pom.xml -DskipTests package
+  test: mvn -f RuoYi-Vue/pom.xml test
+  frontend_smoke: npm run test:asset-selectors   # blocked：scripts/asset-selector-smoke.js 缺失，恢复前非有效门禁
+  secret_scan: gitleaks protect --staged
+  lint: TBD
+  typecheck: TBD
+  architecture_check: TBD
+profiles:
+  low:
+    required: [focused_verification, diff_review]
+  medium:
+    required: [relevant_tests, relevant_static_checks, diff_review]
+  high:
+    required: [regression_tests, architecture_review, security_review_when_relevant, independent_review, recovery_review_when_relevant]
+notes:
+  - Commands must be verified from project manifests/CI and execution.
+  - A documented gate is not active until integrated and tested.
+  - Do not invent commands.
+  - A check is not passing until it was actually executed.
+  - A policy is not a hard gate until a hook, script, CI or tool enforces it.
+execution_notes:
+  - 2026-11-15 源码归档静态评估：命令由 owner 本地核实，归档分析环境未执行。
+  - Maven test 需配置数据库；单测绿不是生产验收口径，真实验收=起服务 API 冒烟。
+  - 归档无前端 package.json，frontend_smoke 不可从该归档复现。
+  - frontend_smoke 当前阻塞：根 package.json 有 test:asset-selectors 但 scripts/asset-selector-smoke.js 不在磁盘且未跟踪（MODULE_NOT_FOUND）；恢复脚本前不是有效门禁。
+  - 架构保持 observe；存量跨模块 import/环登记例外前不全局阻断。
+  - 归档无 .git，hook 无法装入该快照；本仓经 core.hooksPath=scripts/hooks 安装并实测。

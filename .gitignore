@@ -1,0 +1,18 @@
+# AEGIS — artifacts generated at runtime
+.aegis/state/
+.aegis/assessments/architecture/*.json
+.aegis/assessments/architecture/*.yaml
+!templates/project/baseline.yaml.template
+
+# Project-specific (consumers populate these)
+.aegis/assessments/
+.aegis/architecture/
+.aegis/project-contract.yaml
+.aegis/project-context/
+
+# OS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc

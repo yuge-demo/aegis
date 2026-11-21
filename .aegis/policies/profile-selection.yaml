@@ -1,0 +1,9 @@
+version: 1
+policy_id: aegis.profile_selection
+rules:
+  - Select profiles only from detected/confirmed project technology.
+  - A project may select multiple profiles for distinct components.
+  - Do not load every profile into every task.
+  - A profile is guidance and tool compatibility metadata, not an instruction to install every tool.
+  - Verify versions and commands against the actual repository before activation.
+  - Project-specific commands and enforcement modes belong in the project instance.

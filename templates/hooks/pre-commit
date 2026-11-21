@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# AEGIS pre-commit: 生成物/敏感/上传文件守卫 + gitleaks(--redact) + 后端聚焦编译。
+# 安装：bash scripts/hooks/install.sh。逃生口：AEGIS_SKIP_COMPILE=1 跳过编译。
+set -uo pipefail
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT" || exit 1
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -z "$staged" ] && exit 0
+
+# 受限 PATH 兜底（IDE 内置 git 常见）：gitleaks/mvn 在 brew 前缀，openjdk@17 为 keg-only 不链接，
+# npm/node 在本机 ~/.local/bin（P1 前端构建门禁需要）
+for _p in /opt/homebrew/bin /usr/local/bin "${HOME:-/Users/lianyu_1}/.local/bin"; do
+  [ -d "$_p" ] || continue
+  case ":$PATH:" in *":$_p:"*) ;; *) PATH="$_p:$PATH";; esac
+done
+export PATH
+[ -d /opt/homebrew/opt/openjdk@17 ] && export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"
+
+# 1) 守卫并集：构建产物 ∪ 本地密钥/日志/上传业务文件
+bad=$(printf '%s\n' "$staged" | grep -E '(^|/)(target|dist|node_modules)/|\.(class|jar|log)$|(^|/)\.DS_Store$|subagent\.log$|tmp_captcha\.png$|(^|/)\.env\.local$|(^|/)\.env\.[^/]+\.local$|(^|/)logs/|(^|/)uploadPath/|D:/ruoyi/uploadPath/' || true)
+if [ -n "$bad" ]; then
+  echo "✗ 暂存区含生成物/本地密钥/上传业务文件，不应提交：" >&2
+  printf '%s\n' "$bad" >&2
+  echo "  请 git restore --staged <file> 移除后再提交。" >&2
+  exit 1
+fi
+
+# 2) 密钥扫描（必需；--redact 防止把密钥值打印到终端）
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "✗ 未找到 gitleaks，拒绝提交（brew install gitleaks 后重试）。" >&2
+  exit 1
+fi
+if ! gitleaks protect --staged --no-banner --redact; then
+  echo "✗ gitleaks 检出疑似密钥，提交被拦。" >&2
+  exit 1
+fi
+
+# 3) 后端聚焦编译：仅当 java/pom/mapper-xml 暂存（reactor -pl -am，较快）
+if printf '%s\n' "$staged" | grep -Eq '(^|/)(pom\.xml|src/main/java/|src/main/resources/.*\.xml$)'; then
+  if [ "${AEGIS_SKIP_COMPILE:-0}" != "1" ]; then
+    echo "→ 检测到后端变更，执行 mvn -q -pl ruoyi-admin -am -DskipTests compile ..." >&2
+    if [ -f "RuoYi-Vue/pom.xml" ]; then
+      (cd RuoYi-Vue && mvn -q -pl ruoyi-admin -am -DskipTests compile) || { echo "✗ 后端编译失败，提交被拦（AEGIS_SKIP_COMPILE=1 可临时跳过）。" >&2; exit 1; }
+    elif [ -f "pom.xml" ]; then
+      mvn -q -pl ruoyi-admin -am -DskipTests compile || { echo "✗ 后端编译失败，提交被拦。" >&2; exit 1; }
+    else
+      echo "✗ 找不到 Maven reactor POM。" >&2; exit 1
+    fi
+  fi
+fi
+
+# 前端生产构建门禁（AEGIS P1，2026-11-17）：staged 含 RuoYi-Vue3/ 前端变更（源码/依赖清单/锁文件/
+# 构建配置——目录前缀全匹配，dist 等生成物已被上方黑名单拦截不会进入暂存区）时执行真实生产构建。
+# 环境缺失（npm 不可用 / node_modules 缺失）明确报错拒绝提交，不静默跳过；AEGIS_SKIP_FRONTEND_BUILD=1
+# 为运维逃生阀（与后端 AEGIS_SKIP_COMPILE 同款语义）。
+if printf '%s\n' "$staged" | grep -q '^RuoYi-Vue3/'; then
+  if [ "${AEGIS_SKIP_FRONTEND_BUILD:-0}" != "1" ]; then
+    echo "→ 检测到前端变更，执行生产构建 npm --prefix RuoYi-Vue3 run build:prod ..." >&2
+    if ! command -v npm >/dev/null 2>&1; then
+      echo "✗ 未找到 npm，前端构建门禁无法执行，拒绝提交（安装/修复 Node.js 与 npm 后重试；确需跳过用 AEGIS_SKIP_FRONTEND_BUILD=1）。" >&2
+      exit 1
+    fi
+    if [ ! -d "RuoYi-Vue3/node_modules" ]; then
+      echo "✗ RuoYi-Vue3/node_modules 缺失，前端构建门禁无法执行，拒绝提交（先在 RuoYi-Vue3 执行 npm install；确需跳过用 AEGIS_SKIP_FRONTEND_BUILD=1）。" >&2
+      exit 1
+    fi
+    if ! (cd RuoYi-Vue3 && npm run build:prod); then
+      echo "✗ 前端生产构建失败，提交被拦（修复构建错误后重试）。" >&2
+      exit 1
+    fi
+  fi
+fi
+# 4) AEGIS Phase 5 架构门控（P6-A 接入）：运行架构检测 + 基线差异，REVIEW 不阻断、BLOCK 阻断。
+#    AEGIS_SKIP_GATE=1 逃生阀（记录 SKIPPED 状态，不静默跳过）。
+GATE_SCRIPT=".aegis/scripts/gate-check.py"
+if [ "${AEGIS_SKIP_GATE:-0}" != "1" ]; then
+  if [ -f "$GATE_SCRIPT" ]; then
+    echo "→ 运行 AEGIS 架构门控 ..." >&2
+    GATE_OUTPUT=$(python3 "$GATE_SCRIPT" pre-commit 2>&1)
+    GATE_EXIT=$?
+    GATE_RESULT=$(echo "$GATE_OUTPUT" | grep "OVERALL:" | awk '{print $2}')
+    
+    if [ "$GATE_RESULT" = "BLOCK" ]; then
+      echo "✗ AEGIS 架构门控: BLOCK — 提交被拦截。" >&2
+      echo "$GATE_OUTPUT" >&2
+      exit 1
+    elif [ "$GATE_RESULT" = "BLOCKED" ] || [ "$GATE_RESULT" = "UNKNOWN" ]; then
+      echo "⚠ AEGIS 架构门控: $GATE_RESULT — 检查器不可用/未知状态，保守策略：拦截提交。" >&2
+      echo "$GATE_OUTPUT" >&2
+      exit 1
+    elif [ "$GATE_RESULT" = "REVIEW" ]; then
+      echo "⚠ AEGIS 架构门控: REVIEW — 记录但允许提交（新增违规/复杂度增长）。" >&2
+      echo "$GATE_OUTPUT" | grep -E "✓|✗|⚠" >&2
+    else
+      echo "✓ AEGIS 架构门控: $GATE_RESULT" >&2
+    fi
+  else
+    echo "⚠ AEGIS 架构门控脚本未找到 ($GATE_SCRIPT)，跳过。" >&2
+  fi
+fi
+
+exit 0

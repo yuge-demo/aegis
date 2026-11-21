@@ -1,0 +1,26 @@
+# Module Map — <PROJECT_NAME>
+#
+# Maps every module to its responsibility and key packages.
+# Used by arch-check.py for cross-module dependency validation (ARCH-002/003).
+#
+# Format: | Module | Responsibility | Source Root | Key Packages |
+
+| Module | Responsibility | Source Root | Key Packages |
+|--------|---------------|-------------|-------------|
+| <module-1> | <primary responsibility> | <src/main/java/com/example/> | <package.names> |
+| <module-2> | <primary responsibility> | <src/main/java/com/example/> | <package.names> |
+
+<!-- Add modules above this line -->
+
+---
+
+## Cross-Module Dependency Rules
+
+Intentional cross-module reads should be registered in `exceptions.md`.
+Accidental cross-module reads will be flagged as REVIEW or BLOCK by arch-check.py.
+
+### Registered Cross-Module Reads
+
+| From Module | To Module | Access Pattern | Exception ID |
+|-------------|-----------|---------------|-------------|
+| <!-- e.g. contract --> | <!-- e.g. asset --> | <!-- AssetDingApprovalMapper --> | <!-- EXC-001 --> |

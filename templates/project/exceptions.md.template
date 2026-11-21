@@ -1,0 +1,15 @@
+# exceptions.md — AEGIS Architecture Exception Registry
+#
+# Register known architecture issues here with status, owner, and target date.
+# Exceptions registered here will not trigger CHECKER blocks for that specific instance.
+#
+# Status values: acknowledged | planned | in_progress | resolved | closed
+
+| ID | Rule | Source Module | Target Module | Description | Status | Owner | Target Date |
+|----|------|--------------|---------------|-------------|--------|-------|-------------|
+| EXC-001 | ARCH-002 | <source> | <target> | <brief description> | acknowledged | <@owner> | <YYYY-QN> |
+
+# Template row:
+# | EXC-NNN | ARCH-XXX | module.name | module.name | Short description | acknowledged | @github_user | 2026-Q1 |
+#
+# Add rows below this line:

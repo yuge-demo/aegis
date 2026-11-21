@@ -1,0 +1,18 @@
+version: 1
+policy_id: aegis.evidence
+evidence_classes:
+  - user_confirmed
+  - source_observed
+  - test_verified
+  - tool_reported
+  - inferred
+  - assumed
+  - unknown
+result_states: [PASS, FAIL, SKIP, BLOCKED, UNKNOWN]
+rules:
+  - PASS requires an executed check with successful result.
+  - FAIL requires an executed check with a failing result.
+  - SKIP requires a reason and applicability decision.
+  - BLOCKED requires the blocker and missing prerequisite.
+  - UNKNOWN means evidence is unavailable or inconclusive.
+  - SKIP, BLOCKED and UNKNOWN must never be reported as PASS.
