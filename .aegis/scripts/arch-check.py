@@ -1,182 +1,300 @@
 #!/usr/bin/env python3
-"""
-AEGIS v0.2 Phase 2.1 — Architecture Dependency Checker (Hardened)
-Observe mode. All 7 injection forms + exception matching + cycle investigation.
+"""AEGIS v1.1 P2-A — Project-aware Architecture Checker.
 
-Changes from Phase 2.0:
-- Constructor injection (with/without @Autowired, multi-param, Lombok @RequiredArgsConstructor)
-- Setter injection (@Autowired/@Resource on setters)
-- Structured exception matching (normalized keys)
-- Dependency type classification (INJECTION vs IMPORT vs XML_SQL)
-- Cycle depth investigation (real injection vs import-only)
+Replaces the v1.0.0 zichan-hardcoded scanner with a config-driven one:
+
+* Modules, package prefixes, allowed directions, public services, table
+  ownership and the exception registry all come from the unified P1 config
+  model (core.loader.load_config). This script never parses a second,
+  private project configuration.
+* Maven structure (single module, multi-module, multi-level aggregators)
+  is discovered from pom.xml as STRUCTURAL EVIDENCE ONLY; an aggregator is
+  never a business module. Gradle/Python scanners can later be added beside
+  discover_maven() without touching the adjudication pipeline.
+* Real dependencies come from source scanning (imports + the seven
+  injection forms preserved verbatim from v1.0.0), each with file:line
+  evidence. allowed_dependencies only expresses permitted direction and
+  never generates dependency edges.
+* Zero-scan protection: missing config/modules/source roots, empty sources
+  or unmappable packages return BLOCKED/UNKNOWN, never PASS.
+
+Consumer contracts preserved (both consumers are frozen in P2-A):
+* gate-check.py     — exit code + stdout markers NEW_VIOLATION / WRITE.
+* baseline-check.py — phase2.1-scan.json summary.{total_findings,
+  new_violations, existing_exceptions, compliant, import_cycles,
+  injection_cycles} and findings[].{rule, classification, source_module,
+  target_module, file, target_type, status}; file paths are project-root
+  relative (baseline hash_file joins them against its cwd).
+
+Exit codes: 0 COMPLETED, 2 BLOCKED, 3 UNKNOWN. BLOCKED/UNKNOWN never write
+the scan artifact, so a stale artifact cannot mask a failed scan.
 """
 
-import os, re, sys, json
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
 from collections import defaultdict
+from datetime import date
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-ROOT = os.getcwd()
-# NOTE: JAVA_SRC_ROOT must be configured per project.
-# Default assumes standard Maven layout: <project>/src/main/java/<base-package>
-JAVA_SRC_ROOT = f"{ROOT}/src/main/java"
-MAPPER_XML_ROOT = f"{ROOT}/src/main/resources/mapper"
+import yaml
 
-# ---- Module / Table / Public Service Definitions ----
-MODULES = {
-    "contract":   ["com.ruoyi.system.domain.contract", "com.ruoyi.system.mapper.contract",
-                   "com.ruoyi.system.service.contract", "com.ruoyi.system.service.impl.contract"],
-    "purchase":   ["com.ruoyi.system.domain.purchase", "com.ruoyi.system.mapper.purchase",
-                   "com.ruoyi.system.service.purchase", "com.ruoyi.system.service.impl.purchase"],
-    "deposit":    ["com.ruoyi.system.domain.deposit",  "com.ruoyi.system.mapper.deposit",
-                   "com.ruoyi.system.service.deposit",  "com.ruoyi.system.service.impl.deposit"],
-    "asset":      ["com.ruoyi.system.domain.asset",   "com.ruoyi.system.mapper.asset",
-                   "com.ruoyi.system.service.asset",   "com.ruoyi.system.service.impl.asset"],
-    "stock":      ["com.ruoyi.system.domain.stock",   "com.ruoyi.system.mapper.stock",
-                   "com.ruoyi.system.service.stock",   "com.ruoyi.system.service.impl.stock"],
-    "budget":     ["com.ruoyi.system.domain.budget",  "com.ruoyi.system.mapper.budget",
-                   "com.ruoyi.system.service.budget",  "com.ruoyi.system.service.impl.budget"],
-    "basic":      ["com.ruoyi.system.domain.basic",   "com.ruoyi.system.mapper.basic",
-                   "com.ruoyi.system.service.basic"],
-}
+# Unified config model (P1). This script lives in <aegis>/.aegis/scripts/,
+# so the core package sits one level up. No second config parser exists here.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core.loader import ConfigResult, load_config  # noqa: E402
+from core.models import Module, ProjectConfig  # noqa: E402
 
-PUBLIC_SERVICES = {
-    "contract": ["IContractMainService", "IContractExecutionReportService",
-                 "IContractReminderRuleService", "IContractDelayService",
-                 "IContractInspectionService", "SysContractAuditLogService",
-                 "IContractDocumentTriggerService"],
-    "purchase": ["IPurchaseOrderService", "IStArrivalAcceptHeadService"],
-    "deposit":  ["IDepositInvoiceReturnService", "IDepositRefundService"],
-    "stock":    ["IStockService"],
-}
+# ---- Execution status / exit codes (EQ-14: BLOCKED/UNKNOWN are not PASS) ----
 
-TABLE_OWNER = {
-    "sys_contract": "contract", "sys_contract_item": "contract",
-    "sys_contract_execution_stage": "contract", "sys_contract_execution_report": "contract",
-    "sys_contract_reminder_rule": "contract", "sys_contract_delay": "contract",
-    "sys_contract_inspection": "contract", "sys_contract_audit_log": "contract",
-    "sys_contract_pending_payment": "contract", "sys_contract_payment_plan": "contract",
-    "st_purchase_order_head": "purchase", "st_arrival_accept_head": "purchase",
-    "st_final_accept_head": "purchase", "st_purchase_receipt_head": "purchase",
-    "st_purchase_return_head": "purchase",
-    "deposit_account": "deposit", "deposit_txn": "deposit",
-    "deposit_invoice_return": "deposit", "deposit_invoice_split": "deposit",
-    "aa_asset_card": "asset", "fa_asset_card": "fixedasset",
-    "st_stock_item": "stock", "st_stock_transfer_in": "stock",
-    "sys_budget": "budget",
-}
+STATUS_COMPLETED = "COMPLETED"
+STATUS_BLOCKED = "BLOCKED"
+STATUS_UNKNOWN = "UNKNOWN"
+EXIT_COMPLETED = 0
+EXIT_BLOCKED = 2
+EXIT_UNKNOWN = 3
 
-# ---- Structured Exception Registry ----
-# Key format: "source_module:target_module:target_class"
-EXCEPTIONS_ARCH002 = {
-    "purchase:contract:ContractMainMapper":
-        "PurchaseContractLinkResolver — contract link resolution needs contract data; historical L1~L3b",
-    "contract:purchase:StPurchaseOrderHeadMapper":
-        "ContractMainServiceImpl — order validations during contract operations; historical",
-    "contract:purchase:StPurchaseReqHeadMapper":
-        "ContractDraftEditSupport + ContractRequirementConsumptionServiceImpl — req-to-contract linking",
-    "contract:purchase:StPurchaseReceiveConfirmHeadMapper":
-        "ContractDocumentTriggerServiceImpl — RECEIPT_CONFIRM report auto-generation",
-    "contract:purchase:StArrivalAcceptHeadMapper":
-        "ContractDocumentTriggerServiceImpl — arrival accept document trigger",
-    "contract:purchase:StFinalAcceptHeadMapper":
-        "ContractDocumentTriggerServiceImpl — final accept document trigger",
-    "contract:purchase:StWarrantyAcceptHeadMapper":
-        "ContractDocumentTriggerServiceImpl — warranty accept document trigger",
-    "contract:asset:AssetDingApprovalMapper":
-        "ContractApprovalSupport — OA/DingTalk approval integration",
-    "contract:asset:AssetOaApprovalLogMapper":
-        "ContractApprovalSupport — OA approval log tracking",
-    "contract:budget:BudProjectHeadMapper":
-        "ContractDraftEditSupport — project budget validation",
-    "purchase:contract:ContractMainMapper":
-        "StWarrantyAcceptHeadServiceImpl — contract data for warranty accept",
-    "purchase:contract:ContractPaymentPlanMapper":
-        "StWarrantyAcceptHeadServiceImpl — payment plan validation for warranty",
-    "contract:basic:SysDictDataMapper":
-        "ContractSupplierStatServiceImpl + ContractChangeRecordServiceImpl — dict lookup",
-}
+DEFAULT_CONFIG_RELPATH = os.path.join(".aegis", "aegis-project.yaml")
+ARTIFACT_RELPATH = os.path.join(
+    ".aegis", "assessments", "architecture", "phase2.1-scan.json")
+
+Classifier = Callable[[str], Optional[str]]
 
 
-def classify_module(pkg):
-    for mod, prefixes in MODULES.items():
-        for prefix in prefixes:
-            if pkg.startswith(prefix):
-                return mod
-    return None
+# ---- Shared helpers ----
+
+def strip_comments(content: str) -> str:
+    """Remove Java comments WITHOUT shifting line numbers (P2-A).
+
+    v1.0.0 deleted block comments outright, which moved every subsequent
+    line; P2-A blanks them with the same number of newlines so file:line
+    evidence stays accurate. The non-comment text seen by the detection
+    regexes is unchanged.
+    """
+    content = re.sub(r'//[^\n]*', '', content)
+
+    def _blank(m: "re.Match[str]") -> str:
+        return '\n' * m.group(0).count('\n')
+
+    return re.sub(r'/\*.*?\*/', _blank, content, flags=re.DOTALL)
 
 
-def resolve_import_type(imports, short_name):
-    """Resolve a short class name to its fully qualified import."""
+def strip_generics(type_name: str) -> str:
+    """List<IOrderService> -> List (preserve v1.0.0)."""
+    return re.sub(r'<.*>', '', type_name).strip()
+
+
+def resolve_import_type(short_name: str, imports: List[str]) -> Optional[str]:
+    """Resolve short type name to FQN via imports (v1.0.0 semantics: None
+    when the type has no matching import)."""
     for imp in imports:
         if imp.endswith("." + short_name) or imp.rsplit(".", 1)[-1] == short_name:
             return imp
     return None
 
 
-def is_mapper_type(type_name):
+def is_mapper_type(type_name: str) -> bool:
+    """Preserve v1.0.0 semantics."""
     return "Mapper" in type_name and type_name.endswith("Mapper")
 
 
-def is_service_interface(type_name):
+def is_service_interface(type_name: str) -> bool:
+    """Preserve v1.0.0 semantics."""
     return type_name.startswith("I") and type_name.endswith("Service")
 
 
-def is_public_service(type_name):
-    for mod, svcs in PUBLIC_SERVICES.items():
-        if type_name in svcs:
-            return mod
-    return None
+def _line_of(content: str, pos: int) -> int:
+    return content.count('\n', 0, pos) + 1
 
 
-def match_exception(source_mod, target_mod, target_type):
-    """Check if a dependency matches a registered ARCH-002 exception."""
-    key = f"{source_mod}:{target_mod}:{target_type}"
-    if key in EXCEPTIONS_ARCH002:
-        return EXCEPTIONS_ARCH002[key]
-    return None
+def _rel(path: Path, root: Path) -> str:
+    """Project-root-relative path with forward slashes (baseline contract)."""
+    return os.path.relpath(str(path), str(root)).replace(os.sep, "/")
 
 
-def strip_comments(content):
-    """Remove Java single-line and block comments."""
-    content = re.sub(r'//[^\n]*', '', content)
-    content = re.sub(r'/\*.*?\*/', '', content, flags=re.DOTALL)
-    return content
+# ---- Maven structure discovery (structural evidence, never authority) ----
+
+_MVN_NS = "{http://maven.apache.org/POM/4.0.0}"
 
 
-def parse_java_file(filepath):
-    """Comprehensive Java injection parsing — all 7+ forms."""
-    if not os.path.exists(filepath):
+def _pom_find(el: ET.Element, tag: str) -> Optional[ET.Element]:
+    found = el.find(_MVN_NS + tag)
+    if found is None:
+        found = el.find(tag)  # tolerate namespace-less poms
+    return found
+
+
+def _pom_text(el: ET.Element, tag: str) -> str:
+    child = _pom_find(el, tag)
+    if child is None or child.text is None:
+        return ""
+    return child.text.strip()
+
+
+def discover_maven(project_root: Path) -> Dict[str, Any]:
+    """Walk the pom.xml aggregator tree (single/multi/multi-level).
+
+    Aggregators (packaging=pom or declaring <modules>) are structure, never
+    business modules. Stdlib ElementTree only: poms are parsed, never
+    executed, and no new dependency is introduced. A pom that cannot be
+    read is reported as structural evidence, not a scan blocker — the
+    unified config remains the authority on module identity.
+    """
+    nodes: Dict[str, Any] = {}
+    if not (project_root / "pom.xml").is_file():
+        return {"present": False, "nodes": nodes}
+    stack = ["."]
+    seen = set()
+    while stack:
+        rel = os.path.normpath(stack.pop())
+        if rel in seen:
+            continue
+        seen.add(rel)
+        pom = project_root / rel / "pom.xml"
+        if not pom.is_file():
+            nodes[rel] = {"artifact_id": "", "packaging": "", "modules": [],
+                          "is_aggregator": False, "parse_error": "pom.xml missing"}
+            continue
+        try:
+            root_el = ET.parse(pom).getroot()
+        except (ET.ParseError, OSError) as exc:
+            nodes[rel] = {"artifact_id": "", "packaging": "", "modules": [],
+                          "is_aggregator": False, "parse_error": str(exc)}
+            continue
+        packaging = _pom_text(root_el, "packaging") or "jar"
+        artifact = _pom_text(root_el, "artifactId")
+        children: List[str] = []
+        mods_el = _pom_find(root_el, "modules")
+        if mods_el is not None:
+            for m in mods_el:
+                txt = (m.text or "").strip()
+                if txt:
+                    children.append(os.path.normpath(os.path.join(rel, txt)))
+        nodes[rel] = {
+            "artifact_id": artifact,
+            "packaging": packaging,
+            "modules": children,
+            "is_aggregator": packaging == "pom" or bool(children),
+            "parse_error": None,
+        }
+        stack.extend(children)
+    return {"present": True, "nodes": nodes}
+
+
+# ---- Module identification guards (config is authoritative) ----
+
+def build_classifier(java_modules: List[Module]) -> Classifier:
+    """Longest package_prefix wins, segment-boundary aware (P2-A fix over
+    v1.0.0 raw startswith, which matched sibling prefixes by accident)."""
+    prefixes = sorted(
+        [(m.package_prefix, m.module_id) for m in java_modules if m.package_prefix],
+        key=lambda t: len(t[0]), reverse=True)
+
+    def classify(pkg_or_fqn: str) -> Optional[str]:
+        for prefix, mid in prefixes:
+            if pkg_or_fqn == prefix or pkg_or_fqn.startswith(prefix + "."):
+                return mid
         return None
-    with open(filepath) as f:
-        raw = f.read()
-    content = strip_comments(raw)
 
-    pkg = ""
-    m = re.search(r'package\s+([\w.]+)\s*;', content)
-    if m:
-        pkg = m.group(1)
+    return classify
 
-    imports = re.findall(r'import\s+([\w.]+)\s*;', content)
-    module = classify_module(pkg)
 
-    injections = []  # list of (type_name, field_or_param_name, injection_form)
+def identify_modules(cfg: ProjectConfig, maven: Dict[str, Any]
+                     ) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]]]:
+    """Return (blocking reasons, structural findings) for module identity."""
+    reasons: List[Dict[str, str]] = []
+    findings: List[Dict[str, Any]] = []
+    java_modules = [m for m in cfg.modules if m.kind == "java"]
+    if not cfg.modules:
+        reasons.append({"code": "NO_MODULES",
+                        "detail": "config declares no modules"})
+    if not java_modules:
+        reasons.append({"code": "NO_JAVA_MODULES",
+                        "detail": "config declares no java module to scan"})
+    covered = set()
+    for m in cfg.modules:
+        rel = _rel(m.module_path, cfg.project_root)
+        covered.add(rel)
+        if not m.module_path.is_dir():
+            reasons.append({"code": "MODULE_PATH_MISSING",
+                            "detail": f"module {m.module_id}: path does not exist: {rel}"})
+            continue
+        if m.kind != "java":
+            continue  # non-java modules are structure-checked only
+        if not m.package_prefix:
+            reasons.append({"code": "PACKAGE_PREFIX_MISSING",
+                            "detail": f"java module {m.module_id}: package_prefix is required"})
+        if not m.source_roots:
+            reasons.append({"code": "NO_SOURCE_ROOTS",
+                            "detail": f"java module {m.module_id}: no source_roots declared"})
+        for sr in m.source_roots:
+            if not sr.is_dir():
+                reasons.append({"code": "SOURCE_ROOT_MISSING",
+                                "detail": f"module {m.module_id}: source root does not exist: "
+                                          f"{_rel(sr, cfg.project_root)}"})
+        if maven["present"]:
+            node = maven["nodes"].get(rel)
+            if node is not None and node["is_aggregator"]:
+                reasons.append({"code": "AGGREGATOR_AS_MODULE",
+                                "detail": f"java module {m.module_id} points at Maven aggregator "
+                                          f"{rel} (packaging={node['packaging']}); aggregators are "
+                                          f"never business modules"})
+            elif node is None:
+                findings.append({"code": "MODULE_OUTSIDE_MAVEN_TREE", "severity": "WARN",
+                                 "detail": f"java module {m.module_id} ({rel}) is not part of the "
+                                           f"discovered Maven tree"})
+    if maven["present"]:
+        for rel, node in sorted(maven["nodes"].items()):
+            if node["parse_error"]:
+                findings.append({"code": "MAVEN_POM_UNREADABLE", "severity": "WARN",
+                                 "detail": f"{rel}/pom.xml: {node['parse_error']}"})
+            elif not node["is_aggregator"] and rel not in covered:
+                findings.append({"code": "UNDECLARED_MAVEN_MODULE", "severity": "INFO",
+                                 "detail": f"Maven leaf {rel} ({node['artifact_id']}) is not "
+                                           f"declared in config; not scanned"})
+    return reasons, findings
 
-    # --- Form 1: @Autowired field injection ---
-    for m in re.finditer(r'@Autowired\s+(?:private|public|protected)\s+(\w[\w<>,\s]*?)\s+(\w+)\s*;', content):
-        injections.append((strip_generics(m.group(1)), m.group(2), "FIELD_AUTOWIRED"))
 
-    # --- Form 2: @Resource field injection ---
-    for m in re.finditer(r'@Resource\s+(?:private|public|protected)\s+(\w[\w<>,\s]*?)\s+(\w+)\s*;', content):
-        injections.append((strip_generics(m.group(1)), m.group(2), "FIELD_RESOURCE"))
+# ---- Java parsing (seven injection forms preserved verbatim) ----
 
-    # --- Form 3 & 4: Constructor injection (with or without @Autowired) ---
-    class_name_from_content = None
-    cm = re.search(r'public\s+class\s+(\w+)', content)
-    if cm:
-        class_name_from_content = cm.group(1)
-    else:
-        class_name_from_content = os.path.basename(filepath).replace('.java', '')
-    ctor_pattern = rf'(@Autowired\s+)?public\s+{class_name_from_content}\s*\(([^)]*)\)'
-    for m in re.finditer(ctor_pattern, content):
+def parse_java_file(filepath: Path, classify: Classifier) -> Dict[str, Any]:
+    """Parse one Java file. Detection regexes are preserved verbatim from
+    v1.0.0; P2-A adds line numbers to every import/injection record."""
+    with open(filepath, encoding="utf-8", errors="replace") as f:
+        content = f.read()
+    clean = strip_comments(content)
+
+    pkg_match = re.search(r'package\s+([\w.]+)\s*;', clean)
+    pkg = pkg_match.group(1) if pkg_match else ""
+    imports = [(m.group(1), _line_of(clean, m.start()))
+               for m in re.finditer(r'import\s+([\w.]+)\s*;', clean)]
+    import_names = [name for name, _ in imports]
+
+    injections: List[Dict[str, Any]] = []
+
+    def _add(type_name: str, field_name: str, form: str, pos: int) -> None:
+        injections.append({"type_name": type_name, "field_name": field_name,
+                           "form": form, "line": _line_of(clean, pos)})
+
+    # 1. @Autowired field injection (v1.0.0 regex verbatim)
+    for m in re.finditer(r'@Autowired\s+(?:private|public|protected)\s+(\w[\w<>,\s]*?)\s+(\w+)\s*;', clean):
+        _add(strip_generics(m.group(1)), m.group(2), "FIELD_AUTOWIRED", m.start())
+
+    # 2. @Resource field injection (v1.0.0 regex verbatim)
+    for m in re.finditer(r'@Resource\s+(?:private|public|protected)\s+(\w[\w<>,\s]*?)\s+(\w+)\s*;', clean):
+        _add(strip_generics(m.group(1)), m.group(2), "FIELD_RESOURCE", m.start())
+
+    # 3 & 4. Constructor injection, with or without @Autowired (v1.0.0 verbatim)
+    class_match = re.search(r'public\s+class\s+(\w+)', clean)
+    class_name = class_match.group(1) if class_match else filepath.stem
+    ctor_pattern = rf'(@Autowired\s+)?public\s+{re.escape(class_name)}\s*\(([^)]*)\)'
+    for m in re.finditer(ctor_pattern, clean):
         params_str = m.group(2)
         for param in params_str.split(','):
             param = param.strip()
@@ -184,465 +302,566 @@ def parse_java_file(filepath):
             if len(parts) >= 2:
                 type_part = strip_generics(parts[-2])
                 name_part = parts[-1]
-                annotation = "CONSTRUCTOR_AUTOWIRED" if m.group(1) else "CONSTRUCTOR"
-                injections.append((type_part, name_part, annotation))
+                form = "CONSTRUCTOR_AUTOWIRED" if m.group(1) else "CONSTRUCTOR"
+                _add(type_part, name_part, form, m.start())
 
-    # --- Form 5 & 6: Setter injection ---
-    for m in re.finditer(r'@(Autowired|Resource)\s+(?:public|protected)\s+void\s+set(\w+)\s*\(\s*(\w[\w<>,\s]*?)\s+(\w+)\s*\)', content):
-        annotation = "SETTER_AUTOWIRED" if m.group(1) == "Autowired" else "SETTER_RESOURCE"
-        injections.append((strip_generics(m.group(3)), m.group(4), annotation))
+    # 5 & 6. Setter injection (v1.0.0 regex verbatim)
+    for m in re.finditer(r'@(Autowired|Resource)\s+(?:public|protected)\s+void\s+set(\w+)\s*\(\s*(\w[\w<>,\s]*?)\s+(\w+)\s*\)', clean):
+        form = "SETTER_AUTOWIRED" if m.group(1) == "Autowired" else "SETTER_RESOURCE"
+        _add(strip_generics(m.group(3)), m.group(4), form, m.start())
 
-    # --- Form 7: Lombok @RequiredArgsConstructor ---
-    if re.search(r'@RequiredArgsConstructor', content):
-        # All private final fields without @Autowired become constructor params
-        for m in re.finditer(r'private\s+final\s+(\w[\w<>,\s]*?)\s+(\w+)\s*;', content):
-            # Skip if field also has @Autowired
-            field_start = content.rfind('@', 0, m.start())
-            if field_start >= 0 and '@Autowired' in content[field_start:m.start()]:
+    # 7. Lombok @RequiredArgsConstructor (v1.0.0 verbatim)
+    if re.search(r'@RequiredArgsConstructor', clean):
+        for m in re.finditer(r'private\s+final\s+(\w[\w<>,\s]*?)\s+(\w+)\s*;', clean):
+            field_start = clean.rfind('@', 0, m.start())
+            if field_start >= 0 and '@Autowired' in clean[field_start:m.start()]:
                 continue
-            injections.append((strip_generics(m.group(1)), m.group(2), "LOMBOK_REQUIRED_ARGS"))
+            _add(strip_generics(m.group(1)), m.group(2), "LOMBOK_REQUIRED_ARGS", m.start())
 
-    # Also detect Mapper usage in method bodies (for METHOD_CALL classification)
-    mapper_calls = re.findall(r'(\w+Mapper)\.(select|insert|update|delete)\w+', content)
+    # Mapper method calls (v1.0.0 regex verbatim; evidence only, ARCH-003 scans XML)
+    mapper_calls = re.findall(r'(\w+Mapper)\.(select|insert|update|delete)\w+', clean)
 
     return {
-        "file": filepath,
+        "file": str(filepath),
         "package": pkg,
-        "module": module,
+        "module": classify(pkg),
         "imports": imports,
+        "import_names": import_names,
         "injections": injections,
+        "class_name": class_name,
         "mapper_calls": mapper_calls,
+        "content": clean,
     }
 
 
-def strip_generics(type_str):
-    """Strip generic parameters from a type string."""
-    return re.sub(r'<.*>', '', type_str).strip()
+def collect_java_files(cfg: ProjectConfig) -> Tuple[List[Path], Dict[str, str]]:
+    """All .java under declared java source roots; directory ownership is
+    the longest containing module_path (nested modules stay distinct)."""
+    java_modules = [m for m in cfg.modules if m.kind == "java"]
+    by_path = sorted(java_modules, key=lambda m: len(str(m.module_path)), reverse=True)
+    files: Dict[str, Path] = {}
+    owner: Dict[str, str] = {}
+    for m in java_modules:
+        for sr in m.source_roots:
+            if not sr.is_dir():
+                continue
+            for p in sorted(sr.rglob("*.java")):
+                if not p.is_file():
+                    continue
+                key = str(p)
+                if key in files:
+                    continue
+                files[key] = p
+                for cand in by_path:
+                    if str(cand.module_path) == str(p.parent) or str(p).startswith(str(cand.module_path) + os.sep):
+                        owner[key] = cand.module_id
+                        break
+    return list(files.values()), owner
 
 
-def build_injection_graph(parsed_files):
-    """Build graph from REAL injections only (not import-level)."""
-    graph = defaultdict(set)
-    edges = []
+# ---- Exception registry (v1.0.0 key semantics, config-driven source) ----
 
-    for pf in parsed_files:
-        if pf is None or pf["module"] is None:
+def load_exceptions(cfg: ProjectConfig
+                    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], List[Dict[str, Any]]]:
+    """Return (entries, blocking reasons, structural findings).
+
+    Registry source: governance.exceptions_path (unified config model).
+    v1.0.0 matching key is preserved: source_module:target_module:target_class
+    (short class name). Optional narrowing: rule / file / operation / expires.
+    """
+    path = cfg.governance.exceptions_path
+    if path is None:
+        return [], [], [{"code": "EXCEPTIONS_NOT_CONFIGURED", "severity": "INFO",
+                         "detail": "governance.exceptions_path is not set; no exceptions loaded"}]
+    if not path.is_file():
+        return [], [], [{"code": "EXCEPTIONS_FILE_MISSING", "severity": "WARN",
+                         "detail": f"exceptions file does not exist: {_rel(path, cfg.project_root)}; "
+                                   f"scanning without registered exceptions"}]
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as exc:
+        return [], [{"code": "EXCEPTIONS_UNREADABLE",
+                     "detail": f"{_rel(path, cfg.project_root)}: {exc}"}], []
+    if not isinstance(raw, dict) or not isinstance(raw.get("exceptions"), list):
+        return [], [{"code": "EXCEPTIONS_INVALID",
+                     "detail": f"{_rel(path, cfg.project_root)}: expected a mapping with an "
+                               f"'exceptions' list"}], []
+    entries: List[Dict[str, Any]] = []
+    for i, e in enumerate(raw["exceptions"]):
+        where = f"{_rel(path, cfg.project_root)}: exceptions[{i}]"
+        if not isinstance(e, dict):
+            return [], [{"code": "EXCEPTIONS_INVALID", "detail": f"{where}: not a mapping"}], []
+        for req in ("source_module", "target_module", "target_class"):
+            if not isinstance(e.get(req), str) or not e[req].strip():
+                return [], [{"code": "EXCEPTIONS_INVALID",
+                             "detail": f"{where}: '{req}' must be a non-empty string"}], []
+        op = e.get("operation")
+        if op is not None and op not in ("READ", "WRITE"):
+            return [], [{"code": "EXCEPTIONS_INVALID",
+                         "detail": f"{where}: operation must be READ or WRITE"}], []
+        expires = e.get("expires")
+        if expires is not None:
+            try:
+                date.fromisoformat(str(expires))
+            except ValueError:
+                return [], [{"code": "EXCEPTIONS_INVALID",
+                             "detail": f"{where}: expires must be an ISO date (YYYY-MM-DD)"}], []
+        entries.append(e)
+    return entries, [], []
+
+
+def match_exception(entries: List[Dict[str, Any]], rule: str, source_module: str,
+                    target_module: str, target_class: str, file_rel: str,
+                    operation: str) -> Optional[Tuple[Dict[str, Any], bool]]:
+    """v1.0.0 key semantics + optional narrowing. Returns (entry, expired)."""
+    for e in entries:
+        if e["source_module"] != source_module:
             continue
-        src = pf["module"]
-        for type_name, field_name, form in pf.get("injections", []):
-            resolved = resolve_import_type(pf["imports"], type_name)
-            if resolved:
-                tgt = classify_module(resolved)
-                if tgt and tgt != src:
-                    graph[src].add(tgt)
-                    edges.append((src, tgt, type_name, form, pf["file"]))
-
-    return graph, edges
-
-
-def build_import_graph(parsed_files):
-    """Build graph from all imports."""
-    graph = defaultdict(set)
-    for pf in parsed_files:
-        if pf is None or pf["module"] is None:
+        if e["target_module"] != target_module:
             continue
-        src = pf["module"]
-        for imp in pf.get("imports") or []:
-            tgt = classify_module(imp)
-            if tgt and tgt != src:
-                graph[src].add(tgt)
-    return graph
+        if e["target_class"] != target_class:
+            continue
+        if e.get("rule") and e["rule"] != rule:
+            continue
+        if e.get("file") and str(e["file"]).replace(os.sep, "/") != file_rel:
+            continue
+        if e.get("operation") and e["operation"] != operation:
+            continue
+        expired = False
+        if e.get("expires"):
+            expired = date.today() > date.fromisoformat(str(e["expires"]))
+        return e, expired
+    return None
 
 
-def detect_cycles(graph):
+# ---- Dependency graphs and cycles (detect_cycles preserved verbatim) ----
+
+def detect_cycles(graph: Dict[str, set]) -> List[List[str]]:
+    """Find all cycles in directed graph using DFS (preserve v1.0.0)."""
     cycles = []
     visited = set()
-    path = []
+    rec_stack = set()
 
-    def dfs(node):
-        if node in path:
-            cycle_start = path.index(node)
-            cycle = path[cycle_start:] + [node]
-            cycles.append(tuple(cycle))
-            return
-        if node in visited:
-            return
+    def dfs(node: str, path: List[str]) -> None:
         visited.add(node)
+        rec_stack.add(node)
         path.append(node)
-        for neighbor in graph.get(node, set()):
-            dfs(neighbor)
+        for neighbor in sorted(graph.get(node, set())):
+            if neighbor not in visited:
+                dfs(neighbor, path)
+            elif neighbor in rec_stack:
+                idx = path.index(neighbor)
+                cycle = path[idx:] + [neighbor]
+                if cycle not in cycles:
+                    cycles.append(cycle)
         path.pop()
+        rec_stack.discard(node)
 
-    for node in sorted(graph.keys()):
-        dfs(node)
-
-    return [list(c) for c in set(cycles)]
-
-
-def scan_all_service_impls():
-    """Scan ALL service/impl subdirectories for cross-module dependencies."""
-    impl_root = f"{ROOT}/service/impl"
-    findings = []
-    all_parsed = []
-
-    for root_dir, dirs, files in os.walk(impl_root):
-        for fname in files:
-            if not fname.endswith(".java"):
-                continue
-            fpath = os.path.join(root_dir, fname)
-            pf = parse_java_file(fpath)
-            if pf is None:
-                continue
-            all_parsed.append(pf)
-
-            source_mod = pf["module"]
-            if source_mod is None:
-                continue
-
-            for type_name, field_name, form in pf.get("injections", []):
-                resolved = resolve_import_type(pf["imports"], type_name)
-                if resolved is None:
-                    continue
-                target_mod = classify_module(resolved)
-                if target_mod is None or target_mod == source_mod:
-                    continue
-
-                # Classification
-                dep_type = "INJECTION_DEPENDENCY"
-                if is_mapper_type(type_name):
-                    exception = match_exception(source_mod, target_mod, type_name)
-                    cls = "EXISTING_EXCEPTION" if exception else "NEW_VIOLATION"
-                    rule = "ARCH-002"
-                    detail = exception or f"direct Mapper access: {source_mod} -> {target_mod}.{type_name}"
-                elif is_service_interface(type_name):
-                    public_mod = is_public_service(type_name)
-                    if public_mod:
-                        cls = "COMPLIANT"
-                        rule = "ARCH-002"
-                        detail = f"public service: {source_mod} -> {public_mod}.{type_name}"
-                    else:
-                        cls = "CROSS_MODULE"
-                        rule = "ARCH-GENERAL"
-                        detail = f"non-public service: {source_mod} -> {target_mod}.{type_name}"
-                else:
-                    cls = "CROSS_MODULE"
-                    rule = "ARCH-GENERAL"
-                    detail = f"cross-module injection: {source_mod} -> {target_mod}.{type_name}"
-
-                findings.append({
-                    "rule": rule,
-                    "source_module": source_mod,
-                    "target_module": target_mod,
-                    "file": fpath.replace(ROOT + "/", ""),
-                    "class": fname.replace(".java", ""),
-                    "target_type": type_name,
-                    "injection_form": form,
-                    "dependency_type": dep_type,
-                    "classification": cls,
-                    "detail": detail,
-                    "confidence": "HIGH" if cls in ("EXISTING_EXCEPTION", "COMPLIANT") else "MEDIUM",
-                    "status": cls,
-                })
-
-    return findings, all_parsed
+    for node in sorted(graph):
+        if node not in visited:
+            dfs(node, [])
+    return cycles
 
 
-def scan_mapper_xmls():
-    findings = []
-    for mod_name in ["contract", "purchase", "deposit", "asset", "stock"]:
-        xml_dir = f"{MAPPER_XML_ROOT}/{mod_name}"
-        if not os.path.exists(xml_dir):
+def _public_service_match(public_services: Tuple[str, ...], short_name: str, fqn: str) -> bool:
+    for entry in public_services:
+        if entry == short_name or entry == fqn or entry.endswith("." + short_name):
+            return True
+    return False
+
+
+def adjudicate_record(rec: Dict[str, Any], cfg: ProjectConfig,
+                      exceptions: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Classify one real cross-module dependency edge (P2-A pipeline)."""
+    src = cfg.module(rec["source_module"])
+    tgt = cfg.module(rec["target_module"])
+    cls = rec["target_class"]
+    fqn = rec["target_fqn"]
+    if is_mapper_type(cls):
+        kind = "mapper"
+    elif cls.endswith("ServiceImpl"):
+        kind = "impl"
+    elif is_service_interface(cls) or cls.endswith("Service"):
+        kind = "service"
+    else:
+        kind = "other"
+    operation = "WRITE" if kind in ("mapper", "impl") else "READ"
+    rule = "ARCH-002"
+    reason = ""
+    exc = match_exception(exceptions, rule, rec["source_module"], rec["target_module"],
+                          cls, rec["file"], operation)
+    if exc is not None:
+        entry, expired = exc
+        classification = "EXPIRED_EXCEPTION" if expired else "EXISTING_EXCEPTION"
+        reason = str(entry.get("reason", "registered exception"))
+        exception_id = entry.get("exception_id")
+    else:
+        exception_id = None
+        allowed = src.allowed_dependencies if src is not None else ()
+        if rec["target_module"] not in allowed:
+            classification = "NEW_VIOLATION"
+            reason = "DISALLOWED_DIRECTION"
+        elif kind in ("mapper", "impl"):
+            classification = "NEW_VIOLATION"
+            reason = "NON_PUBLIC_INTERFACE"
+        elif kind == "service" and tgt is not None and _public_service_match(
+                tgt.public_services, cls, fqn):
+            classification = "COMPLIANT"
+            reason = "PUBLIC_SERVICE"
+        else:
+            classification = "CROSS_MODULE"
+            rule = "ARCH-GENERAL"
+            reason = "ALLOWED_DIRECTION_NON_PUBLIC"
+    finding = {
+        "rule": rule,
+        "source_module": rec["source_module"],
+        "target_module": rec["target_module"],
+        "file": rec["file"],
+        "line": rec["line"],
+        "target_type": cls,
+        "target_class_fqn": fqn,
+        "dependency_type": rec["form"],
+        "operation": operation,
+        "classification": classification,
+        "reason": reason,
+        "status": "NEW" if classification == "NEW_VIOLATION" else "EXISTING",
+        "detail": f"{rec['source_module']} -> {rec['target_module']}.{cls} "
+                  f"({kind}) via {rec['form']} at {rec['file']}:{rec['line']}",
+    }
+    if exception_id:
+        finding["exception_id"] = exception_id
+    return finding
+
+
+def build_dependency_records(parsed_files: List[Dict[str, Any]], owner: Dict[str, str],
+                             cfg: ProjectConfig, classify: Classifier
+                             ) -> Tuple[List[Dict[str, Any]], int]:
+    """Real cross-module edges from source scanning, with file:line evidence.
+    Returns (records, unresolved_injection_count)."""
+    records: List[Dict[str, Any]] = []
+    seen = set()
+    unresolved = 0
+    for pf in parsed_files:
+        src = owner.get(pf["file"]) or pf["module"]
+        if src is None:
             continue
-        for fname in os.listdir(xml_dir):
-            if not fname.endswith(".xml"):
+        file_rel = _rel(Path(pf["file"]), cfg.project_root)
+
+        def _push(fqn: str, form: str, line: int) -> None:
+            tgt_mod = classify(fqn)
+            if tgt_mod is None or tgt_mod == src:
+                return
+            key = (file_rel, line, fqn, form)
+            if key in seen:
+                return
+            seen.add(key)
+            records.append({"source_module": src, "target_module": tgt_mod,
+                            "target_fqn": fqn, "target_class": fqn.rsplit(".", 1)[-1],
+                            "form": form, "file": file_rel, "line": line})
+
+        # import dependencies (real edges, v1.0.0 used them for cycles only;
+        # P2-A adjudicates them with the same pipeline, evidence preserved)
+        for imp, line in pf["imports"]:
+            _push(imp, "IMPORT", line)
+        # injection dependencies (short names resolved via the import table)
+        for inj in pf["injections"]:
+            fqn = resolve_import_type(inj["type_name"], pf["import_names"])
+            if fqn is None or classify(fqn) is None:
+                unresolved += 1
                 continue
-            fpath = os.path.join(xml_dir, fname)
-            with open(fpath) as f:
-                xml = f.read()
-            # Extract namespace
-            ns = re.search(r'namespace="([^"]+)"', xml)
-            namespace = ns.group(1) if ns else "unknown"
-            # Find all table references in INSERT/UPDATE/FROM/JOIN
-            tables = set()
-            for m in re.finditer(r'(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|FROM|JOIN)\s+(\w+)', xml, re.IGNORECASE):
-                tbl = m.group(1).lower()
-                # Skip MyBatis parameter placeholders
-                if not tbl.startswith('#') and not tbl.startswith('$'):
-                    tables.add(tbl)
-            for tbl in tables:
-                owner = TABLE_OWNER.get(tbl)
-                if owner and owner != mod_name:
+            _push(fqn, inj["form"], inj["line"])
+    return records, unresolved
+
+
+# ---- ARCH-003: mapper XML table ownership (v1.0.0 regexes preserved) ----
+
+def scan_mapper_xmls(cfg: ProjectConfig, classify: Classifier,
+                     table_owner: Dict[str, str],
+                     exceptions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    for m in cfg.modules:
+        if m.kind != "java":
+            continue
+        for mr in m.mapper_roots:
+            if not mr.is_dir():
+                continue
+            for xml_file in sorted(mr.rglob("*.xml")):
+                try:
+                    with open(xml_file, encoding="utf-8", errors="replace") as f:
+                        content = f.read()
+                except OSError:
+                    continue
+                file_rel = _rel(xml_file, cfg.project_root)
+                ns_match = re.search(r'namespace="([^"]+)"', content)
+                namespace = ns_match.group(1) if ns_match else ""
+                ns_module = classify(namespace) if namespace else None
+                for tm in re.finditer(r'(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|FROM|JOIN)\s+(\w+)', content):
+                    tbl = tm.group(1).lower()
+                    if tbl.startswith(("#", "$")):
+                        continue
+                    owner = table_owner.get(tbl)
+                    if owner is None or owner == m.module_id:
+                        continue
+                    line = _line_of(content, tm.start())
+                    verb = tm.group(0).split()[0].upper()
+                    operation = "WRITE" if verb in ("INSERT", "UPDATE", "DELETE") else "READ"
+                    exc = match_exception(exceptions, "ARCH-003", m.module_id, owner,
+                                          tbl, file_rel, operation)
+                    if exc is not None:
+                        entry, expired = exc
+                        classification = "EXPIRED_EXCEPTION" if expired else "EXISTING_EXCEPTION"
+                    else:
+                        classification = "EXISTING_UNREGISTERED"
                     findings.append({
                         "rule": "ARCH-003",
-                        "source_module": mod_name,
+                        "source_module": m.module_id,
                         "target_module": owner,
-                        "file": fpath.replace(ROOT + "/../resources/", ""),
+                        "file": file_rel,
+                        "line": line,
                         "table": tbl,
                         "namespace": namespace,
+                        "namespace_module": ns_module,
+                        "target_type": tbl,
                         "dependency_type": "XML_SQL_DEPENDENCY",
-                        "classification": "EXISTING_UNREGISTERED",
-                        "detail": f"mapper {namespace} references {tbl} owned by {owner}",
-                        "status": "EXISTING_UNREGISTERED",
+                        "operation": operation,
+                        "classification": classification,
+                        "status": "EXISTING",
+                        "detail": f"{m.module_id} mapper XML references table '{tbl}' owned by "
+                                  f"{owner} at {file_rel}:{line}",
                     })
-
     return findings
 
 
-# ==== TEST MATRIX ====
+def build_table_owner(cfg: ProjectConfig) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    owner: Dict[str, str] = {}
+    conflicts: Dict[str, List[str]] = defaultdict(list)
+    for m in cfg.modules:
+        for tbl in m.owned_tables:
+            key = tbl.lower()
+            conflicts[key].append(m.module_id)
+    findings: List[Dict[str, Any]] = []
+    for tbl, mods in sorted(conflicts.items()):
+        if len(mods) > 1:
+            findings.append({"code": "TABLE_OWNERSHIP_CONFLICT", "severity": "UNKNOWN",
+                             "detail": f"table '{tbl}' claimed by multiple modules: "
+                                       f"{', '.join(mods)}; excluded from ownership map"})
+        else:
+            owner[tbl] = mods[0]
+    return owner, findings
 
-def test_injection_forms():
-    """Verify all 7 injection forms are detected."""
-    test_file = "/tmp/aegis_test_injection.java"
-    test_code = """
-package com.ruoyi.system.service.impl.purchase;
-import com.ruoyi.system.mapper.purchase.StArrivalAcceptHeadMapper;
-import com.ruoyi.system.mapper.contract.ContractMainMapper;
-import com.ruoyi.system.service.contract.IContractMainService;
-import org.springframework.beans.factory.annotation.Autowired;
-import jakarta.annotation.Resource;
-import lombok.RequiredArgsConstructor;
 
-@RequiredArgsConstructor
-public class TestInjectionService {
-    // Form 1: @Autowired field
-    @Autowired
-    private StArrivalAcceptHeadMapper mapper1;
+# ---- Scan orchestration ----
 
-    // Form 2: @Resource field
-    @Resource
-    private ContractMainMapper mapper2;
-
-    // Form 3: Constructor (no annotation, single param)
-    private final IContractMainService service1;
-
-    // Form 4: @Autowired constructor
-    private final StArrivalAcceptHeadMapper mapper3;
-
-    @Autowired
-    public TestInjectionService(IContractMainService svc, StArrivalAcceptHeadMapper m3) {
-        this.service1 = svc;  // already final field above
-        this.mapper3 = m3;
+def _base_report(status: str, reasons: List[Dict[str, str]]) -> Dict[str, Any]:
+    return {
+        "version": "1.1.0-p2a",
+        "execution_status": status,
+        "reasons": reasons,
+        "findings": [],
+        "structure_findings": [],
+        "summary": {
+            "total_findings": 0, "new_violations": 0, "existing_exceptions": 0,
+            "expired_exceptions": 0, "compliant": 0, "cross_module": 0,
+            "import_cycles": 0, "injection_cycles": 0,
+        },
     }
 
-    // Form 5: @Autowired setter
-    @Autowired
-    public void setService(IContractMainService s) {}
-    
-    // Form 6: @Resource setter
-    @Resource
-    public void setMapper(ContractMainMapper m) {}
-    
-    // Form 7: Lombok @RequiredArgsConstructor (final fields auto-injected)
-    private final StArrivalAcceptHeadMapper requiredField;
-}
-"""
-    with open(test_file, "w") as f:
-        f.write(test_code)
 
-    pf = parse_java_file(test_file)
-    os.remove(test_file)
+def run_check(config_path: Optional[Path]) -> Dict[str, Any]:
+    """Full project-aware architecture scan. Pure function of the config
+    file and the project tree it anchors — never of os.getcwd()."""
+    path = Path(config_path) if config_path is not None else Path(DEFAULT_CONFIG_RELPATH)
+    result: ConfigResult = load_config(path)
+    if result.config is None:
+        reasons = [{"code": "CONFIG_INVALID",
+                    "detail": f"{issue.code} at {issue.field}: {issue.message}"}
+                   for issue in result.issues]
+        if not reasons:
+            reasons = [{"code": "CONFIG_INVALID", "detail": f"config not loadable: {path}"}]
+        return _base_report(STATUS_BLOCKED, reasons)
+    cfg = result.config
+    report = _base_report(STATUS_COMPLETED, [])
+    report["mode"] = cfg.governance.mode
+    report["project_id"] = cfg.project_id
+    report["project_root"] = str(cfg.project_root)
+    report["config_file"] = str(cfg.config_file)
+    for issue in result.issues:
+        report["structure_findings"].append(
+            {"code": "CONFIG_WARNING", "severity": "WARN",
+             "detail": f"{issue.code} at {issue.field}: {issue.message}"})
 
-    results = {}
-    forms_found = set()
+    maven = discover_maven(cfg.project_root)
+    report["maven"] = maven
+    reasons, structure = identify_modules(cfg, maven)
+    report["structure_findings"].extend(structure)
 
-    for type_name, field_name, form in pf.get("injections", []):
-        forms_found.add(form)
-        results[form] = (type_name, field_name)
+    exceptions, exc_reasons, exc_structure = load_exceptions(cfg)
+    reasons.extend(exc_reasons)
+    report["structure_findings"].extend(exc_structure)
 
-    expected = ["FIELD_AUTOWIRED", "FIELD_RESOURCE", "CONSTRUCTOR", "CONSTRUCTOR_AUTOWIRED",
-                "SETTER_AUTOWIRED", "SETTER_RESOURCE", "LOMBOK_REQUIRED_ARGS"]
-    for exp in expected:
-        status = "PASS" if exp in forms_found else "FAIL"
-        detail = results.get(exp, "NOT DETECTED")
-        print(f"  [{status}] {exp}: {detail}")
+    if reasons:
+        report["execution_status"] = STATUS_BLOCKED
+        report["reasons"] = reasons
+        return report
 
-    return len(forms_found), len(expected)
+    java_modules = [m for m in cfg.modules if m.kind == "java"]
+    classify = build_classifier(java_modules)
 
+    files, owner = collect_java_files(cfg)
+    if not files:
+        report["execution_status"] = STATUS_BLOCKED
+        report["reasons"] = [{"code": "ALL_SOURCES_EMPTY",
+                              "detail": "no .java files found under any declared source root"}]
+        return report
 
-def test_three_cases():
-    """Test compliant service / new violation / existing exception."""
-    print("\n--- Three Historical Cases ---")
+    parsed = [parse_java_file(p, classify) for p in files]
+    mapped = [pf for pf in parsed if pf["module"] is not None]
+    if not mapped:
+        report["execution_status"] = STATUS_UNKNOWN
+        report["reasons"] = [{"code": "PACKAGE_MAPPING_EMPTY",
+                              "detail": f"{len(parsed)} java files scanned but none maps to a "
+                                        f"declared package_prefix"}]
+        return report
+    for m in java_modules:
+        if not any(owner.get(str(p)) == m.module_id for p in files):
+            report["structure_findings"].append(
+                {"code": "MODULE_EMPTY", "severity": "WARN",
+                 "detail": f"java module {m.module_id} has no java files under its source roots"})
 
-    # Case 1: Compliant — contract uses IContractMainService (public interface, same-module)
-    fpath = ROOT + "/service/impl/contract/ContractStageRollbackServiceImpl.java"
-    pf = parse_java_file(fpath)
-    found_compliant = False
-    if pf:
-        for imp in pf["imports"]:
-            if "IContractMainService" in imp:
-                found_compliant = True
-                print(f"  [PASS] Case1: Compliant public service — IContractMainService imported by {os.path.basename(fpath)}")
-                break
-        # Also check injections for service type
-        if not found_compliant:
-            for type_name, field_name, form in pf.get("injections", []):
-                resolved = resolve_import_type(pf["imports"], type_name)
-                if resolved and "IContractMainService" in type_name:
-                    public_mod = is_public_service(type_name)
-                    if public_mod:
-                        found_compliant = True
-                        print(f"  [PASS] Case1: Compliant public service injection — {public_mod}.{type_name}")
-                        break
-    if not found_compliant:
-        print(f"  [FAIL] Case1: IContractMainService not found or not classified as public service")
+    records, unresolved = build_dependency_records(parsed, owner, cfg, classify)
+    findings = [adjudicate_record(r, cfg, exceptions) for r in records]
 
-    # Case 2: Violation — purchase directly accesses ContractMainMapper
-    fpath = ROOT + "/service/impl/purchase/StWarrantyAcceptHeadServiceImpl.java"
-    pf = parse_java_file(fpath)
-    found_violation = False
-    if pf:
-        for type_name, field_name, form in pf.get("injections", []):
-            if type_name == "ContractMainMapper":
-                resolved = resolve_import_type(pf["imports"], type_name)
-                if resolved:
-                    tgt = classify_module(resolved)
-                    exception = match_exception("purchase", tgt, type_name)
-                    if exception:
-                        found_violation = True
-                        print(f"  [PASS] Case2: EXISTING_EXCEPTION — purchase.{type_name} → {exception}")
-                    else:
-                        found_violation = True
-                        print(f"  [PASS] Case2: NEW_VIOLATION — cross-module Mapper: purchase.{type_name}")
-                    break
-    if not found_violation:
-        print(f"  [FAIL] Case2: ContractMainMapper not detected in StWarrantyAcceptHeadServiceImpl")
+    table_owner, table_structure = build_table_owner(cfg)
+    report["structure_findings"].extend(table_structure)
+    findings.extend(scan_mapper_xmls(cfg, classify, table_owner, exceptions))
 
-    # Case 3: Existing exception — PurchaseContractLinkResolver.contractMainMapper
-    fpath = ROOT + "/service/purchase/support/PurchaseContractLinkResolver.java"
-    pf = parse_java_file(fpath)
-    found_exception = False
-    if pf:
-        for type_name, field_name, form in pf.get("injections", []):
-            if "ContractMainMapper" in type_name:
-                resolved = resolve_import_type(pf["imports"], type_name)
-                if resolved:
-                    tgt = classify_module(resolved)
-                    exception = match_exception("purchase", tgt, type_name)
-                    if exception:
-                        found_exception = True
-                        print(f"  [PASS] Case3: EXISTING_EXCEPTION — PurchaseContractLinkResolver.{type_name} → {exception}")
-                        break
-    if not found_exception:
-        print(f"  [WARN] Case3: ContractMainMapper injection not detected via regex (likely setter — checking...)")
-        # Check raw file content for setter injection
-        with open(fpath) as f:
-            raw = f.read()
-        if '@Autowired' in raw and 'setContractMainMapper' in raw:
-            print(f"  [PASS] Case3: Setter injection detected in source (setContractMainMapper)")
-            print(f"         exception key: purchase:contract:ContractMainMapper")
+    import_graph: Dict[str, set] = defaultdict(set)
+    injection_graph: Dict[str, set] = defaultdict(set)
+    for r in records:
+        if r["form"] == "IMPORT":
+            import_graph[r["source_module"]].add(r["target_module"])
+        else:
+            injection_graph[r["source_module"]].add(r["target_module"])
+    import_cycles = detect_cycles(dict(import_graph))
+    injection_cycles = detect_cycles(dict(injection_graph))
 
-    return True
-
-
-# ==== MAIN ====
-
-print("=" * 60)
-print("AEGIS v0.2 Phase 2.1 — Architecture Checker Hardening")
-print("=" * 60)
-
-# --- TEST: Injection form matrix ---
-print("\n--- Injection Form Detection Matrix ---")
-detected, expected = test_injection_forms()
-print(f"  Result: {detected}/{expected} forms detected\n")
-
-# --- RUN: Full scan ---
-print("--- Full Architecture Scan ---")
-findings, all_parsed = scan_all_service_impls()
-
-# Classify all findings
-violations = [f for f in findings if f["classification"] == "NEW_VIOLATION"]
-exceptions = [f for f in findings if f["classification"] == "EXISTING_EXCEPTION"]
-compliant = [f for f in findings if f["classification"] == "COMPLIANT"]
-cross_module = [f for f in findings if f["classification"] == "CROSS_MODULE"]
-
-print(f"\n  Total injections analyzed: {len(findings)}")
-print(f"  ARCH-002 VIOLATIONS: {len(violations)}")
-print(f"  ARCH-002 EXCEPTIONS: {len(exceptions)}")
-print(f"  COMPLIANT (public Service): {len(compliant)}")
-print(f"  CROSS_MODULE (general): {len(cross_module)}")
-
-if violations:
-    print("\n  *** NEW VIOLATIONS (unregistered) ***")
-    for f in violations:
-        print(f"    [{f['injection_form']}] {f['source_module']}.{f['class']} -> {f['target_module']}.{f['target_type']}")
-        print(f"      {f['file']}")
-
-if exceptions:
-    print(f"\n  Registered exceptions:")
-    for f in exceptions:
-        print(f"    [{f['injection_form']}] {f['source_module']}.{f['class']} -> {f['target_type']}")
-
-# --- ARCH-001: Cycle investigation ---
-print("\n--- ARCH-001: Cycle Investigation ---")
-import_graph = build_import_graph(all_parsed)
-injection_graph, edges = build_injection_graph(all_parsed)
-
-print("  Import-level graph:")
-for src in sorted(import_graph.keys()):
-    for tgt in sorted(import_graph[src]):
-        print(f"    {src} -> {tgt}")
-
-print("\n  Injection-level graph (real dependencies):")
-for src in sorted(injection_graph.keys()):
-    for tgt in sorted(injection_graph[src]):
-        print(f"    {src} -> {tgt}")
-
-import_cycles = detect_cycles(import_graph)
-injection_cycles = detect_cycles(injection_graph)
-
-if import_cycles:
-    print(f"\n  Import-level cycles: {len(import_cycles)}")
-    for cycle in import_cycles:
-        print(f"    {' -> '.join(cycle)}")
-
-if injection_cycles:
-    print(f"\n  Injection-level cycles (real): {len(injection_cycles)}")
-    for cycle in injection_cycles:
-        print(f"    {' -> '.join(cycle)}")
-        # Trace one edge
-        cycle_path = cycle + [cycle[0]]
-        for i in range(len(cycle_path) - 1):
-            for src, tgt, tname, form, fpath in edges:
-                if src == cycle_path[i] and tgt == cycle_path[i + 1]:
-                    print(f"      {src} -> {tgt} via @Autowired {tname} in {os.path.basename(fpath)}")
-                    break
-else:
-    print("\n  No injection-level cycles — import cycles are import-only, not real dependencies")
-
-# --- ARCH-003: XML scan ---
-print("\n--- ARCH-003: Table Ownership (XML) ---")
-xml_findings = scan_mapper_xmls()
-if xml_findings:
-    print(f"  Findings: {len(xml_findings)}")
-    for f in xml_findings:
-        print(f"    [{f['classification']}] {f['source_module']} references {f['table']} (owned by {f['target_module']})")
-        print(f"      {f['file']}  namespace={f['namespace']}")
-else:
-    print("  No cross-module table references found in Mapper XML (regex-limited)")
-
-# --- Historical case tests ---
-test_three_cases()
-
-# --- Output JSON ---
-all_findings = findings + xml_findings
-output = {
-    "version": "0.2.1-draft",
-    "mode": "observe",
-    "injection_forms_detected": f"{detected}/{expected}",
-    "findings": all_findings,
-    "summary": {
-        "total_findings": len(all_findings),
-        "new_violations": len(violations),
-        "existing_exceptions": len(exceptions),
-        "compliant": len(compliant),
-        "cross_module": len(cross_module),
+    report["findings"] = findings
+    report["import_graph"] = {k: sorted(v) for k, v in import_graph.items()}
+    report["injection_graph"] = {k: sorted(v) for k, v in injection_graph.items()}
+    report["cycles"] = {"import": import_cycles, "injection": injection_cycles}
+    report["injection_forms_detected"] = sorted({r["form"] for r in records if r["form"] != "IMPORT"})
+    report["summary"] = {
+        "total_findings": len(findings),
+        "new_violations": sum(1 for f in findings if f["classification"] == "NEW_VIOLATION"),
+        "existing_exceptions": sum(1 for f in findings if f["classification"] == "EXISTING_EXCEPTION"),
+        "expired_exceptions": sum(1 for f in findings if f["classification"] == "EXPIRED_EXCEPTION"),
+        "compliant": sum(1 for f in findings if f["classification"] == "COMPLIANT"),
+        "cross_module": sum(1 for f in findings if f["classification"] == "CROSS_MODULE"),
         "import_cycles": len(import_cycles),
         "injection_cycles": len(injection_cycles),
+        "files_scanned": len(parsed),
+        "files_mapped": len(mapped),
+        "modules_scanned": len({owner[str(p)] for p in files if str(p) in owner}),
+        "unresolved_injections": unresolved,
     }
-}
+    return report
 
-json_path = f"{ROOT}/.aegis/assessments/architecture/phase2.1-scan.json"
-os.makedirs(os.path.dirname(json_path), exist_ok=True)
-with open(json_path, "w") as f:
-    json.dump(output, f, indent=2, ensure_ascii=False)
-print(f"\n  JSON written to: {json_path}")
+
+def write_artifact(report: Dict[str, Any], project_root: Path) -> Optional[str]:
+    """Persist phase2.1-scan.json (COMPLETED scans only). Returns error or None."""
+    target = project_root / ARTIFACT_RELPATH
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+# ---- CLI / output (gate-check marker contract preserved) ----
+
+def print_report(report: Dict[str, Any]) -> None:
+    status = report["execution_status"]
+    print("=" * 60)
+    print("AEGIS v1.1 P2-A — Project-aware Architecture Checker")
+    print("=" * 60)
+    print(f"Execution: {status}")
+    if status != STATUS_COMPLETED:
+        for r in report["reasons"]:
+            print(f"{status}: {r['code']} — {r['detail']}")
+        return
+    print(f"Project: {report['project_id']}  root: {report['project_root']}")
+    print(f"Config: {report['config_file']}  mode: {report.get('mode')}")
+    s = report["summary"]
+    print(f"Modules scanned: {s['modules_scanned']}  files: {s['files_scanned']} "
+          f"(mapped: {s['files_mapped']})")
+    maven = report.get("maven", {})
+    if maven.get("present"):
+        aggs = sum(1 for n in maven["nodes"].values() if n["is_aggregator"])
+        print(f"Maven: {len(maven['nodes'])} pom nodes, {aggs} aggregators (never business modules)")
+    for sf in report["structure_findings"]:
+        print(f"[{sf['severity']}] {sf['code']}: {sf['detail']}")
+    print("--- ARCH-002: dependency adjudication ---")
+    print(f"  findings: {s['total_findings']} (NEW_VIOLATION: {s['new_violations']}, "
+          f"EXISTING_EXCEPTION: {s['existing_exceptions']}, EXPIRED_EXCEPTION: {s['expired_exceptions']}, "
+          f"COMPLIANT: {s['compliant']}, CROSS_MODULE: {s['cross_module']})")
+    for f in report["findings"]:
+        if f["classification"] == "NEW_VIOLATION":
+            # gate-check markers: NEW_VIOLATION + WRITE -> BLOCK, else REVIEW
+            print(f"NEW_VIOLATION: {f['source_module']} -> {f['target_module']}.{f['target_type']} "
+                  f"operation={f['operation']} rule={f['rule']} reason={f['reason']}")
+            print(f"  evidence: {f['file']}:{f['line']} form={f['dependency_type']}")
+    # Expired suppressions are live violations again: emit the gate marker so
+    # gate-check (frozen contract: stdout NEW_VIOLATION/WRITE) never passes them
+    # silently. JSON classification stays EXPIRED_EXCEPTION for observability.
+    for f in report["findings"]:
+        if f["classification"] == "EXPIRED_EXCEPTION":
+            print(f"NEW_VIOLATION: {f['source_module']} -> {f['target_module']}.{f['target_type']} "
+                  f"operation={f['operation']} rule={f['rule']} reason=EXPIRED_EXCEPTION")
+            print(f"  evidence: {f['file']}:{f['line']} form={f['dependency_type']}")
+    print("--- ARCH-001: cycles ---")
+    print(f"  import cycles: {s['import_cycles']}  injection (Spring bean) cycles: {s['injection_cycles']}")
+    for cyc in report["cycles"]["injection"]:
+        print(f"  INJECTION_CYCLE: {' -> '.join(cyc)}")
+    for cyc in report["cycles"]["import"]:
+        print(f"  IMPORT_CYCLE: {' -> '.join(cyc)}")
+    xml_findings = [f for f in report["findings"] if f["rule"] == "ARCH-003"]
+    print(f"--- ARCH-003: table ownership ({len(xml_findings)} findings) ---")
+    for f in xml_findings:
+        print(f"  {f['classification']}: {f['detail']}")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="AEGIS v1.1 P2-A project-aware architecture checker")
+    parser.add_argument("--config", type=Path, default=None,
+                        help="path to aegis-project.yaml (default: ./.aegis/aegis-project.yaml; "
+                             "project root is always anchored to the config file, never cwd)")
+    parser.add_argument("--json", action="store_true",
+                        help="print the full JSON report instead of the human summary")
+    args = parser.parse_args(argv)
+
+    report = run_check(args.config)
+    status = report["execution_status"]
+    if status == STATUS_COMPLETED:
+        err = write_artifact(report, Path(report["project_root"]))
+        if err is not None:
+            report["execution_status"] = STATUS_BLOCKED
+            report["reasons"] = [{"code": "ARTIFACT_WRITE_FAILED", "detail": err}]
+            status = STATUS_BLOCKED
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print_report(report)
+        if status == STATUS_COMPLETED:
+            print(f"JSON written to: {Path(report['project_root']) / ARTIFACT_RELPATH}")
+    if status == STATUS_COMPLETED:
+        return EXIT_COMPLETED
+    if status == STATUS_BLOCKED:
+        return EXIT_BLOCKED
+    return EXIT_UNKNOWN
+
+
+if __name__ == "__main__":
+    sys.exit(main())
