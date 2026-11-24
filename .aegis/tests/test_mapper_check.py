@@ -197,6 +197,10 @@ def project_b(pid="b"):
                  mapper_roots=("src/main/resources/mapper",), deps=("core",))
     p.java_iface("platform/core", "com.demo.core", "CoreMapper")
     p.java_iface("platform/biz", "com.demo.biz", "BizMapper")
+    # F-32: declared mapper_roots are required to exist; create both resource
+    # dirs so the multi-module fixture is valid (test assertions unchanged).
+    (p.tmp / "platform/core/src/main/resources/mapper").mkdir(parents=True, exist_ok=True)
+    (p.tmp / "platform/biz/src/main/resources/mapper").mkdir(parents=True, exist_ok=True)
     return p
 
 
@@ -614,6 +618,318 @@ class GateIntegrationTests(unittest.TestCase):
         self.assertGreater(len(out), 5000)
         self.assertIn("CROSS_MODULE", out[:5000])  # classification marker before truncation
         self.assertEqual(g, "REVIEW")
+
+
+class MapperRootCompletenessTests(unittest.TestCase):
+    """F-32 — required mapper_roots must exist; partial success must not mask a
+    missing required root; optional ('?' suffix) roots and disabled MyBatis differ."""
+
+    def test_single_required_root_missing_blocks(self):
+        p = project_b()  # core+biz dirs exist
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "g", "SELECT x FROM app_core")]))
+        p.add_module("ghost", "platform/ghost", ["app_ghost"], ["com.demo.ghost"],
+                     mapper_roots=("src/main/resources/mapper",))
+        p.put("platform/ghost/pom.xml", pom("ghost", "jar"))  # root dir absent
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 2, out + err)  # BLOCKED despite core scanning fine
+        self.assertIn("MAPPER_ROOT_MISSING", out)
+
+    def test_one_of_multiple_roots_missing_blocks(self):
+        p = project_a()
+        p.modules = []
+        p.add_module("app", ".", ["app_order"], ["com.demo.app"],
+                     mapper_roots=("src/main/resources/mapper", "src/main/resources/extra"))
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper", [("select", "g", "SELECT x FROM app_order")]))
+        rc, out, err, art = p.run()  # 'extra' root absent
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("MAPPER_ROOT_MISSING", out)
+
+    def test_all_roots_missing_blocks(self):
+        p = project_a()  # declares mapper_root but no dir / no files created
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("MAPPER_ROOT_MISSING", out)
+
+    def test_optional_root_missing_not_blocked(self):
+        p = project_a()
+        p.modules = []
+        p.add_module("app", ".", ["app_order"], ["com.demo.app"],
+                     mapper_roots=("src/main/resources/mapper", "src/main/resources/optional?"))
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper", [("select", "g", "SELECT x FROM app_order")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)  # optional absent -> WARN, not BLOCKED
+        self.assertEqual(art["execution_status"], "COMPLETED")
+        self.assertIn("MAPPER_ROOT_OPTIONAL_MISSING", struct_rules(art))
+        self.assertNotIn("MAPPER_ROOT_MISSING", struct_rules(art))
+
+    def test_mybatis_disabled_missing_root_skipped(self):
+        p = project_a()
+        p.mybatis = False  # no mapper dir created
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("SKIPPED", out)  # skip precedes root validation
+
+
+class UnassignedMapperTests(unittest.TestCase):
+    """F-33 — candidate discovery finds MyBatis XML outside declared mapper_roots;
+    ordinary XML is not mistaken for a Mapper; multi-owner is ambiguous."""
+
+    def test_unassigned_mapper_blocked(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "g", "SELECT x FROM app_core")]))
+        # stray mapper under resources but NOT under .../mapper root; cross WRITE
+        p.put("platform/core/src/main/resources/stray/StrayMapper.xml",
+              mapper_xml("com.demo.core.StrayMapper", [("update", "w", "UPDATE app_contract SET x=1")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("MAPPER_UNASSIGNED", out)
+
+    def test_ordinary_xml_not_flagged(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "g", "SELECT x FROM app_core")]))
+        p.put("platform/core/src/main/resources/spring.xml",
+              '<?xml version="1.0"?>\n<beans><bean id="x"/></beans>\n')
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("MAPPER_UNASSIGNED", struct_rules(art))
+
+    def test_multi_module_ownership_conflict(self):
+        p = Project("conf")
+        p.put("pom.xml", pom("conf", "jar"))
+        p.add_module("m1", ".", ["app_one"], ["com.demo.m1"], mapper_roots=("shared/mapper",))
+        p.add_module("m2", ".", ["app_two"], ["com.demo.m2"], mapper_roots=("shared/mapper",))
+        p.put("shared/mapper/M.xml",
+              mapper_xml("com.demo.m1.M", [("select", "g", "SELECT x FROM app_one")]))
+        rc, out, err, art = p.run()
+        self.assertNotEqual(rc, 0)  # not silently first-module
+        self.assertIn("MODULE_AMBIGUOUS", out)
+
+    def test_namespace_dir_conflict(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.biz.BizMapper", [("select", "g", "SELECT x FROM app_core")]))
+        rc, out, err, art = p.run()
+        self.assertIn("NAMESPACE_CONFLICT", struct_rules(art))
+
+    def test_configured_mapper_normal(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "g", "SELECT x FROM app_core")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(art["summary"]["scanned_files"], 1)
+        self.assertIn("COMPLIANT", classifications(art))
+
+
+class IncludeCycleTests(unittest.TestCase):
+    """F-34 — include call-stack cycle/depth detection -> UNKNOWN, never silent;
+    legal nesting and shared fragments still resolve."""
+
+    def _put(self, p, body):
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              '<?xml version="1.0"?>\n<mapper namespace="com.demo.app.AppMapper">\n'
+              + body + '\n</mapper>\n')
+
+    def test_direct_cycle_unknown(self):
+        p = project_a()
+        self._put(p, '  <sql id="a">SELECT x FROM <include refid="a"/></sql>\n'
+                     '  <select id="cyc"><include refid="a"/></select>')
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("INCLUDE_CYCLE", struct_rules(art))
+        self.assertIn("UNKNOWN", classifications(art))
+
+    def test_indirect_cycle_unknown(self):
+        p = project_a()
+        self._put(p, '  <sql id="a">SELECT x FROM <include refid="b"/></sql>\n'
+                     '  <sql id="b">app_order WHERE id IN (<include refid="a"/>)</sql>\n'
+                     '  <select id="cyc"><include refid="a"/></select>')
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("INCLUDE_CYCLE", struct_rules(art))
+
+    def test_depth_exceeded_unknown(self):
+        p = project_a()
+        frags = []
+        for i in range(25):
+            nxt = f'<include refid="f{i+1}"/>' if i < 24 else 'app_order'
+            frags.append(f'  <sql id="f{i}">SELECT x FROM {nxt}</sql>')
+        frags.append('  <select id="deep"><include refid="f0"/></select>')
+        self._put(p, "\n".join(frags))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("INCLUDE_DEPTH_EXCEEDED", struct_rules(art))
+
+    def test_legal_nested_resolves(self):
+        p = project_a()
+        self._put(p, '  <sql id="base">app_order</sql>\n'
+                     '  <sql id="mid">SELECT x FROM <include refid="base"/></sql>\n'
+                     '  <select id="ok"><include refid="mid"/></select>')
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(findings_by_sql(art, "ok")[0]["classification"], "COMPLIANT")
+
+    def test_legal_shared_fragment(self):
+        p = project_a()
+        self._put(p, '  <sql id="cols">x, y</sql>\n'
+                     '  <select id="s1">SELECT <include refid="cols"/> FROM app_order</select>\n'
+                     '  <select id="s2">SELECT <include refid="cols"/> FROM app_user</select>')
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(findings_by_sql(art, "s1")[0]["classification"], "COMPLIANT")
+        self.assertEqual(findings_by_sql(art, "s2")[0]["classification"], "COMPLIANT")
+
+
+class MultiTableWriteTests(unittest.TestCase):
+    """F-35 — multi-table UPDATE/DELETE alias->real-table write targeting."""
+
+    def ops(self, sql):
+        return {t["name"]: t["operation"] for t in mc.extract_tables(sql)}
+
+    def test_update_join_table_write_unit(self):
+        self.assertEqual(self.ops("UPDATE app_core a JOIN app_biz b ON a.id=b.id SET b.status=1"),
+                         {"APP_CORE": "READ", "APP_BIZ": "WRITE"})
+
+    def test_update_multi_write_unit(self):
+        self.assertEqual(self.ops("UPDATE app_core a JOIN app_biz b ON a.id=b.id SET a.x=1, b.y=2"),
+                         {"APP_CORE": "WRITE", "APP_BIZ": "WRITE"})
+
+    def test_delete_single_target_alias_unit(self):
+        self.assertEqual(self.ops("DELETE b FROM app_core a JOIN app_biz b ON a.id=b.id"),
+                         {"APP_CORE": "READ", "APP_BIZ": "WRITE"})
+
+    def test_delete_multi_target_alias_unit(self):
+        self.assertEqual(self.ops("DELETE a,b FROM app_core a JOIN app_biz b ON a.id=b.id"),
+                         {"APP_CORE": "WRITE", "APP_BIZ": "WRITE"})
+
+    def test_schema_qualified_backtick_multi_unit(self):
+        self.assertEqual(self.ops("UPDATE `app_core` a JOIN `biz`.`app_biz` b ON a.id=b.id SET b.x=1"),
+                         {"APP_CORE": "READ", "APP_BIZ": "WRITE"})
+
+    def test_unknown_alias_unknown_unit(self):
+        t = mc.extract_tables("UPDATE app_core a JOIN app_biz b ON a.id=b.id SET z.x=1")
+        self.assertTrue(any(x["dynamic"] and x["operation"] == "WRITE" for x in t))
+
+    def _core(self, p, sql, tag="update", sid="mw"):
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [(tag, sid, sql)]))
+
+    def test_update_left_table_write_integration(self):
+        p = project_b()
+        self._core(p, "UPDATE app_core a JOIN app_biz b ON a.id=b.id SET a.x=1")
+        rc, out, err, art = p.run()
+        by = {f["table"].upper(): (f["operation"], f["classification"])
+              for f in findings_by_sql(art, "mw")}
+        self.assertEqual(by["APP_CORE"], ("WRITE", "COMPLIANT"))
+        self.assertEqual(by["APP_BIZ"], ("READ", "CROSS_MODULE_READ"))
+        self.assertEqual(rc, 0, out + err)
+
+    def test_update_join_table_write_integration(self):
+        p = project_b()
+        self._core(p, "UPDATE app_core a JOIN app_biz b ON a.id=b.id SET b.status=1")
+        rc, out, err, art = p.run()
+        by = {f["table"].upper(): (f["operation"], f["classification"])
+              for f in findings_by_sql(art, "mw")}
+        self.assertEqual(by["APP_CORE"], ("READ", "COMPLIANT"))
+        self.assertEqual(by["APP_BIZ"], ("WRITE", "ARCH_003_VIOLATION"))
+        self.assertEqual(rc, 4, out + err)
+
+    def test_delete_target_alias_integration(self):
+        p = project_b()
+        self._core(p, "DELETE b FROM app_core a JOIN app_biz b ON a.id=b.id", tag="delete")
+        rc, out, err, art = p.run()
+        by = {f["table"].upper(): (f["operation"], f["classification"])
+              for f in findings_by_sql(art, "mw")}
+        self.assertEqual(by["APP_BIZ"], ("WRITE", "ARCH_003_VIOLATION"))
+        self.assertEqual(by["APP_CORE"], ("READ", "COMPLIANT"))
+        self.assertEqual(rc, 4, out + err)
+
+    def test_unknown_alias_unknown_integration(self):
+        p = project_b()
+        self._core(p, "UPDATE app_core a JOIN app_biz b ON a.id=b.id SET z.x=1")
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("UNKNOWN", classifications(art))
+
+
+class GateLinkageP2B1Tests(unittest.TestCase):
+    """§8 — feed the NEW P2-B.1 failure modes' real subprocess output to the
+    frozen gate classify_gate; none may PASS (gate has no mapper BLOCK branch,
+    so non-zero exit -> FAIL is the blocking equivalent)."""
+
+    def _gate(self, p):
+        rc, out, err, art = p.run()
+        cr = {"status": "PASS" if rc == 0 else "FAIL", "output": out[:5000], "exit_code": rc}
+        return rc, gate.classify_gate("mapper", cr, "ci"), art, out
+
+    def test_root_missing_non_pass(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "g", "SELECT x FROM app_core")]))
+        p.add_module("ghost", "platform/ghost", ["app_ghost"], ["com.demo.ghost"],
+                     mapper_roots=("src/main/resources/mapper",))
+        p.put("platform/ghost/pom.xml", pom("ghost", "jar"))
+        rc, g, art, out = self._gate(p)
+        self.assertNotEqual(g, "PASS")
+        self.assertIn("MAPPER_ROOT_MISSING", out)
+
+    def test_unassigned_non_pass(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "g", "SELECT x FROM app_core")]))
+        p.put("platform/core/src/main/resources/stray/StrayMapper.xml",
+              mapper_xml("com.demo.core.StrayMapper", [("update", "w", "UPDATE app_contract SET x=1")]))
+        rc, g, art, out = self._gate(p)
+        self.assertNotEqual(g, "PASS")
+        self.assertIn("MAPPER_UNASSIGNED", out)
+
+    def test_include_cycle_unknown_non_pass(self):
+        p = project_a()
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              '<?xml version="1.0"?>\n<mapper namespace="com.demo.app.AppMapper">\n'
+              '  <sql id="a">SELECT x FROM <include refid="a"/></sql>\n'
+              '  <select id="cyc"><include refid="a"/></select>\n</mapper>\n')
+        rc, g, art, out = self._gate(p)
+        self.assertEqual(rc, 3)
+        self.assertNotEqual(g, "PASS")
+        self.assertIn("UNKNOWN", classifications(art))
+
+    def test_multi_update_real_write_gate_fail(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("update", "mw", "UPDATE app_core a JOIN app_biz b ON a.id=b.id SET b.status=1")]))
+        rc, g, art, out = self._gate(p)
+        self.assertEqual(rc, 4)
+        self.assertNotEqual(g, "PASS")
+        biz = [f for f in art["findings"] if f["table"].upper() == "APP_BIZ"][0]
+        self.assertEqual((biz["operation"], biz["classification"]), ("WRITE", "ARCH_003_VIOLATION"))
+
+    def test_multi_delete_real_write_gate_fail(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("delete", "md", "DELETE b FROM app_core a JOIN app_biz b ON a.id=b.id")]))
+        rc, g, art, out = self._gate(p)
+        self.assertEqual(rc, 4)
+        self.assertNotEqual(g, "PASS")
+        biz = [f for f in art["findings"] if f["table"].upper() == "APP_BIZ"][0]
+        self.assertEqual((biz["operation"], biz["classification"]), ("WRITE", "ARCH_003_VIOLATION"))
+
+    def test_large_write_marker_survives_gate_truncation(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("update", f"cu{i}", f"UPDATE app_contract SET x={i}") for i in range(60)]))
+        rc, g, art, out = self._gate(p)
+        self.assertGreater(len(out), 5000)
+        self.assertIn("ARCH_003_VIOLATION", out[:5000])
+        self.assertNotEqual(g, "PASS")
 
 
 if __name__ == "__main__":

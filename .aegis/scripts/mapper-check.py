@@ -61,7 +61,7 @@ build_classifier = _arch.build_classifier
 _rel = _arch._rel
 _line_of = _arch._line_of
 
-VERSION = "1.1.0-p2b"
+VERSION = "1.1.1-p2b1"
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
 ARTIFACT_RELPATH = ".aegis/assessments/architecture/p3c-scan.json"
 
@@ -228,9 +228,6 @@ def extract_tables(sql: str):
 def _walk(toks, i, n, parens, cte_names, out):
     """Walk a statement segment [i,n). Emits table refs into out."""
     verb = None                 # SELECT/INSERT/UPDATE/DELETE/REPLACE/MERGE
-    update_target_mode = False  # collecting UPDATE targets until SET
-    delete_targets = []         # explicit DELETE t1,t2 before FROM
-    delete_from_seen = False
 
     def add(ref, op):
         if ref is None or ref["is_cte"]:
@@ -303,32 +300,13 @@ def _walk(toks, i, n, parens, cte_names, out):
             verb = "MERGE"
             i += 1
             continue
-        if u == "UPDATE":
+        if u == "UPDATE" and verb is None:
             verb = "UPDATE"
-            update_target_mode = True
-            i += 1
-            # read target list until SET
-            i = read_list(i, WRITE, stop_extra=("SET",))
-            update_target_mode = False
+            i = _parse_update(toks, i + 1, n, parens, cte_names, out, add)
             continue
-        if u == "DELETE":
+        if u == "DELETE" and verb is None:
             verb = "DELETE"
-            delete_from_seen = False
-            delete_targets = []
-            i += 1
-            # explicit targets before FROM?
-            if i < n and not (toks[i][0] == "word" and toks[i][1] == "FROM"):
-                j = i
-                while j < n and _is_table_token(toks, j):
-                    ref, j2 = _read_table(toks, j, cte_names)
-                    add(ref, WRITE)
-                    delete_targets.append(ref["name"] if ref else None)
-                    j = j2
-                    if j < n and toks[j][0] == "sym" and toks[j][1] == ",":
-                        j += 1
-                        continue
-                    break
-                i = j
+            i = _parse_delete(toks, i + 1, n, parens, cte_names, out, add)
             continue
         if u == "INTO" and verb in ("INSERT", "REPLACE", "MERGE"):
             ref, i2 = _read_table(toks, i + 1, cte_names)
@@ -339,17 +317,7 @@ def _walk(toks, i, n, parens, cte_names, out):
             i = read_list(i + 1, READ)
             continue
         if u == "FROM":
-            if verb == "DELETE" and not delete_targets:
-                # single-table DELETE FROM t [JOIN ...]
-                ref, i2 = _read_table(toks, i + 1, cte_names)
-                add(ref, WRITE)
-                delete_from_seen = True
-                i = i2
-            elif verb == "DELETE":
-                # multi-table: FROM sources are READ except the WRITE targets
-                i = read_list(i + 1, READ, exclude=tuple(delete_targets))
-            else:
-                i = read_list(i + 1, READ)
+            i = read_list(i + 1, READ)
             continue
         if u in _JOINERS:
             # find the JOIN keyword then read one READ table
@@ -363,7 +331,6 @@ def _walk(toks, i, n, parens, cte_names, out):
             i = i2
             continue
         if u == "SET":
-            update_target_mode = False
             i += 1
             continue
         if u == "UNION":
@@ -413,6 +380,249 @@ def _parse_cte(toks, i, n, parens, cte_names, out):
     return i
 
 
+def _read_table_alias(toks, i, cte_names):
+    """Like _read_table but also returns the table alias (upper) or None."""
+    n = len(toks)
+    if not _is_table_token(toks, i):
+        return None, None, i
+    parts, raw_parts = [], []
+    dynamic = False
+    j = i
+    while j < n and toks[j][0] in ("word", "qident"):
+        k, u, r = toks[j]
+        if u == _DYN:
+            dynamic = True
+            parts.append(_DYN)
+            raw_parts.append("${...}")
+        elif u in _STOP or u == _BIND:
+            break
+        else:
+            parts.append(u)
+            raw_parts.append(r)
+        j += 1
+        if j < n and toks[j][0] == "sym" and toks[j][1] == ".":
+            j += 1
+            continue
+        break
+    if not parts:
+        return None, None, i
+    bare = parts[-1]
+    full = ".".join(raw_parts)
+    alias = None
+    if j < n and toks[j][0] == "word" and toks[j][1] == "AS":
+        j += 1
+        if j < n and toks[j][0] in ("word", "qident") and toks[j][1] not in _STOP:
+            alias = toks[j][1]
+            j += 1
+    elif (j < n and toks[j][0] in ("word", "qident")
+          and toks[j][1] not in _STOP and toks[j][1] != _DYN):
+        alias = toks[j][1]
+        j += 1
+    ref = {"name": bare, "raw": full, "dynamic": dynamic,
+           "is_cte": bare in cte_names}
+    return ref, alias, j
+
+
+def _skip_on(toks, j, n, parens):
+    """Skip a JOIN ... ON <cond> up to the next JOIN/SET/WHERE/clause keyword."""
+    while j < n:
+        k, u, r = toks[j]
+        if k == "sym" and u == "(":
+            close = parens.get(j)
+            j = (close + 1) if close is not None else j + 1
+            continue
+        if k == "word" and (u in _JOINERS or u in (
+                "JOIN", "SET", "WHERE", "ORDER", "LIMIT", "GROUP",
+                "HAVING", "UNION", "RETURNING")):
+            break
+        j += 1
+    return j
+
+
+def _collect_table_scope(toks, j, n, parens, cte_names, out, stop_words):
+    """Collect (ref, alias) table refs in an UPDATE-target / FROM scope, walking
+    JOIN/ON and derived-table subqueries (READ). Stops at stop_words."""
+    scope = []
+    while j < n:
+        k, u, r = toks[j]
+        if k == "word" and u in stop_words:
+            break
+        if k == "word" and (u in _JOINERS or u == "JOIN"):
+            j += 1
+            continue
+        if k == "word" and u == "ON":
+            j = _skip_on(toks, j + 1, n, parens)
+            continue
+        if k == "sym" and u == "(":
+            close = parens.get(j)
+            if close is not None:
+                fw = _first_word(toks, j + 1, close)
+                if fw in ("SELECT", "WITH"):
+                    _walk(toks, j + 1, close, parens, cte_names, out)
+                j = close + 1
+            else:
+                j += 1
+            if j < n and toks[j][0] == "word" and toks[j][1] == "AS":
+                j += 1
+            if j < n and toks[j][0] in ("word", "qident") and toks[j][1] not in _STOP:
+                j += 1
+            continue
+        if _is_table_token(toks, j):
+            ref, alias, j2 = _read_table_alias(toks, j, cte_names)
+            if ref is not None:
+                scope.append((ref, alias))
+            j = j2
+            continue
+        j += 1
+    return j, scope
+
+
+def _skip_set_rhs(toks, j, n, parens, cte_names, out):
+    """Skip one SET assignment RHS (= expr) to the next top-level comma or
+    clause keyword; unfold parenthesised SELECT subqueries as READ."""
+    while j < n:
+        k, u, r = toks[j]
+        if k == "sym" and u == "(":
+            close = parens.get(j)
+            if close is not None:
+                fw = _first_word(toks, j + 1, close)
+                if fw in ("SELECT", "WITH"):
+                    _walk(toks, j + 1, close, parens, cte_names, out)
+                j = close + 1
+            else:
+                j += 1
+            continue
+        if k == "sym" and u == ",":
+            break
+        if k == "word" and u in ("WHERE", "ORDER", "LIMIT", "GROUP",
+                                 "HAVING", "RETURNING"):
+            break
+        j += 1
+    return j
+
+
+def _parse_set(toks, j, n, parens, cte_names, out, alias_map, name_map, scope):
+    """Parse SET assignments; return (next_i, write_refs, unknown_target).
+    A qualified LHS (alias.col) maps to its real table; an unqualified column
+    is only unambiguous when the scope has exactly one real table."""
+    write_refs = []
+    unknown = False
+    real = [ref for ref, a in scope if not ref["is_cte"]]
+    while j < n:
+        k, u, r = toks[j]
+        if k == "word" and u in ("WHERE", "ORDER", "LIMIT", "GROUP",
+                                 "HAVING", "RETURNING"):
+            break
+        if k in ("word", "qident") and u not in _STOP and u != _BIND:
+            parts = []
+            jj = j
+            while jj < n and toks[jj][0] in ("word", "qident"):
+                parts.append(toks[jj][1])
+                jj += 1
+                if jj < n and toks[jj][0] == "sym" and toks[jj][1] == ".":
+                    jj += 1
+                    continue
+                break
+            if len(parts) >= 2:
+                target = alias_map.get(parts[0]) or name_map.get(parts[0])
+                if target is None:
+                    unknown = True
+                else:
+                    write_refs.append(target)
+            elif len(real) == 1:
+                write_refs.append(real[0])
+            else:
+                unknown = True   # unqualified column, ambiguous write target
+            j = jj
+        j = _skip_set_rhs(toks, j, n, parens, cte_names, out)
+        if j < n and toks[j][0] == "sym" and toks[j][1] == ",":
+            j += 1
+            continue
+        break
+    return j, write_refs, unknown
+
+
+def _emit_scope(scope, write_names, out, add, unknown):
+    """Emit each scope table as WRITE (if a target) else READ; an undeterminable
+    write target becomes a dynamic UNKNOWN ref (never downgraded to READ)."""
+    for ref, alias in scope:
+        if ref["is_cte"]:
+            continue
+        add(ref, WRITE if ref["name"] in write_names else READ)
+    if unknown:
+        out.append({"name": _DYN, "raw": "${undeterminable write target}",
+                    "operation": WRITE, "dynamic": True})
+
+
+def _parse_update(toks, i, n, parens, cte_names, out, add):
+    """Multi-table UPDATE: scope tables READ by default; SET targets WRITE."""
+    j, scope = _collect_table_scope(toks, i, n, parens, cte_names, out, {"SET"})
+    alias_map, name_map = {}, {}
+    for ref, alias in scope:
+        if ref["is_cte"]:
+            continue
+        name_map[ref["name"]] = ref
+        if alias:
+            alias_map[alias] = ref
+    write_refs, unknown = [], False
+    if j < n and toks[j][0] == "word" and toks[j][1] == "SET":
+        j, write_refs, unknown = _parse_set(
+            toks, j + 1, n, parens, cte_names, out, alias_map, name_map, scope)
+    elif scope:
+        unknown = True   # UPDATE without SET — write target undeterminable
+    write_names = {r["name"] for r in write_refs}
+    _emit_scope(scope, write_names, out, add, unknown)
+    return j
+
+
+def _parse_delete(toks, i, n, parens, cte_names, out, add):
+    """Multi-table DELETE: explicit target aliases -> WRITE; FROM sources READ.
+    Single-table DELETE FROM t -> t WRITE. Unknown target alias -> UNKNOWN."""
+    j = i
+    while j < n and toks[j][0] == "word" and toks[j][1] in (
+            "LOW_PRIORITY", "QUICK", "IGNORE"):
+        j += 1
+    targets = []
+    if j < n and not (toks[j][0] == "word" and toks[j][1] == "FROM"):
+        while j < n and _is_table_token(toks, j):
+            ref, j2 = _read_table(toks, j, cte_names)
+            if ref is not None:
+                targets.append(ref["name"])
+            j = j2
+            if j < n and toks[j][0] == "sym" and toks[j][1] == ",":
+                j += 1
+                continue
+            break
+    scope = []
+    if j < n and toks[j][0] == "word" and toks[j][1] == "FROM":
+        j, scope = _collect_table_scope(
+            toks, j + 1, n, parens, cte_names, out,
+            {"WHERE", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "RETURNING"})
+    alias_map, name_map = {}, {}
+    for ref, alias in scope:
+        if ref["is_cte"]:
+            continue
+        name_map[ref["name"]] = ref
+        if alias:
+            alias_map[alias] = ref
+    write_names, unknown = set(), False
+    if targets:
+        for t in targets:
+            ref = alias_map.get(t) or name_map.get(t)
+            if ref is None:
+                unknown = True
+            else:
+                write_names.add(ref["name"])
+    else:
+        real = [ref for ref, a in scope if not ref["is_cte"]]
+        if real:
+            write_names.add(real[0]["name"])
+        else:
+            unknown = True
+    _emit_scope(scope, write_names, out, add, unknown)
+    return j
+
+
 # ---------------------------------------------------------------------------
 # MyBatis XML parsing: statements, sql fragments, include resolution, dynamic
 # tags. Dynamic CONDITIONS do not block table identification; ${} in a table
@@ -423,11 +633,21 @@ _DYNAMIC_TAGS = {"if", "choose", "when", "otherwise", "foreach", "where",
                  "set", "trim", "bind"}
 
 
-def _flatten(elem, fragments, unresolved, depth=0):
+_MAX_INCLUDE_DEPTH = 20
+
+
+def _flatten(elem, fragments, unresolved, depth=0, stack=(), include_errors=None,
+             namespace=""):
     """Concatenate SQL text from an element, resolving <include> and unfolding
-    dynamic tags. Records unresolved include refids. Returns SQL string."""
-    if depth > 20:
-        return ""
+    dynamic tags. Records unresolved include refids and include cycle/depth
+    errors. A cycle or depth overflow yields a ${...} marker (UNKNOWN), never an
+    empty string that would silently erase the SQL."""
+    if include_errors is None:
+        include_errors = []
+    if depth > _MAX_INCLUDE_DEPTH:
+        include_errors.append(("INCLUDE_DEPTH_EXCEEDED",
+                               f"include nesting exceeds {_MAX_INCLUDE_DEPTH}"))
+        return f" {_DYN} "
     parts = []
     if elem.text:
         parts.append(elem.text)
@@ -444,12 +664,22 @@ def _flatten(elem, fragments, unresolved, depth=0):
                 unresolved.append(refid)
                 parts.append(f" {_DYN} ")   # unresolved -> dynamic UNKNOWN
             else:
-                parts.append(_flatten(frag, fragments, unresolved, depth + 1))
+                # cycle detection keyed by namespace + sql fragment id
+                key = refid if "." in refid else f"{namespace}.{refid}"
+                if key in stack:
+                    include_errors.append(("INCLUDE_CYCLE",
+                                           f"circular include refid={refid}"))
+                    parts.append(f" {_DYN} ")
+                else:
+                    parts.append(_flatten(frag, fragments, unresolved, depth + 1,
+                                          stack + (key,), include_errors, namespace))
         elif tag in _DYNAMIC_TAGS or tag in _STMT_TAGS:
-            parts.append(_flatten(child, fragments, unresolved, depth + 1))
+            parts.append(_flatten(child, fragments, unresolved, depth + 1,
+                                  stack, include_errors, namespace))
         else:
             # unknown tag (e.g. selectKey): still unfold text
-            parts.append(_flatten(child, fragments, unresolved, depth + 1))
+            parts.append(_flatten(child, fragments, unresolved, depth + 1,
+                                  stack, include_errors, namespace))
         if child.tail:
             parts.append(child.tail)
     return " ".join(parts)
@@ -500,10 +730,12 @@ def parse_mapper_file(path: Path):
             continue
         sql_id = elem.get("id", "")
         unresolved = []
-        sql = _flatten(elem, fragments, unresolved)
+        include_errors = []
+        sql = _flatten(elem, fragments, unresolved, 0, (), include_errors, namespace)
         statements.append({
             "sql_id": sql_id, "kind": tag, "sql": sql,
-            "unresolved": unresolved, "dynamic_dollar": "${" in sql,
+            "unresolved": unresolved, "include_errors": include_errors,
+            "dynamic_dollar": "${" in sql,
             "content": content,
         })
     return namespace, statements, None
@@ -533,6 +765,32 @@ def _norm_table(name: str) -> str:
     take bare table part of schema-qualified name, lowercase."""
     bare = name.split(".")[-1]
     return bare.strip("`\"[] ").lower()
+
+
+def _discover_resource_mappers(java_modules, project_root):
+    """Candidate production-resource XML under each java module's Maven
+    src/main/resources (excludes target/build/test). Uses the existing
+    module_path + Maven convention — no schema expansion (task §4)."""
+    cands = set()
+    for m in java_modules:
+        res = Path(m.module_path) / "src" / "main" / "resources"
+        if not res.is_dir():
+            continue
+        for x in res.rglob("*.xml"):
+            if set(x.parts) & {"target", "build", "test", "tests"}:
+                continue
+            cands.add(x.resolve())
+    return cands
+
+
+def _is_mapper_xml(path):
+    """True only for a MyBatis <mapper> root document — ordinary XML (spring
+    config, etc.) is never mistaken for a Mapper (task §4)."""
+    try:
+        root = ET.parse(str(path)).getroot()
+    except (ET.ParseError, OSError):
+        return False
+    return isinstance(root.tag, str) and root.tag.lower() == "mapper"
 
 
 # ---------------------------------------------------------------------------
@@ -588,7 +846,9 @@ def scan_project(config_path: Path):
                  "modules": n["modules"], "parse_error": n["parse_error"]}
                 for rel, n in maven["nodes"].items()]
 
-    # validate declared mapper_roots exist
+    # validate declared mapper_roots exist (F-32: required roots must exist;
+    # a trailing '?' marks an optional root — checker-side convention, the
+    # frozen schema's mapper_roots stays a plain path list).
     scanned_files = 0
     parsed_files = 0
     failed_files = 0
@@ -600,17 +860,26 @@ def scan_project(config_path: Path):
     expired_exception_count = 0
     compliant_count = 0
 
+    required_missing = []
     xml_files = []
     for m in java_modules:
         for root in m.mapper_roots:
-            rp = Path(root)
+            root_str = str(root)
+            optional = root_str.endswith("?")
+            rp = Path(root_str[:-1] if optional else root_str)
             if not rp.is_dir():
-                sf("MAPPER_ROOT_MISSING",
-                   f"module {m.module_id}: declared mapper_root does not exist: "
-                   f"{_rel(rp, project_root)}", module=m.module_id)
+                if optional:
+                    sf("MAPPER_ROOT_OPTIONAL_MISSING",
+                       f"module {m.module_id}: optional mapper_root absent: "
+                       f"{_rel(rp, project_root)}", module=m.module_id)
+                else:
+                    required_missing.append((m.module_id, rp))
+                    sf("MAPPER_ROOT_MISSING",
+                       f"module {m.module_id}: required mapper_root does not exist: "
+                       f"{_rel(rp, project_root)}", module=m.module_id)
                 continue
             for x in sorted(rp.rglob("*.xml")):
-                if "target" in x.parts:      # skip build output
+                if set(x.parts) & {"target", "build"}:   # skip build output
                     continue
                 xml_files.append((m, x))
 
@@ -618,6 +887,27 @@ def scan_project(config_path: Path):
     file_owners = {}
     for m, x in xml_files:
         file_owners.setdefault(x.resolve(), []).append(m)
+
+    # F-33: discover MyBatis mapper XML in module resource scope that no declared
+    # mapper_root covers -> MAPPER_UNASSIGNED (a cross-module WRITE there must
+    # never be silently ignored). Ordinary XML is not flagged.
+    unassigned = []
+    for cand in _discover_resource_mappers(java_modules, project_root):
+        if cand in file_owners:
+            continue
+        if _is_mapper_xml(cand):
+            unassigned.append(cand)
+    for cand in sorted(unassigned, key=str):
+        rel = _rel(cand, project_root)
+        sf("MAPPER_UNASSIGNED",
+           f"{rel}: MyBatis mapper XML not covered by any module mapper_roots",
+           file=rel)
+        findings.append(_finding(
+            source_module=None, target_module=None, table=None, operation=None,
+            classification="UNKNOWN", file=rel, line=1, sql_id=None,
+            evidence="mapper XML outside all declared mapper_roots — "
+                     "ownership undeterminable",
+            exception_status="NONE"))
 
     for xpath, owners in sorted(file_owners.items(), key=lambda kv: str(kv[0])):
         scanned_files += 1
@@ -670,6 +960,20 @@ def scan_project(config_path: Path):
         for st in statements:
             refs = extract_tables(st["sql"])
             unresolved = st["unresolved"]
+            include_errors = st.get("include_errors", [])
+            if include_errors:
+                unknown_count += 1
+                for code, detail in include_errors:
+                    sf(code, f"{rel}: sql_id={st['sql_id']} {detail}",
+                       file=rel, sql_id=st["sql_id"])
+                findings.append(_finding(
+                    source_module=src.module_id, target_module=None, table=None,
+                    operation=None, classification="UNKNOWN", file=rel,
+                    line=_statement_line(st["content"], st["sql_id"], "", 1),
+                    sql_id=st["sql_id"],
+                    evidence="; ".join(f"{c}: {d}" for c, d in include_errors),
+                    exception_status="NONE"))
+                continue
             if unresolved:
                 unknown_count += 1
                 findings.append(_finding(
@@ -764,6 +1068,22 @@ def scan_project(config_path: Path):
                         evidence=f"new cross-module {op}: {src.module_id} -> "
                                  f"{owner}.{ref['raw']}",
                         exception_status="NEW_VIOLATION"))
+
+    # F-32/F-33: a missing required mapper_root or an unassignable MyBatis mapper
+    # blocks even when other directories scanned fine (partial success must not
+    # mask the gap). Non-zero exit -> frozen gate FAIL (non-PASS).
+    if required_missing or unassigned:
+        if required_missing:
+            reasons.append("required mapper_root(s) missing: " + ", ".join(
+                f"{mid}:{_rel(rp, project_root)}" for mid, rp in required_missing))
+        if unassigned:
+            reasons.append(f"{len(unassigned)} MyBatis mapper XML file(s) "
+                           f"not assignable to any module mapper_roots")
+        return _report(STATUS_BLOCKED, reasons, project_root, scanned_files,
+                       parsed_files, failed_files, findings, structure, cfg_result,
+                       counts=_counts(read_count, write_count, unknown_count,
+                                      new_violation_count, existing_exception_count,
+                                      expired_exception_count, compliant_count))
 
     # zero-scan guard: MyBatis enabled but no valid mapper scanned
     if scanned_files == 0:
