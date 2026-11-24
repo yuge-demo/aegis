@@ -11,13 +11,70 @@ resolved according to the P1 path contract:
 
 Models are produced only after structural + semantic + path validation pass.
 They are frozen: consumers (checkers, gate, CLI) cannot mutate shared state.
+
+Deep immutability (AEGIS-V11-P1.1 F-28): dataclass(frozen=True) alone only
+stops attribute rebinding; nested dict/list values used to stay mutable.
+Every container field is now recursively frozen at construction time via
+deep_freeze (Mapping -> MappingProxyType over FRESH copies, list -> tuple),
+so mutating the original input afterwards cannot affect a model.
+MappingProxyType is not serializable by json.dumps, therefore each model
+exposes to_dict() (recursive thaw); summary() keeps its original shape.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, Optional, Tuple
+
+
+def deep_freeze(value: Any) -> Any:
+    """Recursively freeze containers, COPYING them (F-28).
+
+    Mapping -> MappingProxyType over a fresh dict; list/tuple -> tuple;
+    set/frozenset -> frozenset; anything else passes through unchanged.
+    Because every container is copied, mutating the original input after
+    model construction cannot affect the model.
+    """
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: deep_freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(deep_freeze(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(deep_freeze(v) for v in value)
+    return value
+
+
+def thaw(value: Any) -> Any:
+    """Inverse of deep_freeze for JSON serialization (F-28).
+
+    Mapping -> dict, tuple -> list, frozenset -> deterministic list,
+    Path -> str; anything else passes through unchanged. MappingProxyType
+    is not serializable by json.dumps, so models expose to_dict().
+    """
+    if isinstance(value, Mapping):
+        return {k: thaw(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [thaw(v) for v in value]
+    if isinstance(value, frozenset):
+        return [thaw(v) for v in sorted(value, key=repr)]
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def _freeze_container_fields(obj: Any) -> None:
+    """__post_init__ helper: deep-freeze every container field in place.
+
+    Uses object.__setattr__ because the dataclasses are frozen; scalar and
+    Path fields are untouched.
+    """
+    for f in fields(obj):
+        value = getattr(obj, f.name)
+        if isinstance(value, (Mapping, list, tuple, set, frozenset)):
+            object.__setattr__(obj, f.name, deep_freeze(value))
 
 
 @dataclass(frozen=True)
@@ -28,6 +85,17 @@ class Command:
     argv: Tuple[str, ...]
     working_dir: Path
     timeout_seconds: int = 600
+
+    def __post_init__(self) -> None:
+        _freeze_container_fields(self)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "argv": list(self.argv),
+            "working_dir": str(self.working_dir),
+            "timeout_seconds": self.timeout_seconds,
+        }
 
 
 @dataclass(frozen=True)
@@ -45,6 +113,23 @@ class Module:
     allowed_dependencies: Tuple[str, ...] = ()
     public_services: Tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        _freeze_container_fields(self)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "module_id": self.module_id,
+            "module_path": str(self.module_path),
+            "kind": self.kind,
+            "source_roots": [str(p) for p in self.source_roots],
+            "test_roots": [str(p) for p in self.test_roots],
+            "mapper_roots": [str(p) for p in self.mapper_roots],
+            "package_prefix": self.package_prefix,
+            "owned_tables": list(self.owned_tables),
+            "allowed_dependencies": list(self.allowed_dependencies),
+            "public_services": list(self.public_services),
+        }
+
 
 @dataclass(frozen=True)
 class Governance:
@@ -55,6 +140,18 @@ class Governance:
     baseline_path: Optional[Path] = None
     exceptions_path: Optional[Path] = None
     checker_settings: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _freeze_container_fields(self)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "applicable_profiles": list(self.applicable_profiles),
+            "baseline_path": str(self.baseline_path) if self.baseline_path is not None else None,
+            "exceptions_path": str(self.exceptions_path) if self.exceptions_path is not None else None,
+            "checker_settings": thaw(self.checker_settings),
+        }
 
 
 @dataclass(frozen=True)
@@ -70,6 +167,23 @@ class ProjectConfig:
     modules: Tuple[Module, ...]
     commands: Tuple[Command, ...]
     governance: Governance
+
+    def __post_init__(self) -> None:
+        _freeze_container_fields(self)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Full JSON-serializable representation (recursive thaw, F-28)."""
+        return {
+            "schema_version": self.schema_version,
+            "project_id": self.project_id,
+            "project_name": self.project_name,
+            "project_root": str(self.project_root),
+            "config_file": str(self.config_file),
+            "technology": thaw(self.technology),
+            "modules": [m.to_dict() for m in self.modules],
+            "commands": [c.to_dict() for c in self.commands],
+            "governance": self.governance.to_dict(),
+        }
 
     def module(self, module_id: str) -> Optional[Module]:
         """Look up a module by id; None when absent."""

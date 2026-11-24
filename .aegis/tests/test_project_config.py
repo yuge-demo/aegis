@@ -11,12 +11,15 @@ Run:
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any, cast
 
 # Bootstrap import path from THIS FILE's location (never cwd).
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -32,6 +35,7 @@ from core import (  # noqa: E402
     load_config_or_raise,
 )
 from core import loader as loader_mod  # noqa: E402
+from core import models as models_mod  # noqa: E402
 from core import validator as validator_mod  # noqa: E402
 
 SINGLE_MODULE = """\
@@ -610,6 +614,390 @@ class TestCoreSafety(unittest.TestCase):
         self.assertEqual(mode_spec["enum"], ["observe", "review", "enforce"])
         self.assertEqual(schema["unknown_fields_policy"], "reject")
         self.assertEqual(schema["fields"]["schema_version"]["enum"], [1])
+
+
+class TestDuplicateKeyDetection(ConfigTestBase):
+    """F-26: duplicate mapping keys rejected at any depth; alias/merge semantics."""
+
+    _MODULES_BLOCK = (
+        "modules:\n"
+        '  - module_id: core\n'
+        '    module_path: "."\n'
+        "    kind: java\n"
+        '    source_roots: ["src/main/java"]\n'
+        '    test_roots: ["src/test/java"]\n'
+        "    package_prefix: com.example.core\n"
+        "    owned_tables: [app_user, app_order]\n"
+        "    allowed_dependencies: []\n"
+    )
+
+    def _dup_issue(self, r):
+        dups = [i for i in r.issues if i.code == Code.DUPLICATE_YAML_KEY]
+        self.assertEqual(len(dups), 1, r.issues)
+        return dups[0]
+
+    def test_duplicate_project_id_rejected(self):
+        text = SINGLE_MODULE.replace(
+            "  project_id: demo-single\n",
+            "  project_id: demo-single\n  project_id: demo-other\n")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.config)
+        self.assertEqual(categories(r), {Category.STRUCTURE})
+        issue = self._dup_issue(r)
+        self.assertIn("'project_id'", issue.message)
+        self.assertEqual(issue.message.count("line "), 2)  # both locations given
+
+    def test_duplicate_governance_mode_rejected(self):
+        text = SINGLE_MODULE.replace(
+            "  mode: observe\n", "  mode: observe\n  mode: enforce\n")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        issue = self._dup_issue(r)
+        self.assertIn("'mode'", issue.message)
+
+    def test_nested_duplicate_field_rejected(self):
+        text = SINGLE_MODULE.replace(
+            'technology:\n  java: {enabled: true, version: "17", build_tool: maven}\n',
+            "technology:\n  java:\n    enabled: true\n"
+            '    version: "17"\n    build_tool: maven\n    enabled: false\n')
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIn("'enabled'", self._dup_issue(r).message)
+
+    def test_same_field_name_different_mappings_ok(self):
+        # Same field name AND same value in sibling mappings must not be
+        # flagged (per-mapping detection, not a global key set).
+        new_block = (
+            "modules:\n"
+            '  - module_id: alpha\n    module_path: "alpha"\n    kind: java\n'
+            '    source_roots: ["src/main/java"]\n'
+            '  - module_id: beta\n    module_path: "beta"\n    kind: java\n'
+            '    source_roots: ["src/main/java"]\n'
+        )
+        text = SINGLE_MODULE.replace(self._MODULES_BLOCK, new_block)
+        self.assertIn("alpha", text)
+        r = self.load(text)
+        self.assertTrue(r.ok, r.issues)
+        self.assertEqual(len(ok_config(r).modules), 2)
+        # 'enabled' under two different technology entries is also legal.
+        text2 = SINGLE_MODULE.replace(
+            'technology:\n  java: {enabled: true, version: "17", build_tool: maven}\n',
+            'technology:\n  java: {enabled: true, version: "17", build_tool: maven}\n'
+            "  python: {enabled: false}\n")
+        r2 = self.load(text2)
+        self.assertTrue(r2.ok, r2.issues)
+
+    def test_alias_scalar_value_ok(self):
+        text = SINGLE_MODULE.replace(
+            'project:\n  project_id: demo-single\n  project_name: Demo Single Module\n  root: ".."\n',
+            'project:\n  project_id: &pid demo-alias\n  project_name: *pid\n  root: ".."\n')
+        r = self.load(text)
+        self.assertTrue(r.ok, r.issues)
+        self.assertEqual(ok_config(r).project_name, "demo-alias")
+
+    def test_duplicate_key_via_alias_rejected(self):
+        text = SINGLE_MODULE.replace(
+            'project:\n  project_id: demo-single\n  project_name: Demo Single Module\n  root: ".."\n',
+            'project:\n  &k project_id: demo-x\n  *k : other\n'
+            '  project_name: Demo\n  root: ".."\n')
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIn("'project_id'", self._dup_issue(r).message)
+
+    def test_merge_key_override_ok(self):
+        new_block = (
+            "modules:\n"
+            "  - &base\n"
+            "    module_id: alpha\n"
+            '    module_path: "alpha"\n'
+            "    kind: java\n"
+            "  - <<: *base\n"
+            "    module_id: beta\n"
+            '    module_path: "beta"\n'
+        )
+        text = SINGLE_MODULE.replace(self._MODULES_BLOCK, new_block)
+        r = self.load(text)
+        self.assertTrue(r.ok, r.issues)
+        cfg = ok_config(r)
+        self.assertEqual(ok_module(cfg, "beta").kind, "java")  # merged default
+
+    def test_merge_multiple_sources_earlier_wins(self):
+        new_block = (
+            "modules:\n"
+            '  - &m1 {module_id: alpha, module_path: "alpha", kind: java}\n'
+            '  - &m2 {module_id: beta, module_path: "beta", kind: frontend}\n'
+            "  - <<: [*m1, *m2]\n"
+            "    module_id: gamma\n"
+            '    module_path: "gamma"\n'
+        )
+        text = SINGLE_MODULE.replace(self._MODULES_BLOCK, new_block)
+        r = self.load(text)
+        self.assertTrue(r.ok, r.issues)
+        self.assertEqual(ok_module(ok_config(r), "gamma").kind, "java")
+
+    def test_duplicate_explicit_key_with_merge_rejected(self):
+        new_block = (
+            "modules:\n"
+            '  - &m1 {module_id: alpha, module_path: "alpha", kind: java}\n'
+            "  - <<: *m1\n"
+            "    module_id: beta\n"
+            "    module_id: gamma\n"
+            '    module_path: "beta"\n'
+        )
+        text = SINGLE_MODULE.replace(self._MODULES_BLOCK, new_block)
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIn("'module_id'", self._dup_issue(r).message)
+
+    def test_duplicate_inside_merge_source_rejected(self):
+        new_block = (
+            "modules:\n"
+            "  - &m1\n"
+            "    module_id: alpha\n"
+            "    module_id: alpha2\n"
+            '    module_path: "alpha"\n'
+            "  - <<: *m1\n"
+            "    module_id: beta\n"
+            '    module_path: "beta"\n'
+        )
+        text = SINGLE_MODULE.replace(self._MODULES_BLOCK, new_block)
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIn("'module_id'", self._dup_issue(r).message)
+
+    def test_duplicate_inside_inline_flow_merge_source_rejected(self):
+        # flatten_mapping splices anonymous inline sources into the parent
+        # without constructing them standalone — the pre-pass must walk them.
+        text = SINGLE_MODULE.replace(
+            "governance:\n  mode: observe",
+            "governance:\n  <<: {mode: observe, mode: enforce}")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIn("'mode'", self._dup_issue(r).message)
+
+    def test_duplicate_inside_inline_block_merge_source_rejected(self):
+        text = SINGLE_MODULE.replace(
+            "governance:\n  mode: observe",
+            "governance:\n  <<:\n    mode: observe\n    mode: enforce")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIn("'mode'", self._dup_issue(r).message)
+
+    def test_duplicate_inside_inline_merge_sequence_rejected(self):
+        text = SINGLE_MODULE.replace(
+            "governance:\n  mode: observe",
+            "governance:\n  <<: [{mode: observe}, {mode: review, mode: enforce}]")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIn("'mode'", self._dup_issue(r).message)
+
+    def test_inline_merge_override_without_duplicates_ok(self):
+        text = SINGLE_MODULE.replace(
+            "governance:\n  mode: observe",
+            "governance:\n  <<: {mode: enforce}\n  mode: observe")
+        r = self.load(text)
+        self.assertTrue(r.ok, r.issues)
+        self.assertEqual(ok_config(r).governance.mode, "observe")
+
+    def test_python_tag_still_rejected_and_not_executed(self):
+        marker = Path(self.tmp) / "pwned-p11"
+        text = SINGLE_MODULE + (
+            "evil: !!python/object/apply:os.system ['touch " + str(marker) + "']\n")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.config)
+        self.assertIn(Code.YAML_PARSE_ERROR, codes(r))
+        self.assertFalse(marker.exists(), "safe constructors must not execute tags")
+
+    def test_template_still_loads(self):
+        template = (_AEGIS_DIR.parent / "templates" / "project"
+                    / "aegis-project.yaml.template")
+        self.assertTrue(template.is_file())
+        r = self.load(template.read_text(encoding="utf-8"))
+        self.assertTrue(r.ok, r.issues)
+        self.assertEqual(len(ok_config(r).modules), 2)
+
+    def test_duplicate_keys_accumulate_single_issue_and_fail_closed(self):
+        # Two duplicates in different mappings: first detected rejects the
+        # document (fail-closed), no partial config is ever returned.
+        text = SINGLE_MODULE.replace(
+            "  project_id: demo-single\n",
+            "  project_id: demo-single\n  project_id: demo-other\n")
+        text = text.replace("  mode: observe\n", "  mode: observe\n  mode: review\n")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.config)
+        self.assertIn(Code.DUPLICATE_YAML_KEY, codes(r))
+
+
+class TestEncodingAndReadErrors(ConfigTestBase):
+    """F-27: invalid UTF-8, BOM, empty, missing and unreadable files."""
+
+    def test_invalid_utf8_bytes_structured(self):
+        p = write_config(self.tmp, SINGLE_MODULE)
+        p.write_bytes(b"schema_version: 1\nproject:\n  project_name: \xff\xfe\n")
+        r = load_config(p)
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.config)
+        self.assertEqual(codes(r), {Code.CONFIG_ENCODING_ERROR})
+        self.assertEqual(categories(r), {Category.STRUCTURE})
+        msg = r.issues[0].message
+        self.assertIn("UTF-8", msg)
+        self.assertNotIn("UnicodeDecodeError", msg)  # no raw exception leak
+        self.assertNotIn("Traceback", msg)
+
+    def test_encoding_error_never_escapes(self):
+        p = write_config(self.tmp, SINGLE_MODULE)
+        p.write_bytes(b"\xff\xfe\xfa")
+        r = load_config(p)  # must RETURN, not raise
+        self.assertFalse(r.ok)
+        with self.assertRaises(ConfigValidationError) as ctx:
+            load_config_or_raise(p)
+        self.assertEqual(ctx.exception.issues[0].code, Code.CONFIG_ENCODING_ERROR)
+
+    def test_empty_file_not_a_mapping(self):
+        r = self.load("")
+        self.assertFalse(r.ok)
+        self.assertEqual(codes(r), {Code.NOT_A_MAPPING})
+        self.assertEqual(categories(r), {Category.STRUCTURE})
+
+    def test_normal_utf8_chinese_ok(self):
+        text = SINGLE_MODULE.replace("Demo Single Module", "示例项目")
+        r = self.load(text)
+        self.assertTrue(r.ok, r.issues)
+        self.assertEqual(ok_config(r).project_name, "示例项目")
+
+    def test_utf8_bom_tolerated(self):
+        p = write_config(self.tmp, SINGLE_MODULE)
+        p.write_bytes(b"\xef\xbb\xbf" + SINGLE_MODULE.encode("utf-8"))
+        r = load_config(p)
+        self.assertTrue(r.ok, r.issues)
+        self.assertEqual(ok_config(r).project_id, "demo-single")
+
+    def test_missing_file_environment(self):
+        r = load_config(Path(self.tmp) / "does-not-exist.yaml")
+        self.assertFalse(r.ok)
+        self.assertEqual(codes(r), {Code.CONFIG_NOT_FOUND})
+        self.assertEqual(categories(r), {Category.ENVIRONMENT})
+
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses file permissions")
+    def test_unreadable_file_environment(self):
+        p = write_config(self.tmp, SINGLE_MODULE)
+        p.chmod(0o000)
+        try:
+            r = load_config(p)
+        finally:
+            p.chmod(0o600)
+        self.assertFalse(r.ok)
+        self.assertEqual(codes(r), {Code.CONFIG_READ_ERROR})
+        self.assertEqual(categories(r), {Category.ENVIRONMENT})
+
+
+class TestDeepImmutability(ConfigTestBase):
+    """F-28: recursive freezing, input isolation, JSON serialization."""
+
+    def test_top_level_mapping_mutation_fails(self):
+        cfg = ok_config(self.load(SINGLE_MODULE))
+        # Any-typed views: the mutations below are deliberately illegal at
+        # runtime (that is what the test proves); casts keep Pyright honest.
+        tech: Any = cfg.technology
+        settings: Any = cfg.governance.checker_settings
+        with self.assertRaises(TypeError):
+            tech["java"] = {}
+        with self.assertRaises(TypeError):
+            settings["gate"] = {}
+
+    def test_deep_mapping_mutation_fails(self):
+        cfg = ok_config(self.load(SINGLE_MODULE))
+        tech: Any = cfg.technology
+        settings: Any = cfg.governance.checker_settings
+        with self.assertRaises(TypeError):
+            tech["java"]["enabled"] = False
+        with self.assertRaises(TypeError):
+            settings["gate"]["zero_files_policy"] = "PASS"
+
+    def test_nested_list_mutation_fails(self):
+        cfg = ok_config(self.load(SINGLE_MODULE))
+        m = ok_module(cfg, "core")
+        self.assertIsInstance(m.owned_tables, tuple)
+        tables: Any = m.owned_tables
+        with self.assertRaises(AttributeError):
+            tables.append("intruder")
+        with self.assertRaises(TypeError):
+            tables[0] = "intruder"
+        c = ok_command(cfg, "build")
+        self.assertIsInstance(c.argv, tuple)
+        argv: Any = c.argv
+        with self.assertRaises(AttributeError):
+            argv.append("intruder")
+        # A list handed in directly is frozen too.
+        m2 = models_mod.Module(module_id="m2", module_path=Path(self.tmp),
+                               source_roots=cast(Any, ["src"]))
+        self.assertIsInstance(m2.source_roots, tuple)
+
+    def test_original_input_mutation_isolated(self):
+        raw: dict = {"gate": {"zero_files_policy": "BLOCKED", "skipped_policy": "BLOCKED"}}
+        g = models_mod.Governance(checker_settings=raw)
+        raw["gate"]["zero_files_policy"] = "PASS"
+        raw["extra"] = 1
+        self.assertEqual(g.checker_settings["gate"]["zero_files_policy"], "BLOCKED")
+        self.assertNotIn("extra", g.checker_settings)
+        # deep_freeze copies at every level.
+        d: dict = {"a": {"b": [1, 2]}}
+        f = models_mod.deep_freeze(d)
+        d["a"]["b"].append(3)
+        d["a"]["c"] = 9
+        self.assertEqual(f["a"]["b"], (1, 2))
+        self.assertNotIn("c", f["a"])
+
+    def test_model_json_serializable(self):
+        r = self.load(SINGLE_MODULE)
+        cfg = ok_config(r)
+        d = json.loads(json.dumps(cfg.to_dict()))
+        self.assertEqual(d["project_id"], "demo-single")
+        self.assertEqual(d["governance"]["checker_settings"]["gate"]
+                         ["zero_files_policy"], "BLOCKED")
+        self.assertEqual(d["modules"][0]["owned_tables"], ["app_user", "app_order"])
+        # Existing interfaces stay serializable.
+        json.dumps(r.to_dict())
+        json.dumps(cfg.summary())
+        json.dumps(cfg.governance.to_dict())
+
+    def test_serialization_deterministic(self):
+        cfg = ok_config(self.load(SINGLE_MODULE))
+        s1 = json.dumps(cfg.to_dict(), sort_keys=True)
+        s2 = json.dumps(cfg.to_dict(), sort_keys=True)
+        self.assertEqual(s1, s2)
+        self.assertEqual(json.dumps(cfg.to_dict()), json.dumps(cfg.to_dict()))
+        cfg2 = ok_config(self.load(SINGLE_MODULE))
+        self.assertEqual(json.dumps(cfg2.to_dict(), sort_keys=True), s1)
+
+    def test_frozen_dataclass_preserved(self):
+        cfg = ok_config(self.load(SINGLE_MODULE))
+        # Deliberately illegal rebindings (Any views) — frozen must raise.
+        cfg_any: Any = cfg
+        m_any: Any = ok_module(cfg, "core")
+        c_any: Any = ok_command(cfg, "build")
+        g_any: Any = cfg.governance
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            cfg_any.project_id = "other"
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            m_any.module_id = "other"
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            c_any.id = "other"
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            g_any.mode = "enforce"
+
+    def test_deep_freeze_and_thaw_roundtrip(self):
+        original = {"l": [{"x": 1}], "t": (1, 2), "s": "keep"}
+        frozen = models_mod.deep_freeze(original)
+        self.assertIsInstance(frozen, MappingProxyType)
+        self.assertIsInstance(frozen["l"], tuple)
+        self.assertIsInstance(frozen["l"][0], MappingProxyType)
+        self.assertEqual(models_mod.thaw(frozen),
+                         {"l": [{"x": 1}], "t": [1, 2], "s": "keep"})
+        self.assertEqual(frozen["s"], "keep")
 
 
 if __name__ == "__main__":

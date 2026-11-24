@@ -12,6 +12,25 @@ Contract (AEGIS-V11-P1-I01 §3/§4):
 Public API:
     load_config(path, *, check_environment=False) -> ConfigResult
     load_config_or_raise(path, ...) -> ProjectConfig   (raises ConfigValidationError)
+
+Integrity hardening (AEGIS-V11-P1.1):
+- F-26: yaml.safe_load silently lets a later duplicate mapping key win. A
+  SafeLoader subclass (_AegisSafeLoader) adds duplicate-key rejection in
+  construct_mapping and runs as a construction PRE-PASS; the canonical parse
+  below stays yaml.safe_load and SafeLoader's safe constructors are never
+  relaxed. Duplicate-key semantics:
+    * duplicate EXPLICIT keys in any mapping at any depth -> rejected with
+      the key and both 1-based line numbers;
+    * '<<' merge keys keep standard YAML semantics: merged keys are defaults,
+      explicit keys legally override them (not a duplicate); with several
+      merge sources the earlier source wins; each merge source mapping —
+      anchored OR inline anonymous — is itself checked for duplicate explicit
+      keys, recursively (including sources inside a merge sequence);
+    * aliases (&anchor / *ref) are legal; two keys resolving to the same
+      value (even via an alias) are duplicates and rejected.
+- F-27: the file is read as utf-8-sig (a leading UTF-8 BOM is tolerated and
+  stripped). UnicodeDecodeError is captured as a STRUCTURE issue with code
+  CONFIG_ENCODING_ERROR and a controlled message (no raw exception leaks).
 """
 
 from __future__ import annotations
@@ -31,6 +50,81 @@ except ImportError:  # pragma: no cover - exercised via monkeypatch in tests
     yaml = None
 
 _PROFILES_DIR = Path(__file__).resolve().parent.parent / "governance" / "profiles"
+
+
+if yaml is not None:
+    # Captured while 'yaml' is narrowed to non-None: Pyright does not carry
+    # the Optional narrowing into method bodies of the class below.
+    _MappingNode = yaml.MappingNode
+    _SequenceNode = yaml.SequenceNode
+
+    class _DuplicateKeyError(yaml.YAMLError):
+        """A mapping declared the same explicit key twice (F-26)."""
+
+        def __init__(self, key: Any, first_line: int, duplicate_line: int):
+            self.key = key
+            self.first_line = first_line
+            self.duplicate_line = duplicate_line
+            super().__init__(
+                f"duplicate mapping key {key!r} "
+                f"(first defined at line {first_line}, repeated at line {duplicate_line})"
+            )
+
+    class _AegisSafeLoader(yaml.SafeLoader):
+        """SafeLoader + duplicate-key rejection (F-26).
+
+        Only construct_mapping is overridden; every other constructor is
+        inherited unchanged from SafeLoader, so !!python/... tags remain
+        rejected exactly as with yaml.safe_load. No unsafe constructor is
+        ever added.
+        """
+
+        def construct_mapping(self, node, deep=False):
+            self._reject_duplicate_keys(node, deep)
+            return super().construct_mapping(node, deep=deep)
+
+        def _reject_duplicate_keys(self, node, deep):
+            # Check EXPLICIT keys before merge expansion. '<<' entries are
+            # skipped in the parent: merged defaults may legally be overridden
+            # by explicit keys (standard YAML merge semantics). Each merge
+            # source's OWN explicit keys are walked recursively here —
+            # flatten_mapping splices inline (anonymous) sources into the
+            # parent without ever constructing them as standalone mappings,
+            # so a source-internal duplicate would otherwise slip through.
+            seen = {}
+            for key_node, value_node in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    if isinstance(value_node, _MappingNode):
+                        self._reject_duplicate_keys(value_node, deep)
+                    elif isinstance(value_node, _SequenceNode):
+                        for sub in value_node.value:
+                            if isinstance(sub, _MappingNode):
+                                self._reject_duplicate_keys(sub, deep)
+                    continue
+                key = self.construct_object(key_node, deep=deep)
+                try:
+                    hash(key)
+                except TypeError:
+                    # Unhashable key: SafeLoader raises its standard error.
+                    continue
+                line = key_node.start_mark.line + 1
+                if key in seen:
+                    raise _DuplicateKeyError(key, seen[key], line)
+                seen[key] = line
+
+
+def _check_duplicate_keys(text: str) -> None:
+    """Construction pre-pass whose only purpose is duplicate-key rejection.
+
+    Drives a SafeLoader subclass instance directly — the same machinery
+    yaml.safe_load uses internally. The constructed data is discarded; the
+    canonical parse in load_config remains yaml.safe_load.
+    """
+    loader = _AegisSafeLoader(text)
+    try:
+        loader.get_single_data()
+    finally:
+        loader.dispose()
 
 
 @dataclass
@@ -90,11 +184,33 @@ def load_config(config_path: Any, *, check_environment: bool = False) -> ConfigR
         issues.append(ConfigIssue(Category.ENVIRONMENT, Code.CONFIG_NOT_FOUND, "$",
                                   f"config file not found: {path}"))
         return ConfigResult(None, tuple(issues))
+    # F-27: utf-8-sig tolerates/strips a leading UTF-8 BOM; invalid bytes are
+    # a STRUCTURE issue, never an escaping UnicodeDecodeError.
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        issues.append(ConfigIssue(
+            Category.STRUCTURE, Code.CONFIG_ENCODING_ERROR, "$",
+            f"config file is not valid UTF-8 (invalid byte(s) at offset "
+            f"{exc.start}..{exc.end}); re-save the file as UTF-8"))
+        return ConfigResult(None, tuple(issues))
     except OSError as exc:
         issues.append(ConfigIssue(Category.ENVIRONMENT, Code.CONFIG_READ_ERROR, "$",
                                   f"cannot read config file: {exc}"))
+        return ConfigResult(None, tuple(issues))
+
+    # F-26: duplicate-key pre-pass (SafeLoader subclass). The canonical parse
+    # below remains yaml.safe_load; parse failures use the same issue shape.
+    try:
+        _check_duplicate_keys(text)
+    except _DuplicateKeyError as exc:
+        issues.append(ConfigIssue(Category.STRUCTURE, Code.DUPLICATE_YAML_KEY, "$",
+                                  str(exc)))
+        return ConfigResult(None, tuple(issues))
+    except yaml.YAMLError as exc:
+        issues.append(ConfigIssue(Category.STRUCTURE, Code.YAML_PARSE_ERROR, "$",
+                                  f"YAML parse failed (safe_load only; arbitrary tags are "
+                                  f"rejected): {exc}"))
         return ConfigResult(None, tuple(issues))
 
     try:
