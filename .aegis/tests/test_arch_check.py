@@ -867,6 +867,18 @@ class TestGateMarkerContract(FixtureCase):
         self.assertIn("NEW_VIOLATION", proc.stdout)
         self.assertNotIn("WRITE", proc.stdout)
 
+    def test_compliant_run_emits_no_gate_markers(self):
+        # Regression: the zero-count summary line used to print the literal
+        # NEW_VIOLATION token, so gate-check's substring match escalated a
+        # fully compliant project to REVIEW. Markers are per-finding only.
+        cfg = build_fixture_a(self.root)
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--config", str(cfg)],
+            cwd=self.root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0)
+        self.assertNotIn("NEW_VIOLATION", proc.stdout)
+        self.assertNotIn("WRITE", proc.stdout)
+
 
 class TestArtifactContract(FixtureCase):
     def test_completed_run_writes_baseline_compatible_artifact(self):

@@ -803,9 +803,12 @@ def print_report(report: Dict[str, Any]) -> None:
     for sf in report["structure_findings"]:
         print(f"[{sf['severity']}] {sf['code']}: {sf['detail']}")
     print("--- ARCH-002: dependency adjudication ---")
-    print(f"  findings: {s['total_findings']} (NEW_VIOLATION: {s['new_violations']}, "
-          f"EXISTING_EXCEPTION: {s['existing_exceptions']}, EXPIRED_EXCEPTION: {s['expired_exceptions']}, "
-          f"COMPLIANT: {s['compliant']}, CROSS_MODULE: {s['cross_module']})")
+    # Count labels stay lowercase on purpose: gate-check substring-matches
+    # stdout for NEW_VIOLATION/WRITE, so the summary must never emit those
+    # tokens — even at zero — or a compliant project would be escalated.
+    print(f"  findings: {s['total_findings']} (new={s['new_violations']}, "
+          f"exceptions={s['existing_exceptions']}, expired={s['expired_exceptions']}, "
+          f"compliant={s['compliant']}, cross_module={s['cross_module']})")
     for f in report["findings"]:
         if f["classification"] == "NEW_VIOLATION":
             # gate-check markers: NEW_VIOLATION + WRITE -> BLOCK, else REVIEW

@@ -88,7 +88,7 @@ arch-check.py 保持单文件脚本（与同目录 checker 一致），内部按
 
 ## 3. Gate 2 — 检测准确性 / 例外匹配 / 循环识别
 
-**结论：PASS（含一处审查发现并已修复的缺陷）。**
+**结论：PASS（含两处审查/验证发现并已修复的缺陷，见 §3.2、§3.5）。**
 
 ### 3.1 注入检测准确性（7/7 形式）
 
@@ -115,6 +115,13 @@ arch-check.py 保持单文件脚本（与同目录 checker 一致），内部按
 - 测试覆盖全部 BLOCKED/UNKNOWN 路径：NO_MODULES/NO_JAVA_MODULES/MODULE_PATH_MISSING/SOURCE_ROOT_MISSING/NO_SOURCE_ROOTS/PACKAGE_PREFIX_MISSING/AGGREGATOR_AS_MODULE/ALL_SOURCES_EMPTY/PACKAGE_MAPPING_EMPTY/EXCEPTIONS_INVALID 等。
 - 不同运行目录：从无关 cwd 以 --config 绝对路径运行，结果与项目内运行一致（路径锚定配置目录，非 os.getcwd()）。
 
+### 3.5 提交后 ad-hoc 复验发现：摘要行 gate 词元污染（已修复，追加提交）
+
+- **缺陷**：首版 print_report 的计数摘要行无条件打印 `NEW_VIOLATION: 0` 等大写分类名。冻结 gate-check 按 stdout **子串**匹配 `NEW_VIOLATION`/`WRITE` → 完全合规的项目也会被判 REVIEW，PASS 不可达。v1.0.0 摘要标签为 `ARCH-002 VIOLATIONS:` 等（不含 gate 词元），词元仅在真有违规的明细行输出（v1.0.0:505，受 `if violations:` 保护）——新版摘要行偏离了该隐式契约。
+- **发现途径**：提交 930aa94 后的 ad-hoc 定向验证（合规 fixture A 走真实 gate 分类路径）暴露；既有 unittest 无一断言摘要行格式，故套件未拦截。
+- **修复**：摘要行改小写中性标签（`new=/exceptions=/expired=/compliant=/cross_module=`），gate 词元只出现在逐条违规/过期例外标记行（语义不变）；代码内注释固化该契约。新增回归测试 `test_compliant_run_emits_gate_markers`（真实子进程跑合规 fixture A：exit 0 且 stdout 不含 `NEW_VIOLATION`/`WRITE`）。
+- **修复后证据**：定向 48/48、全量 128/128、ad-hoc 8/8（§4.2）、CI 逐项 IDENTICAL（§4.3）。
+
 ## 4. Gate 3 — 完整测试 / 基线对比 / Diff 审查
 
 **结论：PASS。**
@@ -123,8 +130,8 @@ arch-check.py 保持单文件脚本（与同目录 checker 一致），内部按
 
 | 套件 | 结果 |
 |---|---|
-| arch 定向套件 `unittest discover -p test_arch_check.py` | **47/47 OK**（0.809s） |
-| 全量套件 `unittest discover -s .aegis/tests -t .aegis` | **127/127 OK**（1.028s）= 原有 80 + 新增 47 |
+| arch 定向套件 `unittest discover -p test_arch_check.py` | **48/48 OK**（0.779s，含摘要行回归测试） |
+| 全量套件 `unittest discover -s .aegis/tests -t .aegis` | **128/128 OK**（1.108s）= 原有 80 + 新增 48 |
 | 改动前基线（P1.1.1） | 80/80（本次未删除/弱化任何原有测试） |
 
 fixtures 全部 tempfile 独立目录：A 单模块 Maven、B 多模块+多级 aggregator（platform→core/biz）、C Java+Vue 混合；不依赖真实业务仓库/数据库。
@@ -134,11 +141,12 @@ fixtures 全部 tempfile 独立目录：A 单模块 Maven、B 多模块+多级 a
 - baseline-check.py `init` exit 0 + `compare` exit 0，直接消费新 arch 产出的 phase2.1-scan.json；baseline.yaml 9 条边全部 hash 可解析（无 MISSING）→ file 项目根相对路径契约成立。
 - gate-check `classify_gate`（冻结代码原样 exec）对真实 arch 输出：PASS+NEW_VIOLATION+WRITE→BLOCK、仅 NEW_VIOLATION→REVIEW、无标记→PASS、FAIL→FAIL，全部符合。
 - 真实 CLI 从无关 cwd 运行 exit 0 且标记齐全。
+- **修复后复验（hermes-verify-p2a-gatefix-*，8/8 PASS，脚本与 scratch 已清理）**：C1 fixture B→gate BLOCK；C2 合规 fixture A→stdout 无 gate 词元、gate PASS（§3.5 回归点）；C3 缺配置→exit 2 + BLOCKED CONFIG_NOT_FOUND；C4 READ-only 违规→gate REVIEW；C5 过期例外→标记齐全、gate BLOCK；C6 baseline init/compare exit 0 无 MISSING；C7 工件契约字段+相对路径；C8 零扫描→exit 2 BLOCKED。
 - 标注：以上为定向 ad-hoc 验证（非仓库 canonical suite 的一部分），与 unittest 套件证据并列。
 
 ### 4.3 仓库级 CI 基线对比（历史 FAIL 与本次新增严格区分）
 
-执行 `gate-check.py ci`，报告 phase5-1795501113.json 对照历史基线 phase5-1795492862.json：
+执行 `gate-check.py ci`，修复后报告 phase5-1795502753.json 对照历史基线 phase5-1795492862.json（修复前中间报告 phase5-1795501113.json 亦逐项一致）：
 
 | checker | 历史 | 本次 | 判定 |
 |---|---|---|---|
@@ -154,7 +162,7 @@ fixtures 全部 tempfile 独立目录：A 单模块 Maven、B 多模块+多级 a
 
 ### 4.4 Diff 审查与安全扫描
 
-- 改动面：`.aegis/scripts/arch-check.py`（+787/−568，终态 867 行、32 函数、无 >100 行函数）；新增 `.aegis/tests/test_arch_check.py`（896 行、47 测试）；新增本报告。**禁改清单零触碰**（git status 核实：core/schema/templates/policies/其他 checker/hook/CI/baseline 均未动；两份 Phase 0 未跟踪文档属其他会话，未暂存）。
+- 改动面：`.aegis/scripts/arch-check.py`（终态 870 行、32 函数、无 >100 行函数）；新增 `.aegis/tests/test_arch_check.py`（908 行、48 测试）；新增本报告。**禁改清单零触碰**（git status 核实：core/schema/templates/policies/其他 checker/hook/CI/baseline 均未动；两份 Phase 0 未跟踪文档属其他会话，未暂存）。
 - EQ-06：无文件删除；内嵌测试迁移前反向依赖 grep 已执行（无外部调用者）。
 - 静态安全：py_compile 通过；AST 扫描无 eval/exec/compile/os.system/os.getcwd/subprocess/pty/ctypes/yaml.load 等禁用调用/导入；YAML 仅 safe_load；pom 仅 stdlib ElementTree。
 - 密钥扫描：gitleaks protect --staged（提交前执行，结果见 §6）。
@@ -171,9 +179,10 @@ fixtures 全部 tempfile 独立目录：A 单模块 Maven、B 多模块+多级 a
   2. 结构发现/解析/判定/报告分层，Gradle/Python 扩展点保留不实现；
   3. 注入检测与例外键语义逐字保留 v1.0.0，新增 file:line 证据与 expires 能力；
   4. 冻结 gate/baseline 契约优先：过期例外经 stdout 标记升级而非改 JSON 分类；
-  5. 零扫描一律 BLOCKED/UNKNOWN 且不写工件。
-- changed_files: .aegis/scripts/arch-check.py（重写）、.aegis/tests/test_arch_check.py（新增）、docs/aegis-v1.1-p2a-architecture-checker-report.md（新增）
-- verification_evidence: §4.1–4.4（47/47、127/127、CI 逐项 IDENTICAL、契约 ad-hoc 全过、AST/py_compile 清洁）
+  5. 零扫描一律 BLOCKED/UNKNOWN 且不写工件；
+  6. gate 词元（NEW_VIOLATION/WRITE）只允许出现在逐条违规标记行，计数摘要行用中性标签（§3.5 缺陷教训，代码注释固化）。
+- changed_files: .aegis/scripts/arch-check.py（重写 + §3.5 修复）、.aegis/tests/test_arch_check.py（新增 + 2 回归测试）、docs/aegis-v1.1-p2a-architecture-checker-report.md（新增）
+- verification_evidence: §4.1–4.4（48/48、128/128、CI 逐项 IDENTICAL、契约 ad-hoc 8/8、AST/py_compile 清洁）
 - exceptions: 无新增治理例外登记；验证局限=Pyright CLI 缺失（替代手段已列）
 - final_status: 完成，等待用户验收；未进入 P2-B
 
@@ -185,6 +194,13 @@ fixtures 全部 tempfile 独立目录：A 单模块 Maven、B 多模块+多级 a
 - main 与 aegis-v1.0.0 Tag 保持 668b296f 不变
 - 本提交 SHA 见 git log（报告与代码同提交，SHA 自引用无法预填）
 - gitleaks protect --staged: PASS（提交前执行）
+
+### 6.1 追加修复提交（§3.5，禁 amend 故独立提交）
+
+- 提交信息: `fix(aegis): keep gate tokens out of arch-check summary line`
+- 父提交: 930aa94（首版）；改动面: arch-check.py +6/−3、test_arch_check.py +12、本报告更新
+- 暂存方式: 逐文件 git add（3 个文件）；gitleaks protect --staged PASS；未 amend、未合并、未推送、未建 Tag
+- 本提交 SHA 见 git log（同上，自引用无法预填）
 
 ## 7. 未解决问题（含 EQ-16 技术债登记；assessments/ 被 gitignore，故登记于此）
 
