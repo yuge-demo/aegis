@@ -31,6 +31,15 @@ Integrity hardening (AEGIS-V11-P1.1):
 - F-27: the file is read as utf-8-sig (a leading UTF-8 BOM is tolerated and
   stripped). UnicodeDecodeError is captured as a STRUCTURE issue with code
   CONFIG_ENCODING_ERROR and a controlled message (no raw exception leaks).
+
+Recursive alias protection (AEGIS-V11-P1.1.1):
+- Cyclic &anchor/*alias structures (self merge sources, self-referencing
+  mappings/sequences, nested cycles) are rejected BEFORE construction with
+  code RECURSIVE_YAML_ALIAS (STRUCTURE). Detection walks the COMPOSED node
+  graph (yaml.compose, no Python objects built) tracking ancestor identity:
+  an alias composes to the same node object as its anchor, so a node that is
+  its own ancestor is a cycle, while a shared alias on sibling branches is
+  legal and stays valid. No RecursionError can escape load_config().
 """
 
 from __future__ import annotations
@@ -38,7 +47,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Set, Tuple
 
 from .errors import Category, Code, ConfigIssue, ConfigValidationError
 from .models import Command, Governance, Module, ProjectConfig
@@ -68,6 +77,17 @@ if yaml is not None:
             super().__init__(
                 f"duplicate mapping key {key!r} "
                 f"(first defined at line {first_line}, repeated at line {duplicate_line})"
+            )
+
+    class _RecursiveAliasError(yaml.YAMLError):
+        """A YAML alias refers back to one of its own ancestors (P1.1.1)."""
+
+        def __init__(self, line: int):
+            self.line = line
+            super().__init__(
+                f"recursive YAML alias: the node at line {line} refers back to "
+                f"an ancestor mapping/sequence (cyclic &anchor/*alias or << "
+                f"merge); recursive structures are not supported"
             )
 
     class _AegisSafeLoader(yaml.SafeLoader):
@@ -125,6 +145,44 @@ def _check_duplicate_keys(text: str) -> None:
         loader.get_single_data()
     finally:
         loader.dispose()
+
+
+def _check_recursive_aliases(text: str) -> None:
+    """Composition pre-pass rejecting cyclic YAML aliases (P1.1.1).
+
+    yaml.compose builds the node graph WITHOUT constructing Python objects:
+    every *alias resolves to the very same node object as its &anchor, so a
+    cycle is exactly a container node reachable from itself. Walking with an
+    ancestor-path set keyed on id(node) distinguishes a true cycle from a
+    legal shared alias: the same node may appear on sibling branches (it is
+    removed from the path when its subtree finishes); it is only illegal
+    when it is its own ancestor. Runs before construction, so neither the
+    duplicate-key pre-pass nor downstream validators ever see a cyclic
+    structure. Composition only — no constructor is added or relaxed.
+    """
+    if yaml is None:  # load_config already guards this; narrow for Pyright
+        return
+    node = yaml.compose(text, Loader=_AegisSafeLoader)
+    if node is None:
+        return
+    ancestors: Set[int] = set()
+
+    def walk(n) -> None:
+        if not isinstance(n, (_MappingNode, _SequenceNode)):
+            return  # scalars cannot participate in a cycle
+        if id(n) in ancestors:
+            raise _RecursiveAliasError(n.start_mark.line + 1)
+        ancestors.add(id(n))
+        if isinstance(n, _MappingNode):
+            for key_node, value_node in n.value:
+                walk(key_node)
+                walk(value_node)
+        else:
+            for item in n.value:
+                walk(item)
+        ancestors.remove(id(n))
+
+    walk(node)
 
 
 @dataclass
@@ -199,10 +257,17 @@ def load_config(config_path: Any, *, check_environment: bool = False) -> ConfigR
                                   f"cannot read config file: {exc}"))
         return ConfigResult(None, tuple(issues))
 
-    # F-26: duplicate-key pre-pass (SafeLoader subclass). The canonical parse
-    # below remains yaml.safe_load; parse failures use the same issue shape.
+    # P1.1.1: cyclic-alias pre-pass on the composed node graph (identity-based
+    # ancestor tracking), then the F-26 duplicate-key pre-pass (SafeLoader
+    # subclass). The canonical parse below remains yaml.safe_load; parse
+    # failures use the same issue shape.
     try:
+        _check_recursive_aliases(text)
         _check_duplicate_keys(text)
+    except _RecursiveAliasError as exc:
+        issues.append(ConfigIssue(Category.STRUCTURE, Code.RECURSIVE_YAML_ALIAS, "$",
+                                  str(exc)))
+        return ConfigResult(None, tuple(issues))
     except _DuplicateKeyError as exc:
         issues.append(ConfigIssue(Category.STRUCTURE, Code.DUPLICATE_YAML_KEY, "$",
                                   str(exc)))

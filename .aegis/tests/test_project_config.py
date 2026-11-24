@@ -1000,5 +1000,143 @@ class TestDeepImmutability(ConfigTestBase):
         self.assertEqual(frozen["s"], "keep")
 
 
+class TestRecursiveAliasProtection(ConfigTestBase):
+    """P1.1.1: cyclic YAML aliases must be rejected as structured STRUCTURE
+    issues (RECURSIVE_YAML_ALIAS) — never a leaking RecursionError. Legal
+    shared aliases and standard merge semantics must stay valid."""
+
+    def test_self_merge_cycle_rejected(self):
+        text = SINGLE_MODULE.replace(
+            "governance:\n  mode: observe",
+            "governance: &g\n  <<: *g\n  mode: observe")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.config)
+        self.assertIn(Code.RECURSIVE_YAML_ALIAS, codes(r))
+        self.assertEqual(categories(r), {Category.STRUCTURE})
+
+    def test_mapping_self_reference_rejected(self):
+        text = SINGLE_MODULE.replace(
+            "  project_name: Demo Single Module",
+            "  project_name: Demo Single Module\n  self_ref: &p\n    inner: *p")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.config)
+        self.assertIn(Code.RECURSIVE_YAML_ALIAS, codes(r))
+        self.assertEqual(categories(r), {Category.STRUCTURE})
+
+    def test_sequence_self_reference_rejected(self):
+        text = SINGLE_MODULE.replace(
+            "modules:\n  - module_id: core",
+            "modules: &m\n  - *m\n  - module_id: core")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.config)
+        self.assertIn(Code.RECURSIVE_YAML_ALIAS, codes(r))
+        self.assertEqual(categories(r), {Category.STRUCTURE})
+
+    def test_nested_cyclic_alias_rejected(self):
+        r = self.load(SINGLE_MODULE + "cycle: &c\n  inner:\n    back: *c\n")
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.config)
+        self.assertIn(Code.RECURSIVE_YAML_ALIAS, codes(r))
+        self.assertEqual(categories(r), {Category.STRUCTURE})
+
+    def test_cyclic_merge_sequence_rejected(self):
+        text = SINGLE_MODULE.replace(
+            "governance:\n  mode: observe",
+            "governance: &g\n  <<: [*g]\n  mode: observe")
+        r = self.load(text)
+        self.assertFalse(r.ok)
+        self.assertIsNone(r.config)
+        self.assertIn(Code.RECURSIVE_YAML_ALIAS, codes(r))
+
+    def test_shared_non_cyclic_alias_still_valid(self):
+        # The SAME anchored sequence node is referenced by two modules
+        # (diamond sharing, not a cycle) — must stay valid.
+        text = SINGLE_MODULE.replace(
+            '    source_roots: ["src/main/java"]',
+            '    source_roots: &src ["src/main/java"]')
+        text = text.replace(
+            "build:\n",
+            "  - module_id: api\n"
+            '    module_path: "."\n'
+            "    kind: java\n"
+            "    source_roots: *src\n"
+            '    test_roots: ["src/test/java"]\n'
+            "    package_prefix: com.example.api\n"
+            "    owned_tables: []\n"
+            "    allowed_dependencies: []\n"
+            "build:\n")
+        r = self.load(text)
+        self.assertTrue(r.ok, r.issues)
+        cfg = ok_config(r)
+        self.assertEqual(ok_module(cfg, "core").source_roots,
+                         ok_module(cfg, "api").source_roots)
+
+    def test_shared_merge_source_still_valid(self):
+        # One anchored module mapping merged into a second module: the base
+        # node is visited twice (sequence item + merge source) but is never
+        # its own ancestor — legal shared merge, must stay valid.
+        text = SINGLE_MODULE.replace(
+            "modules:\n  - module_id: core",
+            "modules:\n  - &base\n    module_id: core")
+        text = text.replace(
+            "build:\n",
+            "  - <<: *base\n"
+            "    module_id: api\n"
+            "    package_prefix: com.example.api\n"
+            "    owned_tables: []\n"
+            "build:\n")
+        r = self.load(text)
+        self.assertTrue(r.ok, r.issues)
+        cfg = ok_config(r)
+        self.assertEqual(ok_module(cfg, "api").source_roots,
+                         ok_module(cfg, "core").source_roots)
+
+    def test_normal_merge_semantics_unchanged(self):
+        # Explicit key legally overrides the merged default.
+        text = SINGLE_MODULE.replace(
+            "governance:\n  mode: observe",
+            "governance:\n  <<: {mode: enforce}\n  mode: observe")
+        cfg = ok_config(self.load(text))
+        self.assertEqual(cfg.governance.mode, "observe")
+        # Several merge sources: the earlier source wins.
+        text2 = SINGLE_MODULE.replace(
+            "governance:\n  mode: observe",
+            "governance:\n  <<: [{mode: review}, {mode: enforce}]")
+        cfg2 = ok_config(self.load(text2))
+        self.assertEqual(cfg2.governance.mode, "review")
+
+    def test_load_config_never_raises_on_cyclic_inputs(self):
+        cyclic_texts = [
+            SINGLE_MODULE.replace("governance:\n  mode: observe",
+                                  "governance: &g\n  <<: *g\n  mode: observe"),
+            SINGLE_MODULE.replace("  project_name: Demo Single Module",
+                                  "  project_name: Demo Single Module\n"
+                                  "  self_ref: &p\n    inner: *p"),
+            SINGLE_MODULE.replace("modules:\n  - module_id: core",
+                                  "modules: &m\n  - *m\n  - module_id: core"),
+            SINGLE_MODULE + "cycle: &c\n  inner:\n    back: *c\n",
+            SINGLE_MODULE.replace("governance:\n  mode: observe",
+                                  "governance: &g\n  <<: [*g]\n  mode: observe"),
+        ]
+        for text in cyclic_texts:
+            r = self.load(text)  # must return, never raise RecursionError
+            self.assertFalse(r.ok)
+            self.assertIsNone(r.config)
+            self.assertIn(Code.RECURSIVE_YAML_ALIAS, codes(r))
+            with self.assertRaises(ConfigValidationError):
+                load_config_or_raise(write_config(self.tmp, text))
+
+    def test_recursive_alias_fail_closed_with_line(self):
+        r = self.load(SINGLE_MODULE + "cycle: &c\n  inner:\n    back: *c\n")
+        self.assertEqual(len(r.issues), 1)
+        issue = r.issues[0]
+        self.assertEqual(issue.category, Category.STRUCTURE)
+        self.assertEqual(issue.code, Code.RECURSIVE_YAML_ALIAS)
+        self.assertIn("line", issue.message)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
