@@ -1,434 +1,951 @@
 #!/usr/bin/env python3
+"""mapper-check.py — ARCH-003 Mapper data-ownership checker (AEGIS v1.1 P2-B).
+
+Project-aware. All module / mapper-root / table-ownership knowledge comes from
+the unified config model (core.loader.load_config). No RuoYi table names, no
+TABLE_OWNER dictionary, no namespace-as-ownership guessing.
+
+Frozen consumer contracts (verified, NOT modified by P2-B):
+  gate-check.py:51-53   CHECKS["mapper"] = "mapper-check.py scan", cwd=project root
+  gate-check.py:113-118 run_checker: exit==0 -> PASS else FAIL; output=stdout[:5000]
+  gate-check.py:146-149 classify_gate(mapper): PASS + ("ARCH_003_VIOLATION" or
+                        "CROSS_MODULE" in stdout) -> REVIEW; else PASS.
+                        There is NO BLOCK path for mapper in the frozen gate;
+                        BLOCK belongs to the arch/baseline confirmed paths.
+  baseline-check.py     compare() consumes phase2.1/p3a only; it does NOT consume
+                        p3c-scan.json. P2-B keeps writing a compatible artifact;
+                        mapper baseline consumption is a P2-C candidate.
+
+Fail-closed exit codes (frozen gate: exit!=0 -> FAIL; exit==0 -> PASS then
+stdout markers; the mapper path has no BLOCK/UNKNOWN stdout branch):
+  COMPLETED, no block/unknown  -> 0   (gate REVIEW if CROSS_MODULE marker else PASS)
+  COMPLETED, new WRITE/expired -> 4   (gate FAIL — blocking equivalent of BLOCK)
+  COMPLETED, unknown_count>0   -> 3   (gate FAIL — unknown SQL is not a pass)
+  BLOCKED                      -> 2   (gate FAIL)
+  SKIPPED (mybatis disabled)   -> 0   (intentional skip; reason printed)
+True BLOCK is reserved by the frozen gate for baseline-confirmed new violations;
+mapper signals new cross-module WRITE / expired exceptions via non-zero exit.
+
+Reuse (EQ-05, single owner of business rules): build_table_owner / load_exceptions
+/ match_exception / discover_maven / build_classifier are imported from the
+frozen P2-A arch-check.py — not re-implemented here.
+
+Stdlib only. Python >= 3.9.
 """
-AEGIS v0.2 Phase 3-C — MyBatis XML Structural Parser + ARCH-003 Table Ownership Checker
-Observe mode. XML-aware, not regex-only.
+from __future__ import annotations
 
-Three layers:
-  L1: MyBatis XML parser (namespace, operations, includes)
-  L2: SQL table extractor (SELECT/JOIN/INSERT/UPDATE/DELETE)
-  L3: ARCH-003 ownership analysis (cross-module table R/W)
+import argparse
+import importlib.util
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
-Dynamic SQL handling: <if>/<choose>/<foreach>/<trim>/<where>/<set> are resolved by
-extracting static SQL portions while preserving table references. <include> fragments
-are resolved by building a fragment map. Unresolvable constructs are flagged as UNKNOWN.
-"""
+AEGIS_DIR = Path(__file__).resolve().parent.parent   # .aegis/
+sys.path.insert(0, str(AEGIS_DIR))
+from core.loader import load_config            # noqa: E402
+from core.models import Module                 # noqa: E402
 
-import os, re, sys, json
-from collections import defaultdict
-from xml.etree import ElementTree as ET
+# Reuse the frozen P2-A ownership/exception helpers (single source of truth).
+_spec = importlib.util.spec_from_file_location(
+    "_aegis_arch_check", str(Path(__file__).resolve().parent / "arch-check.py"))
+_arch = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_arch)
+build_table_owner = _arch.build_table_owner
+load_exceptions = _arch.load_exceptions
+match_exception = _arch.match_exception
+discover_maven = _arch.discover_maven
+build_classifier = _arch.build_classifier
+_rel = _arch._rel
+_line_of = _arch._line_of
 
-ROOT = os.getcwd()
-MAPPER_ROOT = f"{ROOT}/RuoYi-Vue/ruoyi-system/src/main/resources/mapper"
+VERSION = "1.1.0-p2b"
+DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
+ARTIFACT_RELPATH = ".aegis/assessments/architecture/p3c-scan.json"
 
-# ---- Module / Table Ownership (from Phase 2.1) ----
-TABLE_OWNER = {
-    "sys_contract": "contract", "sys_contract_item": "contract",
-    "sys_contract_execution_stage": "contract", "sys_contract_execution_report": "contract",
-    "sys_contract_execution_report_item": "contract",
-    "sys_contract_reminder_rule": "contract", "sys_contract_delay": "contract",
-    "sys_contract_inspection": "contract", "sys_contract_audit_log": "contract",
-    "sys_contract_pending_payment": "contract", "sys_contract_payment_plan": "contract",
-    "sys_contract_template": "contract", "sys_contract_template_stage": "contract",
-    "sys_contract_notify_record": "contract",
-    "st_purchase_order_head": "purchase", "st_purchase_order_item": "purchase",
-    "st_arrival_accept_head": "purchase", "st_arrival_accept_item": "purchase",
-    "st_final_accept_head": "purchase", "st_purchase_receipt_head": "purchase",
-    "st_purchase_receipt_item": "purchase", "st_purchase_return_head": "purchase",
-    "st_warranty_accept_head": "purchase",
-    "deposit_account": "deposit", "deposit_txn": "deposit",
-    "deposit_invoice_return": "deposit", "deposit_invoice_split": "deposit",
-    "aa_asset_card": "asset", "aa_asset_location": "asset",
-    "fa_asset_card": "fixedasset",
-    "st_stock_item": "stock", "st_stock_transfer_in": "stock",
-    "sys_budget": "budget", "sys_dict_data": "basic", "sys_dict_type": "basic",
-    "sys_user": "basic", "sys_role": "basic", "sys_menu": "basic",
-    "sys_config": "basic", "sys_dept": "basic",
+STATUS_COMPLETED = "COMPLETED"
+STATUS_BLOCKED = "BLOCKED"
+STATUS_UNKNOWN = "UNKNOWN"
+STATUS_SKIPPED = "SKIPPED"
+EXIT_COMPLETED = 0
+EXIT_BLOCKED = 2
+EXIT_UNKNOWN = 3
+EXIT_VIOLATION = 4
+
+READ = "READ"
+WRITE = "WRITE"
+RULE = "ARCH-003"
+
+# ---------------------------------------------------------------------------
+# SQL table-access extraction (tokenizer + context walker).
+# Recognises READ and WRITE targets in the SAME statement, incl. subqueries,
+# CTEs, UNION, multi-table UPDATE/DELETE, INSERT..SELECT, REPLACE, MERGE.
+# ---------------------------------------------------------------------------
+_DYN = "__DYN__"          # marker for a MyBatis ${...} identifier substitution
+_BIND = "?"               # marker for a MyBatis #{...} value placeholder
+
+_TOKEN_RE = re.compile(
+    r"(?P<ws>\s+)"
+    r"|(?P<qident>`[^`]*`|\"[^\"]*\"|\[[^\]]*\])"
+    r"|(?P<string>'(?:[^']|'')*')"
+    r"|(?P<word>[A-Za-z_][A-Za-z_0-9$]*)"
+    r"|(?P<num>\d+(?:\.\d+)?)"
+    r"|(?P<sym>[(),.;=<>!+\-*/%])"
+)
+
+# Words that terminate a table list / are never table names.
+_STOP = {
+    "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "EXCEPT",
+    "INTERSECT", "MINUS", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
+    "STRAIGHT_JOIN", "ON", "USING", "SET", "VALUES", "VALUE", "SELECT", "FROM",
+    "INTO", "UPDATE", "DELETE", "INSERT", "REPLACE", "MERGE", "WITH", "AS",
+    "AND", "OR", "NOT", "NULL", "IS", "IN", "EXISTS", "BETWEEN", "LIKE", "CASE",
+    "WHEN", "THEN", "ELSE", "END", "ASC", "DESC", "FOR", "OF", "RETURNING",
+    "OVER", "PARTITION", "BY", "ROWS", "RANGE", "WINDOW", "FETCH", "FIRST",
+    "NEXT", "ONLY", "LATERAL", "DUPLICATE", "KEY", "IGNORE", "LOW_PRIORITY",
+    "DELAYED", "HIGH_PRIORITY", "QUICK", "SQL_NO_CACHE", "SQL_CALC_FOUND_ROWS",
+    "DISTINCT", "ALL", "ANY", "SOME", "TOP", "RECURSIVE", "NATURAL", "OUTER",
+    "APPLY", "PIVOT", "UNPIVOT", "MATCHED", "SOURCE", "TARGET", "WHEN",
 }
-
-def classify_module_from_namespace(namespace):
-    """Map a MyBatis namespace to its business module."""
-    for mod in ["contract", "purchase", "deposit", "asset", "stock", "budget", "basic"]:
-        if f".mapper.{mod}." in namespace or namespace.endswith(f".{mod}"):
-            return mod
-    return "unknown"
+_JOINERS = {"JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "STRAIGHT_JOIN",
+            "NATURAL", "OUTER"}
 
 
-def extract_tables_from_sql(sql_text):
-    """Extract table names from SQL text using targeted regex."""
-    tables = set()
-    operations = []
-
-    # Normalize whitespace
-    sql = re.sub(r'\s+', ' ', sql_text).strip().lower()
-
-    # INSERT INTO table
-    for m in re.finditer(r'insert\s+into\s+(\w+)', sql):
-        tables.add(m.group(1))
-        operations.append(("WRITE", m.group(1), "INSERT"))
-
-    # UPDATE table
-    for m in re.finditer(r'update\s+(\w+)', sql):
-        tables.add(m.group(1))
-        operations.append(("WRITE", m.group(1), "UPDATE"))
-
-    # DELETE FROM table
-    for m in re.finditer(r'delete\s+from\s+(\w+)', sql):
-        tables.add(m.group(1))
-        operations.append(("WRITE", m.group(1), "DELETE"))
-
-    # FROM table (SELECT)
-    for m in re.finditer(r'from\s+(\w+)', sql):
-        tbl = m.group(1)
-        if tbl not in ('dual', 'where', 'select', 'ifnull', 'coalesce'):
-            tables.add(tbl)
-            operations.append(("READ", tbl, "SELECT/FROM"))
-
-    # JOIN table
-    for m in re.finditer(r'join\s+(\w+)', sql):
-        tbl = m.group(1)
-        if tbl not in ('on', 'using'):
-            tables.add(tbl)
-            operations.append(("READ", tbl, "JOIN"))
-
-    # Subquery table references
-    for m in re.finditer(r'\(\s*select\s+.*?from\s+(\w+)', sql):
-        tables.add(m.group(1))
-        operations.append(("READ", m.group(1), "SUBQUERY"))
-
-    # Fallback: bare table names matching known schema (handles <choose>/<when> dynamic wrappers)
-    # Match known table patterns: st_*, sys_*, deposit_*, aa_*, fa_*, bud_*
-    for m in re.finditer(r'\b(st_\w+|sys_\w+|deposit_\w+|aa_\w+|fa_\w+|bud_\w+)\b', sql):
-        tbl = m.group(1)
-        if tbl not in tables and tbl in TABLE_OWNER:
-            tables.add(tbl)
-            operations.append(("READ", tbl, "BARENAME"))
-
-    # Strip dynamic markers before returning
-    return tables, operations
+def _prepare_sql(sql: str):
+    """Replace MyBatis placeholders; strip SQL comments. Return (text, has_dollar)."""
+    has_dollar = "${" in sql
+    sql = re.sub(r"#\{[^}]*\}", " ? ", sql)          # value bind -> never a table
+    sql = re.sub(r"\$\{[^}]*\}", f" {_DYN} ", sql)    # identifier substitution
+    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
+    sql = re.sub(r"--[^\n]*", " ", sql)
+    return sql, has_dollar
 
 
-def resolve_includes(xml_tree, namespace):
-    """Build a fragment map: refid → SQL text, then resolve <include> references."""
-    fragments = {}
-    for sql_elem in xml_tree.findall('.//sql[@id]'):
-        fid = sql_elem.get('id')
-        # Extract raw text including child elements
-        fragments[fid] = extract_element_text(sql_elem)
+def _tokenize(sql: str):
+    toks = []
+    for m in _TOKEN_RE.finditer(sql):
+        kind = m.lastgroup
+        text = m.group()
+        if kind == "ws":
+            continue
+        if kind == "word":
+            toks.append(("word", text.upper(), text))
+        elif kind == "qident":
+            inner = text[1:-1]
+            toks.append(("qident", inner.upper(), inner))
+        elif kind == "string":
+            toks.append(("string", text, text))
+        elif kind == "num":
+            toks.append(("num", text, text))
+        else:
+            toks.append(("sym", text, text))
+    return toks
 
-    return fragments
+
+def _match_parens(toks):
+    stack, pairs = [], {}
+    for i, (k, u, r) in enumerate(toks):
+        if k == "sym" and u == "(":
+            stack.append(i)
+        elif k == "sym" and u == ")" and stack:
+            pairs[stack.pop()] = i
+    return pairs
 
 
-def extract_element_text(elem):
-    """Extract text from an element, including child element tags as markers."""
+def _is_table_token(toks, i):
+    if i >= len(toks):
+        return False
+    k, u, r = toks[i]
+    return k in ("word", "qident") and u not in _STOP and u != _BIND
+
+
+def _read_table(toks, i, cte_names):
+    """Read [schema.]name at i. Return (ref|None, next_i). ref={name,raw,dynamic}."""
+    n = len(toks)
+    if not _is_table_token(toks, i):
+        return None, i
+    parts, raw_parts = [], []
+    dynamic = False
+    j = i
+    while j < n and toks[j][0] in ("word", "qident"):
+        k, u, r = toks[j]
+        if u == _DYN:
+            dynamic = True
+            parts.append(_DYN)
+            raw_parts.append("${...}")
+        elif u in _STOP or u == _BIND:
+            break
+        else:
+            parts.append(u)
+            raw_parts.append(r)
+        j += 1
+        if j < n and toks[j][0] == "sym" and toks[j][1] == ".":
+            j += 1
+            continue
+        break
+    if not parts:
+        return None, i
+    bare = parts[-1]
+    full = ".".join(raw_parts)
+    # skip optional alias: [AS] alias  (alias is a non-keyword word)
+    if j < n and toks[j][0] == "word" and toks[j][1] == "AS":
+        j += 1
+        if j < n and toks[j][0] in ("word", "qident") and toks[j][1] not in _STOP:
+            j += 1
+    elif (j < n and toks[j][0] in ("word", "qident")
+          and toks[j][1] not in _STOP and toks[j][1] != _DYN):
+        j += 1
+    ref = {"name": bare, "raw": full, "dynamic": dynamic,
+           "is_cte": bare in cte_names}
+    return ref, j
+
+
+def _skip_alias_only(toks, j):
+    return j
+
+
+def extract_tables(sql: str):
+    """Return list of {name, raw, operation, dynamic} for real table accesses."""
+    text, _ = _prepare_sql(sql)
+    toks = _tokenize(text)
+    parens = _match_parens(toks)
+    out = []
+    cte_names = set()
+    _walk(toks, 0, len(toks), parens, cte_names, out)
+    # de-duplicate (name, operation), keep first
+    seen, uniq = set(), []
+    for r in out:
+        key = (r["name"], r["operation"])
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(r)
+    return uniq
+
+
+def _walk(toks, i, n, parens, cte_names, out):
+    """Walk a statement segment [i,n). Emits table refs into out."""
+    verb = None                 # SELECT/INSERT/UPDATE/DELETE/REPLACE/MERGE
+    update_target_mode = False  # collecting UPDATE targets until SET
+    delete_targets = []         # explicit DELETE t1,t2 before FROM
+    delete_from_seen = False
+
+    def add(ref, op):
+        if ref is None or ref["is_cte"]:
+            return
+        out.append({"name": ref["name"], "raw": ref["raw"],
+                    "operation": op, "dynamic": ref["dynamic"]})
+
+    def read_list(start, op, stop_extra=(), exclude=()):
+        """Read comma-separated table list (each may be a subquery)."""
+        j = start
+        while j < n:
+            k, u, r = toks[j]
+            if k == "sym" and u == "(":
+                # subquery or derived table
+                close = parens.get(j)
+                if close is not None:
+                    inner_first = _first_word(toks, j + 1, close)
+                    if inner_first in ("SELECT", "WITH"):
+                        _walk(toks, j + 1, close, parens, cte_names, out)
+                    j = close + 1
+                else:
+                    j += 1
+                # optional alias after derived table
+                if j < n and toks[j][0] == "word" and toks[j][1] == "AS":
+                    j += 1
+                if j < n and toks[j][0] in ("word", "qident") and toks[j][1] not in _STOP:
+                    j += 1
+            elif _is_table_token(toks, j):
+                ref, j2 = _read_table(toks, j, cte_names)
+                if ref is not None and ref["name"] not in exclude:
+                    add(ref, op)
+                j = j2
+            else:
+                break
+            # comma continues the list
+            if j < n and toks[j][0] == "sym" and toks[j][1] == ",":
+                j += 1
+                continue
+            break
+        return j
+
+    while i < n:
+        k, u, r = toks[i]
+        if k == "sym" and u == "(":
+            close = parens.get(i)
+            if close is not None:
+                fw = _first_word(toks, i + 1, close)
+                if fw in ("SELECT", "WITH"):
+                    _walk(toks, i + 1, close, parens, cte_names, out)
+                i = close + 1
+            else:
+                i += 1
+            continue
+        if k != "word":
+            i += 1
+            continue
+
+        if u == "WITH" and verb is None:
+            i = _parse_cte(toks, i + 1, n, parens, cte_names, out)
+            continue
+        if u in ("SELECT",):
+            verb = "SELECT"
+            i += 1
+            continue
+        if u in ("INSERT", "REPLACE"):
+            verb = u
+            i += 1
+            continue
+        if u == "MERGE":
+            verb = "MERGE"
+            i += 1
+            continue
+        if u == "UPDATE":
+            verb = "UPDATE"
+            update_target_mode = True
+            i += 1
+            # read target list until SET
+            i = read_list(i, WRITE, stop_extra=("SET",))
+            update_target_mode = False
+            continue
+        if u == "DELETE":
+            verb = "DELETE"
+            delete_from_seen = False
+            delete_targets = []
+            i += 1
+            # explicit targets before FROM?
+            if i < n and not (toks[i][0] == "word" and toks[i][1] == "FROM"):
+                j = i
+                while j < n and _is_table_token(toks, j):
+                    ref, j2 = _read_table(toks, j, cte_names)
+                    add(ref, WRITE)
+                    delete_targets.append(ref["name"] if ref else None)
+                    j = j2
+                    if j < n and toks[j][0] == "sym" and toks[j][1] == ",":
+                        j += 1
+                        continue
+                    break
+                i = j
+            continue
+        if u == "INTO" and verb in ("INSERT", "REPLACE", "MERGE"):
+            ref, i2 = _read_table(toks, i + 1, cte_names)
+            add(ref, WRITE)
+            i = i2
+            continue
+        if u == "USING" and verb == "MERGE":
+            i = read_list(i + 1, READ)
+            continue
+        if u == "FROM":
+            if verb == "DELETE" and not delete_targets:
+                # single-table DELETE FROM t [JOIN ...]
+                ref, i2 = _read_table(toks, i + 1, cte_names)
+                add(ref, WRITE)
+                delete_from_seen = True
+                i = i2
+            elif verb == "DELETE":
+                # multi-table: FROM sources are READ except the WRITE targets
+                i = read_list(i + 1, READ, exclude=tuple(delete_targets))
+            else:
+                i = read_list(i + 1, READ)
+            continue
+        if u in _JOINERS:
+            # find the JOIN keyword then read one READ table
+            j = i
+            while j < n and toks[j][0] == "word" and toks[j][1] in _JOINERS:
+                j += 1
+            if j < n and toks[j][0] == "word" and toks[j][1] == "JOIN":
+                j += 1
+            ref, i2 = _read_table(toks, j, cte_names)
+            add(ref, READ)
+            i = i2
+            continue
+        if u == "SET":
+            update_target_mode = False
+            i += 1
+            continue
+        if u == "UNION":
+            i += 1
+            continue
+        i += 1
+    return i
+
+
+def _first_word(toks, i, n):
+    while i < n:
+        if toks[i][0] == "word":
+            return toks[i][1]
+        i += 1
+    return None
+
+
+def _parse_cte(toks, i, n, parens, cte_names, out):
+    """Parse WITH name AS (...) [, name2 AS (...)] ... return index after CTEs."""
+    if i < n and toks[i][0] == "word" and toks[i][1] == "RECURSIVE":
+        i += 1
+    while i < n:
+        if toks[i][0] not in ("word", "qident") or toks[i][1] in _STOP:
+            break
+        name = toks[i][1]
+        i += 1
+        if i < n and toks[i][0] == "word" and toks[i][1] == "AS":
+            i += 1
+        # optional column list (...)
+        if i < n and toks[i][0] == "sym" and toks[i][1] == "(":
+            # could be column list before AS-body; detect by next word after close
+            close = parens.get(i)
+            if close is not None:
+                fw = _first_word(toks, i + 1, close)
+                if fw not in ("SELECT", "WITH"):
+                    i = close + 1   # column list, skip
+        if i < n and toks[i][0] == "sym" and toks[i][1] == "(":
+            close = parens.get(i)
+            if close is not None:
+                cte_names.add(name)
+                _walk(toks, i + 1, close, parens, cte_names, out)
+                i = close + 1
+        if i < n and toks[i][0] == "sym" and toks[i][1] == ",":
+            i += 1
+            continue
+        break
+    return i
+
+
+# ---------------------------------------------------------------------------
+# MyBatis XML parsing: statements, sql fragments, include resolution, dynamic
+# tags. Dynamic CONDITIONS do not block table identification; ${} in a table
+# position yields UNKNOWN; unresolved include yields UNKNOWN (never silent).
+# ---------------------------------------------------------------------------
+_STMT_TAGS = {"select", "insert", "update", "delete"}
+_DYNAMIC_TAGS = {"if", "choose", "when", "otherwise", "foreach", "where",
+                 "set", "trim", "bind"}
+
+
+def _flatten(elem, fragments, unresolved, depth=0):
+    """Concatenate SQL text from an element, resolving <include> and unfolding
+    dynamic tags. Records unresolved include refids. Returns SQL string."""
+    if depth > 20:
+        return ""
     parts = []
     if elem.text:
         parts.append(elem.text)
     for child in elem:
-        tag = child.tag.lower()
-        if tag in ('include',):
-            # Leave include markers for resolution
-            refid = child.get('refid', 'UNKNOWN')
-            parts.append(f"/* include:{refid} */")
-        elif tag in ('when', 'otherwise'):
-            # Static sub-elements within dynamic containers: extract body directly
-            inner = extract_element_text(child)
-            parts.append(inner)
-        elif tag in ('if', 'choose', 'foreach', 'trim', 'where', 'set'):
-            # Dynamic tag: include its body text but strip XML tags
-            inner = extract_element_text(child)
-            if inner.strip():
-                parts.append(f"/* dynamic:{tag} */ {inner}")
+        tag = child.tag.lower() if isinstance(child.tag, str) else ""
+        if tag == "include":
+            refid = child.get("refid", "")
+            frag = fragments.get(refid)
+            if frag is None:
+                # try local-name match (namespace-qualified refid)
+                local = refid.split(".")[-1]
+                frag = fragments.get(local)
+            if frag is None:
+                unresolved.append(refid)
+                parts.append(f" {_DYN} ")   # unresolved -> dynamic UNKNOWN
+            else:
+                parts.append(_flatten(frag, fragments, unresolved, depth + 1))
+        elif tag in _DYNAMIC_TAGS or tag in _STMT_TAGS:
+            parts.append(_flatten(child, fragments, unresolved, depth + 1))
         else:
-            inner = extract_element_text(child)
-            if inner.strip():
-                parts.append(inner)
-    if elem.tail:
-        parts.append(elem.tail)
-    # Join with spaces to prevent word concatenation across elements
-    return ' '.join(parts)
+            # unknown tag (e.g. selectKey): still unfold text
+            parts.append(_flatten(child, fragments, unresolved, depth + 1))
+        if child.tail:
+            parts.append(child.tail)
+    return " ".join(parts)
 
 
-def resolve_sql_with_fragments(sql_text, fragments, depth=0):
-    """Replace include markers with actual fragment SQL."""
-    if depth > 5:
-        return sql_text + " /* max-include-depth */"
-    
-    def replace_include(match):
-        refid = match.group(1)
-        if refid in fragments:
-            return fragments[refid]
-        return f" /* unresolved:{refid} */"
-    
-    return re.sub(r'/\*\s*include:(\S+)\s*\*/', replace_include, sql_text)
+def _statement_line(content: str, sql_id: str, table_raw: str, fallback: int):
+    """Best-effort source line for a table inside a statement block."""
+    m = re.search(r'<(?:select|insert|update|delete)\b[^>]*\bid\s*=\s*["\']'
+                  + re.escape(sql_id) + r'["\']', content)
+    if not m:
+        return fallback
+    block_start = m.start()
+    start_line = content.count("\n", 0, block_start) + 1
+    # find end of this statement block
+    end_m = re.search(r"</(?:select|insert|update|delete)>", content[block_start:])
+    block_end = block_start + (end_m.end() if end_m else len(content) - block_start)
+    block = content[block_start:block_end]
+    bare = table_raw.split(".")[-1].strip("`\"[] ")
+    tm = re.search(r"(?<![\w])" + re.escape(bare) + r"(?![\w])", block, re.I)
+    if tm:
+        return start_line + block.count("\n", 0, tm.start())
+    return start_line
 
 
-def parse_mapper_xml(filepath):
-    """Parse a MyBatis Mapper XML file and extract table references."""
+def parse_mapper_file(path: Path):
+    """Return (namespace, statements, parse_error). statements: list of
+    {sql_id, kind, sql, unresolved, dynamic_dollar}."""
     try:
-        tree = ET.parse(filepath)
-        root = tree.getroot()
-    except ET.ParseError as e:
-        return {"file": filepath, "error": f"XML parse error: {e}", "status": "PARSE_ERROR"}
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return None, [], f"read failed: {exc}"
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError as exc:
+        return None, [], f"XML parse error: {exc}"
+    if root.tag != "mapper":
+        return None, [], "root element is not <mapper>"
+    namespace = root.get("namespace", "")
+    fragments = {}
+    for sql in root.findall("sql"):
+        sid = sql.get("id")
+        if sid:
+            fragments[sid] = sql
+    statements = []
+    for elem in root:
+        tag = elem.tag.lower() if isinstance(elem.tag, str) else ""
+        if tag not in _STMT_TAGS:
+            continue
+        sql_id = elem.get("id", "")
+        unresolved = []
+        sql = _flatten(elem, fragments, unresolved)
+        statements.append({
+            "sql_id": sql_id, "kind": tag, "sql": sql,
+            "unresolved": unresolved, "dynamic_dollar": "${" in sql,
+            "content": content,
+        })
+    return namespace, statements, None
 
-    namespace = root.get('namespace', 'unknown')
-    module = classify_module_from_namespace(namespace)
 
-    # Build fragment map
-    fragments = resolve_includes(root, namespace)
+# ---------------------------------------------------------------------------
+# Module mapping (mapper_roots authority) + namespace cross-validation.
+# ---------------------------------------------------------------------------
+def _module_for_file(path: Path, modules):
+    """Return list of modules whose mapper_roots contain path (absolute)."""
+    owners = []
+    rp = path.resolve()
+    for m in modules:
+        for root in m.mapper_roots:
+            try:
+                rr = Path(root).resolve()
+            except (OSError, ValueError):
+                continue
+            if rp == rr or rr in rp.parents:
+                owners.append(m)
+                break
+    return owners
 
-    # Scan all operations
-    operations = []
-    unresolved_count = 0
+
+def _norm_table(name: str) -> str:
+    """Normalize a SQL table identifier for ownership lookup: strip quotes,
+    take bare table part of schema-qualified name, lowercase."""
+    bare = name.split(".")[-1]
+    return bare.strip("`\"[] ").lower()
+
+
+# ---------------------------------------------------------------------------
+# Scan orchestration.
+# ---------------------------------------------------------------------------
+def scan_project(config_path: Path):
+    cfg_result = load_config(str(config_path))
+    cfg = cfg_result.config
+    project_root = Path(cfg.project_root).resolve() if cfg else Path(os.getcwd()).resolve()
+    structure = []
+    findings = []
+    reasons = []
+
+    def sf(rule, detail, **kw):
+        structure.append({"rule": rule, "classification": "STRUCTURE",
+                          "detail": detail, **kw})
+
+    if cfg is None:
+        for iss in cfg_result.issues:
+            sf("CONFIG", iss.message,
+               category=getattr(iss.category, "value", iss.category),
+               code=getattr(iss.code, "value", iss.code))
+        return _report(STATUS_BLOCKED, ["config could not be loaded"],
+                       project_root, 0, 0, 0, findings, structure, cfg_result)
+
+    tech = cfg.technology or {}
+    mybatis = tech.get("mybatis") or {}
+    java = tech.get("java") or {}
+    if not mybatis.get("enabled", False):
+        return _report(STATUS_SKIPPED,
+                       ["technology.mybatis.enabled is false — MyBatis profile not active"],
+                       project_root, 0, 0, 0, findings, structure, cfg_result)
+
+    java_modules = [m for m in cfg.modules if m.kind == "java"]
+    owner_map, owner_conflicts = build_table_owner(cfg)
+    for c in owner_conflicts:
+        sf("DUPLICATE_TABLE_OWNER", c["detail"], table=c.get("table"))
+
+    classifier = build_classifier(java_modules)
+    exceptions, exc_blocking, exc_struct = load_exceptions(cfg)
+    for iss in exc_struct:
+        sf(iss["code"], iss["detail"])
+    if exc_blocking:
+        for b in exc_blocking:
+            reasons.append(f"exception registry: {b['detail']}")
+        return _report(STATUS_BLOCKED, reasons, project_root, 0, 0, 0,
+                       findings, structure, cfg_result)
+
+    # discover Maven topology (informational; module ownership is config-driven)
+    maven = discover_maven(project_root)
+    topology = [{"path": rel, "artifact_id": n["artifact_id"],
+                 "packaging": n["packaging"], "is_aggregator": n["is_aggregator"],
+                 "modules": n["modules"], "parse_error": n["parse_error"]}
+                for rel, n in maven["nodes"].items()]
+
+    # validate declared mapper_roots exist
+    scanned_files = 0
+    parsed_files = 0
+    failed_files = 0
+    read_count = 0
+    write_count = 0
     unknown_count = 0
+    new_violation_count = 0
+    existing_exception_count = 0
+    expired_exception_count = 0
+    compliant_count = 0
 
-    for tag in ['select', 'insert', 'update', 'delete']:
-        for elem in root.findall(f'.//{tag}'):
-            op_id = elem.get('id', 'unknown')
-            raw_text = extract_element_text(elem)
-            resolved = resolve_sql_with_fragments(raw_text, fragments)
+    xml_files = []
+    for m in java_modules:
+        for root in m.mapper_roots:
+            rp = Path(root)
+            if not rp.is_dir():
+                sf("MAPPER_ROOT_MISSING",
+                   f"module {m.module_id}: declared mapper_root does not exist: "
+                   f"{_rel(rp, project_root)}", module=m.module_id)
+                continue
+            for x in sorted(rp.rglob("*.xml")):
+                if "target" in x.parts:      # skip build output
+                    continue
+                xml_files.append((m, x))
 
-            tables, table_ops = extract_tables_from_sql(resolved)
+    # de-dup files claimed by multiple modules -> ambiguity
+    file_owners = {}
+    for m, x in xml_files:
+        file_owners.setdefault(x.resolve(), []).append(m)
 
-            # Classify each table reference
-            for access_type, table_name, sql_verb in table_ops:
-                owner = TABLE_OWNER.get(table_name)
-                classification = "COMPLIANT"
-                if owner and owner != module:
-                    # basic module tables (sys_user, sys_dept, sys_dict_*) are shared platform
-                    if owner == "basic" and access_type == "READ":
-                        classification = "COMPLIANT"
-                    elif access_type == "WRITE":
-                        classification = "ARCH_003_VIOLATION"
-                    else:
-                        classification = "CROSS_MODULE_READ"
+    for xpath, owners in sorted(file_owners.items(), key=lambda kv: str(kv[0])):
+        scanned_files += 1
+        rel = _rel(xpath, project_root)
+        if len(owners) > 1:
+            unknown_count += 1
+            sf("MODULE_AMBIGUOUS",
+               f"{rel}: claimed by multiple modules "
+               f"{', '.join(o.module_id for o in owners)}", file=rel)
+            findings.append(_finding(
+                source_module=owners[0].module_id, target_module=None,
+                table=None, operation=None, classification="UNKNOWN",
+                file=rel, line=1, sql_id=None,
+                evidence="mapper XML matches multiple module mapper_roots",
+                exception_status="NONE"))
+            continue
+        src = owners[0]
+        namespace, statements, err = parse_mapper_file(xpath)
+        if err:
+            failed_files += 1
+            unknown_count += 1
+            sf("MAPPER_PARSE_FAILED", f"{rel}: {err}", file=rel)
+            findings.append(_finding(
+                source_module=src.module_id, target_module=None, table=None,
+                operation=None, classification="UNKNOWN", file=rel, line=1,
+                sql_id=None, evidence=err, exception_status="NONE"))
+            continue
+        parsed_files += 1
 
-                operations.append({
-                    "operation": f"{tag}#{op_id}",
-                    "sql_verb": sql_verb,
-                    "access_type": access_type,
-                    "table": table_name,
-                    "table_owner": owner or "unknown",
-                    "mapper_module": module,
-                    "classification": classification,
-                    "has_dynamic_sql": 'dynamic' in resolved or 'include' in resolved,
-                })
-
-            # Count unresolved fragments
-            if 'unresolved:' in resolved:
-                unresolved_count += 1
-            if any(kw in raw_text for kw in ('foreach', 'choose')):
+        # namespace cross-validation (must not contradict the mapper_root owner)
+        if namespace:
+            ns_module = classifier(namespace)
+            if ns_module is not None and ns_module != src.module_id:
                 unknown_count += 1
+                sf("NAMESPACE_CONFLICT",
+                   f"{rel}: namespace {namespace} maps to module {ns_module} "
+                   f"but mapper_root belongs to {src.module_id}",
+                   file=rel, namespace=namespace)
+                findings.append(_finding(
+                    source_module=src.module_id, target_module=ns_module,
+                    table=None, operation=None, classification="UNKNOWN",
+                    file=rel, line=1, sql_id=None,
+                    evidence=f"namespace {namespace} conflicts with mapper_root owner",
+                    exception_status="NONE"))
 
+        if not statements:
+            # a mapper file with no CRUD statements is not itself a violation
+            continue
+
+        for st in statements:
+            refs = extract_tables(st["sql"])
+            unresolved = st["unresolved"]
+            if unresolved:
+                unknown_count += 1
+                findings.append(_finding(
+                    source_module=src.module_id, target_module=None, table=None,
+                    operation=None, classification="UNKNOWN", file=rel,
+                    line=_statement_line(st["content"], st["sql_id"], "", 1),
+                    sql_id=st["sql_id"],
+                    evidence=f"unresolved include refid(s): {', '.join(unresolved)}",
+                    exception_status="NONE"))
+            if not refs and not unresolved:
+                # no table identified and no unresolved include: dynamic/unknown
+                if st["dynamic_dollar"] or _DYN in st["sql"]:
+                    unknown_count += 1
+                    findings.append(_finding(
+                        source_module=src.module_id, target_module=None,
+                        table=None, operation=None, classification="UNKNOWN",
+                        file=rel,
+                        line=_statement_line(st["content"], st["sql_id"], "", 1),
+                        sql_id=st["sql_id"],
+                        evidence="dynamic SQL (${...}) prevents table identification",
+                        exception_status="NONE"))
+                continue
+            for ref in refs:
+                op = ref["operation"]
+                if op == READ:
+                    read_count += 1
+                else:
+                    write_count += 1
+                line = _statement_line(st["content"], st["sql_id"], ref["raw"], 1)
+                if ref["dynamic"]:
+                    unknown_count += 1
+                    findings.append(_finding(
+                        source_module=src.module_id, target_module=None,
+                        table=ref["raw"], operation=op, classification="UNKNOWN",
+                        file=rel, line=line, sql_id=st["sql_id"],
+                        evidence="dynamic table name (${...}) — owner undeterminable",
+                        exception_status="NONE"))
+                    continue
+                key = _norm_table(ref["name"])
+                owner = owner_map.get(key)
+                if owner is None:
+                    unknown_count += 1
+                    findings.append(_finding(
+                        source_module=src.module_id, target_module=None,
+                        table=ref["raw"], operation=op, classification="UNKNOWN",
+                        file=rel, line=line, sql_id=st["sql_id"],
+                        evidence=f"table {ref['raw']} has no declared owner "
+                                 f"(owned_tables) — not guessed",
+                        exception_status="NONE"))
+                    continue
+                if owner == src.module_id:
+                    compliant_count += 1
+                    findings.append(_finding(
+                        source_module=src.module_id, target_module=owner,
+                        table=ref["raw"], operation=op, classification="COMPLIANT",
+                        file=rel, line=line, sql_id=st["sql_id"],
+                        evidence=f"{op} on own table {ref['raw']}",
+                        exception_status="NONE"))
+                    continue
+                # cross-module access
+                exc = match_exception(
+                    exceptions, RULE, src.module_id, owner, key, rel, op)
+                entry, expired = exc if exc is not None else (None, False)
+                if entry is not None and not expired:
+                    existing_exception_count += 1
+                    findings.append(_finding(
+                        source_module=src.module_id, target_module=owner,
+                        table=ref["raw"], operation=op,
+                        classification="EXISTING_EXCEPTION", file=rel, line=line,
+                        sql_id=st["sql_id"],
+                        evidence=f"registered exception {entry.get('exception_id','')}",
+                        exception_status="EXISTING_EXCEPTION",
+                        exception_id=entry.get("exception_id")))
+                elif entry is not None and expired:
+                    expired_exception_count += 1
+                    findings.append(_finding(
+                        source_module=src.module_id, target_module=owner,
+                        table=ref["raw"], operation=op,
+                        classification="EXPIRED_EXCEPTION", file=rel, line=line,
+                        sql_id=st["sql_id"],
+                        evidence=f"exception expired {entry.get('expires')}",
+                        exception_status="EXPIRED_EXCEPTION",
+                        exception_id=entry.get("exception_id")))
+                else:
+                    new_violation_count += 1
+                    cls = ("CROSS_MODULE_READ" if op == READ
+                           else "ARCH_003_VIOLATION")
+                    findings.append(_finding(
+                        source_module=src.module_id, target_module=owner,
+                        table=ref["raw"], operation=op, classification=cls,
+                        file=rel, line=line, sql_id=st["sql_id"],
+                        evidence=f"new cross-module {op}: {src.module_id} -> "
+                                 f"{owner}.{ref['raw']}",
+                        exception_status="NEW_VIOLATION"))
+
+    # zero-scan guard: MyBatis enabled but no valid mapper scanned
+    if scanned_files == 0:
+        reasons.append("MyBatis profile enabled but zero mapper XML files scanned")
+        return _report(STATUS_BLOCKED, reasons, project_root, scanned_files,
+                       parsed_files, failed_files, findings, structure, cfg_result,
+                       counts=_counts(read_count, write_count, unknown_count,
+                                      new_violation_count, existing_exception_count,
+                                      expired_exception_count, compliant_count))
+    if parsed_files == 0:
+        reasons.append("mapper XML files found but none parsed successfully")
+        return _report(STATUS_BLOCKED, reasons, project_root, scanned_files,
+                       parsed_files, failed_files, findings, structure, cfg_result,
+                       counts=_counts(read_count, write_count, unknown_count,
+                                      new_violation_count, existing_exception_count,
+                                      expired_exception_count, compliant_count))
+
+    return _report(STATUS_COMPLETED, reasons, project_root, scanned_files,
+                   parsed_files, failed_files, findings, structure, cfg_result,
+                   counts=_counts(read_count, write_count, unknown_count,
+                                  new_violation_count, existing_exception_count,
+                                  expired_exception_count, compliant_count),
+                   topology=topology)
+
+
+def _counts(read_count, write_count, unknown_count, new_violation_count,
+            existing_exception_count, expired_exception_count, compliant_count):
     return {
-        "file": filepath.replace(MAPPER_ROOT + "/", ""),
-        "namespace": namespace,
-        "module": module,
-        "operations": operations,
-        "unresolved_fragments": unresolved_count,
-        "dynamic_unknown": unknown_count,
-        "status": "PARSED",
+        "read_count": read_count, "write_count": write_count,
+        "unknown_count": unknown_count,
+        "new_violation_count": new_violation_count,
+        "existing_exception_count": existing_exception_count,
+        "expired_exception_count": expired_exception_count,
+        "compliant_count": compliant_count,
     }
 
 
-# ---- 14-Scenario Test Matrix ----
-
-def build_test_xml(cases):
-    """Build test Mapper XMLs for each scenario."""
-    tests = {}
-    for name, xml_content, expected in cases:
-        fname = f"/tmp/aegis_p3c_test_{name}.xml"
-        with open(fname, "w") as f:
-            f.write(f'<mapper namespace="com.ruoyi.system.mapper.purchase.TestMapper">{xml_content}</mapper>')
-        tests[name] = {"file": fname, "expected": expected}
-    return tests
+def _finding(**kw):
+    base = {"rule_id": RULE, "rule": RULE}
+    base.update(kw)
+    return base
 
 
-def test_fourteen_scenarios():
-    """Run all 14 test scenarios."""
-    print("\n" + "=" * 60)
-    print("  P3-C Fourteen-Scenario Test Matrix")
-    print("=" * 60)
-
-    results = {}
-    cases = [
-        ("S1_simple_select",
-         '<select id="findAll">SELECT * FROM st_purchase_order_head</select>',
-         ["COMPLIANT:st_purchase_order_head"]),
-
-        ("S2_multi_join",
-         '<select id="findWithItems">SELECT h.*, i.material_name FROM st_purchase_order_head h JOIN st_purchase_order_item i ON h.order_id=i.order_id</select>',
-         ["COMPLIANT:st_purchase_order_head", "COMPLIANT:st_purchase_order_item"]),
-
-        ("S3_dynamic_if",
-         '<select id="findByCondition">SELECT * FROM st_purchase_order_head WHERE 1=1 <if test="status != null">AND status=#{status}</if></select>',
-         ["COMPLIANT:st_purchase_order_head"]),
-
-        ("S4_choose_when",
-         '<select id="findFlexible">SELECT * FROM <choose><when test="type==1">st_purchase_order_head</when><otherwise>st_arrival_accept_head</otherwise></choose></select>',
-         ["COMPLIANT:st_purchase_order_head", "COMPLIANT:st_arrival_accept_head"]),
-
-        ("S5_include_fragment",
-         '<sql id="baseColumns">order_id, bill_no, status FROM st_purchase_order_head</sql><select id="findById"><include refid="baseColumns"/> WHERE order_id=#{id}</select>',
-         ["COMPLIANT:st_purchase_order_head"]),
-
-        ("S6_foreach",
-         '<select id="findByIds">SELECT * FROM st_purchase_order_head WHERE order_id IN <foreach item="id" open="(" close=")" separator=",">#{id}</foreach></select>',
-         ["COMPLIANT:st_purchase_order_head"]),
-
-        ("S7_insert",
-         '<insert id="save">INSERT INTO st_purchase_order_head(order_id, bill_no) VALUES(#{orderId}, #{billNo})</insert>',
-         ["COMPLIANT:st_purchase_order_head"]),
-
-        ("S8_update",
-         '<update id="update">UPDATE st_purchase_order_head SET status=#{status} WHERE order_id=#{orderId}</update>',
-         ["COMPLIANT:st_purchase_order_head"]),
-
-        ("S9_delete",
-         '<delete id="remove">DELETE FROM st_purchase_order_head WHERE order_id=#{orderId}</delete>',
-         ["COMPLIANT:st_purchase_order_head"]),
-
-        ("S10_subquery",
-         '<select id="findWithContract">SELECT * FROM st_purchase_order_head WHERE contract_id IN (SELECT contract_id FROM sys_contract WHERE status=#{status})</select>',
-         ["COMPLIANT:st_purchase_order_head", "CROSS_MODULE_READ:sys_contract"]),
-
-        ("S11_cross_module_read",
-         '<select id="readContractData">SELECT c.contract_code, c.contract_name FROM sys_contract c</select>',
-         ["CROSS_MODULE_READ:sys_contract"]),
-
-        ("S12_cross_module_write",
-         '<update id="updateContractFromPurchase">UPDATE sys_contract SET status=#{status} WHERE contract_id=#{contractId}</update>',
-         ["ARCH_003_VIOLATION:sys_contract"]),
-
-        ("S13_registered_exception",
-         '<select id="selectReceiptByAcceptId">SELECT * FROM st_purchase_receipt_head WHERE receipt_id IN (SELECT receipt_id FROM contract_exec_report_ref WHERE accept_id=#{acceptId})</select>',
-         ["COMPLIANT:st_purchase_receipt_head", "COMPLIANT:contract_exec_report_ref"]),
-
-        ("S14_dynamic_unknown",
-         '<select id="complexQuery">SELECT * FROM <trim prefix="(" suffix=")"><choose><when test="flag">st_purchase_order_head</when><otherwise>st_arrival_accept_head</otherwise></choose></trim> WHERE 1=1</select>',
-         ["COMPLIANT:st_purchase_order_head", "COMPLIANT:st_arrival_accept_head"]),
-    ]
-
-    for name, xml_content, expected_tables in cases:
-        fname = f"/tmp/aegis_p3c_test_{name}.xml"
-        with open(fname, "w") as f:
-            f.write(f'<?xml version="1.0"?><!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd"><mapper namespace="com.ruoyi.system.mapper.purchase.TestMapper">{xml_content}</mapper>')
-        
-        parsed = parse_mapper_xml(fname)
-        actual = set()
-        for op in parsed.get("operations", []):
-            actual.add(f"{op['classification']}:{op['table']}")
-        
-        expected_set = set(expected_tables)
-        match = actual == expected_set
-        status = "PASS" if match else "FAIL"
-        results[name] = status
-        
-        mark = "✓" if match else "✗"
-        print(f"  [{status}] {name}: {mark}")
-        if not match:
-            print(f"         Expected: {sorted(expected_set)}")
-            print(f"         Got:      {sorted(actual)}")
-            missing = expected_set - actual
-            extra = actual - expected_set
-            if missing: print(f"         Missing:  {sorted(missing)}")
-            if extra: print(f"         Extra:    {sorted(extra)}")
-
-        # Clean up test file
-        os.remove(fname)
-
-    passed = sum(1 for v in results.values() if v == "PASS")
-    print(f"\n  Results: {passed}/{len(results)} PASS")
-    return results
+def _report(status, reasons, project_root, scanned, parsed, failed, findings,
+            structure, cfg_result, counts=None, topology=None):
+    counts = counts or _counts(0, 0, 0, 0, 0, 0, 0)
+    summary = {
+        "scanned_files": scanned, "parsed_files": parsed, "failed_files": failed,
+        **counts,
+        "total_findings": len(findings),
+        "structure_findings": len(structure),
+    }
+    cfg_summary = None
+    if cfg_result.config is not None:
+        cfg_summary = {"project_name": cfg_result.config.project_name,
+                       "schema_version": cfg_result.config.schema_version}
+    return {
+        "version": VERSION, "checker": "mapper-check", "mode": "observe",
+        "execution_status": status, "reasons": reasons,
+        "project_root": str(project_root),
+        "config": cfg_summary,
+        "config_issues": [i.to_dict() for i in cfg_result.issues],
+        "maven_topology": topology or [],
+        "summary": summary,
+        "structure_findings": structure,
+        "findings": findings,
+    }
 
 
-# ---- Full Scan ----
-
-def scan_all_mappers():
-    """Scan all Mapper XML files and report ARCH-003 findings."""
-    all_parsed = []
-    findings = []
-    stats = {"total": 0, "parsed": 0, "errors": 0, "cross_module_reads": 0, "cross_module_writes": 0, "unresolved": 0, "dynamic_unknown": 0}
-
-    for root_dir, dirs, files in os.walk(MAPPER_ROOT):
-        for fname in files:
-            if not fname.endswith(".xml"):
-                continue
-            fpath = os.path.join(root_dir, fname)
-            stats["total"] += 1
-            parsed = parse_mapper_xml(fpath)
-            all_parsed.append(parsed)
-
-            if parsed["status"] == "PARSE_ERROR":
-                stats["errors"] += 1
-                findings.append({"type": "PARSE_ERROR", "file": parsed["file"], "detail": parsed.get("error", "")})
-                continue
-
-            stats["parsed"] += 1
-            stats["unresolved"] += parsed.get("unresolved_fragments", 0)
-            stats["dynamic_unknown"] += parsed.get("dynamic_unknown", 0)
-
-            for op in parsed.get("operations", []):
-                if op["classification"] == "CROSS_MODULE_READ":
-                    stats["cross_module_reads"] += 1
-                    findings.append({
-                        "type": "CROSS_MODULE_READ",
-                        "rule": "ARCH-003",
-                        "file": parsed["file"],
-                        "namespace": parsed["namespace"],
-                        "operation": op["operation"],
-                        "table": op["table"],
-                        "table_owner": op["table_owner"],
-                        "mapper_module": parsed["module"],
-                        "classification": "EXISTING" if op["table_owner"] == "contract" and parsed["module"] == "purchase" else "UNKNOWN",
-                    })
-                elif op["classification"] == "ARCH_003_VIOLATION":
-                    stats["cross_module_writes"] += 1
-                    findings.append({
-                        "type": "CROSS_MODULE_WRITE",
-                        "rule": "ARCH-003",
-                        "file": parsed["file"],
-                        "namespace": parsed["namespace"],
-                        "operation": op["operation"],
-                        "table": op["table"],
-                        "table_owner": op["table_owner"],
-                        "mapper_module": parsed["module"],
-                        "classification": "NEW_VIOLATION",
-                    })
-
-    return stats, findings, all_parsed
+# ---------------------------------------------------------------------------
+# stdout + artifact + CLI. Gate markers are emitted EARLY (before verbose
+# evidence) so they survive the frozen gate's stdout[:5000] truncation.
+# Summary labels stay lowercase so they never accidentally emit gate tokens.
+# ---------------------------------------------------------------------------
+def _gate_exit_code(report):
+    st = report["execution_status"]
+    if st == STATUS_BLOCKED:
+        return EXIT_BLOCKED
+    if st == STATUS_SKIPPED:
+        return EXIT_COMPLETED
+    # Fail-closed: a new cross-module WRITE or an expired exception must never
+    # PASS the frozen gate. Non-zero exit -> gate FAIL (the frozen mapper path
+    # has no BLOCK branch; FAIL is its blocking equivalent, gate-check.py:183).
+    if any(f["classification"] in ("ARCH_003_VIOLATION", "EXPIRED_EXCEPTION")
+           for f in report["findings"]):
+        return EXIT_VIOLATION
+    if report["summary"]["unknown_count"] > 0:
+        return EXIT_UNKNOWN
+    return EXIT_COMPLETED
 
 
-# ---- Main ----
+def emit_stdout(report):
+    s = report["summary"]
+    lines = []
+    lines.append(f"=== AEGIS mapper-check {VERSION} (observe) ===")
+    lines.append(f"Execution status: {report['execution_status']}")
+    if report["execution_status"] != STATUS_COMPLETED:
+        for r in report["reasons"]:
+            lines.append(f"  reason: {r}")
+        for sf in report["structure_findings"]:
+            lines.append(f"  {sf['rule']}: {sf['detail']}")
+        if report["execution_status"] == STATUS_SKIPPED:
+            lines.append("SKIPPED: MyBatis profile not enabled")
+        print("\n".join(lines))
+        return
+    # compact summary (lowercase labels — no gate tokens at zero counts)
+    lines.append(
+        f"scanned={s['scanned_files']} parsed={s['parsed_files']} "
+        f"failed={s['failed_files']} | read={s['read_count']} "
+        f"write={s['write_count']} compliant={s['compliant_count']} "
+        f"unknown={s['unknown_count']} new={s['new_violation_count']} "
+        f"existing_exception={s['existing_exception_count']} "
+        f"expired_exception={s['expired_exception_count']}")
+    # GATE MARKERS — emitted early, only for real findings (frozen tokens).
+    markers = []
+    for f in report["findings"]:
+        c = f["classification"]
+        if c == "CROSS_MODULE_READ":
+            markers.append(f"CROSS_MODULE_READ: {f['source_module']} -> "
+                           f"{f['target_module']}.{f['table']} operation=READ "
+                           f"file={f['file']} sql_id={f['sql_id']}")
+        elif c == "ARCH_003_VIOLATION":
+            markers.append(f"ARCH_003_VIOLATION: {f['source_module']} -> "
+                           f"{f['target_module']}.{f['table']} operation=WRITE "
+                           f"file={f['file']} sql_id={f['sql_id']}")
+        elif c == "EXPIRED_EXCEPTION":
+            markers.append(f"EXPIRED_EXCEPTION: {f['source_module']} -> "
+                           f"{f['target_module']}.{f['table']} "
+                           f"operation={f['operation']} file={f['file']} "
+                           f"exception_id={f.get('exception_id')}")
+    if markers:
+        lines.append(f"--- gate markers ({len(markers)}) ---")
+        lines.extend(markers)
+    if s["unknown_count"] > 0:
+        lines.append(f"UNKNOWN findings: {s['unknown_count']} — fail-closed "
+                     f"(exit {EXIT_UNKNOWN}); unknown SQL is not a pass")
+    # verbose structure + evidence (after markers; may exceed 5000 chars)
+    if report["structure_findings"]:
+        lines.append(f"--- structure findings ({len(report['structure_findings'])}) ---")
+        for sf in report["structure_findings"]:
+            lines.append(f"  {sf['rule']}: {sf['detail']}")
+    lines.append(f"--- findings ({s['total_findings']}) ---")
+    for f in report["findings"]:
+        lines.append(f"  [{f['classification']}] {f['source_module']} -> "
+                     f"{f.get('target_module')}.{f.get('table')} "
+                     f"op={f.get('operation')} {f['file']}:{f['line']} "
+                     f"sql_id={f.get('sql_id')} :: {f['evidence']}")
+    print("\n".join(lines))
 
-def json_serializable_key(k):
-    return str(k)
+
+def write_artifact(report, project_root):
+    out = project_root / ARTIFACT_RELPATH
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                   encoding="utf-8")
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="AEGIS project-aware mapper checker")
+    ap.add_argument("mode", nargs="?", default="scan", choices=["scan"],
+                    help="scan (default)")
+    ap.add_argument("--config", default=None,
+                    help="path to aegis-project.yaml (default: discover from cwd)")
+    ap.add_argument("--json", action="store_true",
+                    help="print the full JSON report to stdout instead of text")
+    args = ap.parse_args(argv)
+
+    if args.config:
+        config_path = Path(args.config).resolve()
+    else:
+        config_path = Path(os.getcwd()) / DEFAULT_CONFIG_RELPATH
+    report = scan_project(config_path)
+    project_root = Path(report["project_root"])
+    if report["execution_status"] in (STATUS_COMPLETED, STATUS_UNKNOWN):
+        write_artifact(report, project_root)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        emit_stdout(report)
+    return _gate_exit_code(report)
 
 
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "scan"
-
-    if cmd == "test":
-        test_fourteen_scenarios()
-    elif cmd == "scan":
-        print("=== P3-C MyBatis XML Structural Scan ===")
-        stats, findings, all_parsed = scan_all_mappers()
-        print(f"\n  Mapper XMLs: {stats['total']} total, {stats['parsed']} parsed, {stats['errors']} errors")
-        print(f"  Cross-module reads:  {stats['cross_module_reads']}")
-        print(f"  Cross-module writes: {stats['cross_module_writes']}")
-        print(f"  Unresolved fragments: {stats['unresolved']}")
-        print(f"  Dynamic/unknown:      {stats['dynamic_unknown']}")
-
-        if findings:
-            print(f"\n  Top findings:")
-            for f in findings[:10]:
-                print(f"    [{f['type']}] {f.get('namespace','?')} {f.get('operation','?')} → {f.get('table','?')} (owner={f.get('table_owner','?')}) [{f.get('classification','?')}]")
-
-        # Write JSON
-        output = {"version": "0.3.0-draft", "mode": "observe", "stats": {k: v for k, v in stats.items()}, "findings": findings}
-        json_path = f"{ROOT}/.aegis/assessments/architecture/p3c-scan.json"
-        os.makedirs(os.path.dirname(json_path), exist_ok=True)
-        with open(json_path, "w") as f:
-            json.dump(output, f, indent=2, ensure_ascii=False, default=str)
-        print(f"\n  JSON: {json_path}")
-    else:
-        print("Usage: python3 mapper-check.py [test|scan]")
+    sys.exit(main())

@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""AEGIS v1.1 P2-B — project-aware Mapper Checker (ARCH-003) tests.
+
+All fixtures are temporary projects built under tempfile; NOTHING depends on
+the zichan database or any real project tree. Three independent project shapes
+are exercised (task §9):
+  A. single-module MyBatis
+  B. multi-module Maven + MyBatis (incl. multi-level aggregator)
+  C. Java + Vue mixed
+
+Every behavioural test runs the REAL checker as a subprocess and reads back the
+machine-readable artifact it writes, so the frozen gate/baseline consumption
+contract (stdout markers, exit codes, p3c-scan.json schema) is what is asserted
+— not an in-process shortcut. Pure SQL-extraction edge cases call extract_tables
+directly (still the production function, no reimplementation).
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE.parent / "scripts" / "mapper-check.py"
+
+_spec = importlib.util.spec_from_file_location("mapper_check_under_test", SCRIPT)
+mc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mc)
+
+# Frozen consumers (read-only): verify the real gate/baseline contract is honoured.
+_gate_spec = importlib.util.spec_from_file_location("gate_check_frozen", HERE.parent / "scripts" / "gate-check.py")
+gate = importlib.util.module_from_spec(_gate_spec)
+_gate_spec.loader.exec_module(gate)
+_base_spec = importlib.util.spec_from_file_location("baseline_check_frozen", HERE.parent / "scripts" / "baseline-check.py")
+base = importlib.util.module_from_spec(_base_spec)
+_base_spec.loader.exec_module(base)
+
+POM_NS = 'xmlns="http://maven.apache.org/POM/4.0.0"'
+
+
+def pom(artifact, packaging="jar", modules=()):
+    mods = ""
+    if modules:
+        mods = "<modules>" + "".join(f"<module>{m}</module>" for m in modules) + "</modules>"
+    return (f'<project {POM_NS}><modelVersion>4.0.0</modelVersion>'
+            f'<artifactId>{artifact}</artifactId><packaging>{packaging}</packaging>{mods}</project>')
+
+
+def mapper_xml(namespace, statements):
+    """statements: list of (tag, id, sql)."""
+    body = "\n".join(f'  <{tag} id="{sid}">{sql}</{tag}>' for tag, sid, sql in statements)
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<mapper namespace="{namespace}">\n{body}\n</mapper>\n')
+
+
+CONFIG_HEAD = """schema_version: 1
+project:
+  project_id: {pid}
+  project_name: {pid}
+  root: ".."
+technology:
+  java: {{enabled: true, build_tool: maven}}
+  mybatis: {{enabled: {mybatis}}}
+modules:
+"""
+
+
+def module_yaml(mid, path, tables, prefixes, mapper_roots=(), deps=(), kind="java",
+                source_roots=("src/main/java",)):
+    lines = [f"  - module_id: {mid}", f'    module_path: "{path}"', f"    kind: {kind}"]
+    if kind == "java":
+        lines.append("    source_roots: [" + ", ".join(f'"{s}"' for s in source_roots) + "]")
+    if mapper_roots:
+        lines.append("    mapper_roots: [" + ", ".join(f'"{s}"' for s in mapper_roots) + "]")
+    if prefixes:
+        lines.append("    package_prefix: " + prefixes[0])
+    lines.append("    owned_tables: [" + ", ".join(tables) + "]")
+    lines.append("    allowed_dependencies: [" + ", ".join(deps) + "]")
+    return "\n".join(lines) + "\n"
+
+
+CONFIG_TAIL = """build:
+  commands:
+    - id: build
+      argv: ["mvn", "-B", "package"]
+      working_dir: "."
+governance:
+  mode: observe
+  exceptions_path: .aegis/assessments/architecture/exceptions.yaml
+  applicable_profiles: [java-spring]
+"""
+
+
+class Project:
+    """Temporary fixture project builder."""
+
+    def __init__(self, pid="fixture"):
+        self.tmp = Path(tempfile.mkdtemp(prefix="p2b_" + pid + "_",
+                                        dir=os.environ.get("P2B_TMPDIR") or None))
+        self.pid = pid
+        self.modules = []          # yaml chunks
+        self.mybatis = True
+
+    def put(self, rel, content):
+        f = self.tmp / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(content, encoding="utf-8")
+        return f
+
+    def add_module(self, mid, path, tables, prefixes, mapper_roots=(), deps=(),
+                   kind="java", source_roots=("src/main/java",)):
+        self.modules.append(module_yaml(mid, path, tables, prefixes, mapper_roots,
+                                        deps, kind, source_roots))
+        return self
+
+    def java_iface(self, path, package, name):
+        rel = f"{path}/src/main/java/" + package.replace(".", "/") + f"/{name}.java"
+        self.put(rel, f"package {package};\npublic interface {name} {{ }}\n")
+
+    def exceptions(self, entries):
+        # Real frozen schema (arch-check.load_exceptions): required
+        # source_module/target_module/target_class; optional rule/file/operation/expires.
+        # For ARCH-003 target_class is the NORMALIZED (lower-case) table name,
+        # matching arch-check.build_table_owner / _norm_table (frozen convention).
+        body = "exceptions:\n"
+        for e in entries:
+            body += (f'  - exception_id: {e["id"]}\n'
+                     f'    rule: {e.get("rule_id","ARCH-003")}\n'
+                     f'    source_module: {e["source_module"]}\n'
+                     f'    target_module: {e["target_module"]}\n'
+                     f'    target_class: {e["target_table"].lower()}\n'
+                     f'    operation: {e.get("operation","READ")}\n'
+                     f'    expires: "{e["expires_at"]}"\n')
+        self.put(".aegis/assessments/architecture/exceptions.yaml", body)
+
+    def write_config(self):
+        cfg = CONFIG_HEAD.format(pid=self.pid, mybatis=str(self.mybatis).lower())
+        cfg += "".join(self.modules) + CONFIG_TAIL
+        return self.put(".aegis/aegis-project.yaml", cfg)
+
+    def run(self):
+        cfg = self.write_config()
+        r = subprocess.run([sys.executable, str(SCRIPT), "--config", str(cfg)],
+                           capture_output=True, text=True)
+        art_path = self.tmp / ".aegis/assessments/architecture/p3c-scan.json"
+        art = json.loads(art_path.read_text()) if art_path.is_file() else None
+        return r.returncode, r.stdout, r.stderr, art
+
+
+def findings_by_sql(art, sql_id):
+    return [f for f in art["findings"] if f.get("sql_id") == sql_id]
+
+
+def struct_rules(art):
+    """All structure-finding identifiers (rule + code) for membership asserts."""
+    out = set()
+    for s in art.get("structure_findings", []):
+        for k in ("rule", "code"):
+            if s.get(k):
+                out.add(str(s[k]))
+    return out
+
+
+def classifications(art):
+    return {f["classification"] for f in art["findings"]}
+
+
+# ---------------------------------------------------------------------------
+# Fixture A — single-module MyBatis
+# ---------------------------------------------------------------------------
+def project_a(pid="a"):
+    p = Project(pid)
+    p.put("pom.xml", pom("single", "jar"))
+    p.add_module("app", ".", ["app_order", "app_user"], ["com.demo.app"],
+                 mapper_roots=("src/main/resources/mapper",))
+    p.java_iface(".", "com.demo.app", "AppMapper")
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Fixture B — multi-module Maven (parent + core + biz), multi-level capable
+# ---------------------------------------------------------------------------
+def project_b(pid="b"):
+    p = Project(pid)
+    p.put("pom.xml", pom("parent", "pom", ["platform/core", "platform/biz"]))
+    p.put("platform/pom.xml", pom("platform", "pom", ["core", "biz"]))
+    # NOTE: parent declares platform/core & platform/biz directly; the extra
+    # platform aggregator is exercised separately in the multi-level test.
+    p.put("platform/core/pom.xml", pom("core", "jar"))
+    p.put("platform/biz/pom.xml", pom("biz", "jar"))
+    p.add_module("core", "platform/core", ["app_core"], ["com.demo.core"],
+                 mapper_roots=("src/main/resources/mapper",))
+    p.add_module("biz", "platform/biz", ["app_biz", "app_contract"], ["com.demo.biz"],
+                 mapper_roots=("src/main/resources/mapper",), deps=("core",))
+    p.java_iface("platform/core", "com.demo.core", "CoreMapper")
+    p.java_iface("platform/biz", "com.demo.biz", "BizMapper")
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Fixture C — Java + Vue mixed
+# ---------------------------------------------------------------------------
+def project_c(pid="c"):
+    p = Project(pid)
+    p.put("pom.xml", pom("mixed", "pom", ["backend"]))
+    p.put("backend/pom.xml", pom("backend", "jar"))
+    p.add_module("backend", "backend", ["app_asset"], ["com.demo.backend"],
+                 mapper_roots=("src/main/resources/mapper",))
+    p.add_module("web", "frontend", [], [], kind="frontend", source_roots=())
+    p.put("frontend/package.json", '{"name":"web","version":"1.0.0"}')
+    p.put("frontend/src/App.vue", "<template><div/></template>")
+    p.java_iface("backend", "com.demo.backend", "AssetMapper")
+    return p
+
+
+class SqlExtractionTests(unittest.TestCase):
+    """Pure production extract_tables() — task §5 read/write semantics."""
+
+    def ops(self, sql):
+        return {t["name"]: t["operation"] for t in mc.extract_tables(sql)}
+
+    def test_join_reads_both(self):
+        self.assertEqual(self.ops("SELECT a.x FROM app_a a JOIN app_b b ON a.id=b.id"),
+                         {"APP_A": "READ", "APP_B": "READ"})
+
+    def test_subquery_table(self):
+        self.assertEqual(self.ops("SELECT x FROM app_a WHERE id IN (SELECT id FROM app_b)"),
+                         {"APP_A": "READ", "APP_B": "READ"})
+
+    def test_cte_source_not_alias(self):
+        ops = self.ops("WITH t AS (SELECT id FROM app_b) SELECT x FROM app_a JOIN t ON app_a.id=t.id")
+        self.assertEqual(ops, {"APP_A": "READ", "APP_B": "READ"})  # alias t excluded
+
+    def test_union(self):
+        self.assertEqual(self.ops("SELECT x FROM app_a UNION SELECT y FROM app_b"),
+                         {"APP_A": "READ", "APP_B": "READ"})
+
+    def test_insert_select_write_and_read(self):
+        self.assertEqual(self.ops("INSERT INTO app_a SELECT * FROM app_b"),
+                         {"APP_A": "WRITE", "APP_B": "READ"})
+
+    def test_multi_table_update(self):
+        self.assertEqual(self.ops("UPDATE app_a a JOIN app_b b ON a.id=b.id SET a.x=b.y"),
+                         {"APP_A": "WRITE", "APP_B": "READ"})
+
+    def test_replace_write(self):
+        self.assertEqual(self.ops("REPLACE INTO app_a (x) VALUES (1)"), {"APP_A": "WRITE"})
+
+    def test_merge_write_and_read(self):
+        self.assertEqual(self.ops("MERGE INTO app_a USING app_b ON (app_a.id=app_b.id) "
+                                  "WHEN MATCHED THEN UPDATE SET x=1"),
+                         {"APP_A": "WRITE", "APP_B": "READ"})
+
+    def test_schema_qualified_normalized(self):
+        self.assertEqual(self.ops('SELECT x FROM "biz"."app_b"'), {"APP_B": "READ"})
+
+    def test_backtick_identifier(self):
+        self.assertEqual(self.ops("SELECT x FROM `app_a`"), {"APP_A": "READ"})
+
+    def test_parameter_not_dynamic_table(self):
+        t = mc.extract_tables("SELECT x FROM app_a WHERE id=#{id}")
+        self.assertEqual(t[0]["name"], "APP_A")
+        self.assertFalse(t[0]["dynamic"])
+
+    def test_full_dynamic_table_flagged(self):
+        t = mc.extract_tables("SELECT x FROM ${tableName}")
+        self.assertTrue(t[0]["dynamic"])
+
+    def test_single_delete_write(self):
+        self.assertEqual(self.ops("DELETE FROM app_a WHERE id=1"), {"APP_A": "WRITE"})
+
+
+class FixtureATests(unittest.TestCase):
+    """Single-module MyBatis — scenarios 1, 9, 10, 11, 12, 15."""
+
+    def test_01_own_select_compliant(self):
+        p = project_a()
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper", [("select", "get", "SELECT x FROM app_order WHERE id=#{id}")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(art["execution_status"], "COMPLETED")
+        self.assertIn("COMPLIANT", classifications(art))
+        self.assertNotIn("ARCH_003_VIOLATION:", out)
+
+    def test_09_dynamic_condition_still_identified(self):
+        p = project_a()
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper",
+                         [("select", "dyn", "SELECT x FROM app_order <where><if test='id!=null'>AND id=#{id}</if></where>")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        f = findings_by_sql(art, "dyn")[0]
+        self.assertEqual(f["table"], "app_order")
+        self.assertEqual(f["classification"], "COMPLIANT")
+
+    def test_10_dynamic_table_unknown_not_pass(self):
+        p = project_a()
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper", [("select", "dyn", "SELECT x FROM ${tableName}")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)  # UNKNOWN exit
+        self.assertIn("UNKNOWN", classifications(art))
+        self.assertNotIn("COMPLIANT", classifications(art))
+
+    def test_11_include_resolved(self):
+        p = project_a()
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              '<?xml version="1.0"?>\n<mapper namespace="com.demo.app.AppMapper">\n'
+              '  <sql id="cols">x, y</sql>\n'
+              '  <select id="inc">SELECT <include refid="cols"/> FROM app_order</select>\n</mapper>\n')
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(findings_by_sql(art, "inc")[0]["table"], "app_order")
+
+    def test_12_unresolved_include_not_silent(self):
+        p = project_a()
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              '<?xml version="1.0"?>\n<mapper namespace="com.demo.app.AppMapper">\n'
+              '  <select id="bad">SELECT <include refid="missing"/> FROM app_order</select>\n</mapper>\n')
+        rc, out, err, art = p.run()
+        self.assertNotEqual(rc, 0)  # must not silently PASS
+        self.assertTrue(any("INCLUDE" in r for r in struct_rules(art))
+                        or "UNKNOWN" in classifications(art), out)
+
+    def test_15_unknown_table_owner_unknown(self):
+        p = project_a()
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper", [("select", "u", "SELECT x FROM mystery_table")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("UNKNOWN", classifications(art))
+
+
+class FixtureBTests(unittest.TestCase):
+    """Multi-module Maven — scenarios 2,3,4,5,6,7,8,13,14,16,17,18,19,20."""
+
+    def _core_mapper(self, p, statements, ns="com.demo.core.CoreMapper"):
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml", mapper_xml(ns, statements))
+
+    def test_02_cross_select_review(self):
+        p = project_b()
+        self._core_mapper(p, [("select", "cr", "SELECT x FROM app_contract")])
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)  # READ → REVIEW, not hard fail
+        self.assertIn("CROSS_MODULE_READ:", out)
+        self.assertIn("CROSS_MODULE_READ", classifications(art))
+
+    def test_03_cross_update_block(self):
+        p = project_b()
+        self._core_mapper(p, [("update", "cu", "UPDATE app_contract SET x=1")])
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 4, out + err)
+        self.assertIn("ARCH_003_VIOLATION:", out)
+        self.assertIn("ARCH_003_VIOLATION", classifications(art))
+
+    def test_04_multi_join_own_and_cross(self):
+        p = project_b()
+        self._core_mapper(p, [("select", "j", "SELECT c.x FROM app_contract c JOIN app_core k ON c.id=k.id")])
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        fs = findings_by_sql(art, "j")
+        by_table = {f["table"].upper(): f["classification"] for f in fs}
+        self.assertEqual(by_table["APP_CONTRACT"], "CROSS_MODULE_READ")
+        self.assertEqual(by_table["APP_CORE"], "COMPLIANT")
+
+    def test_05_subquery_cross(self):
+        p = project_b()
+        self._core_mapper(p, [("select", "sq", "SELECT x FROM app_core WHERE id IN (SELECT id FROM app_biz)")])
+        rc, out, err, art = p.run()
+        self.assertIn("CROSS_MODULE_READ", classifications(art))
+
+    def test_06_cte_cross(self):
+        p = project_b()
+        self._core_mapper(p, [("select", "cte", "WITH t AS (SELECT id FROM app_biz) SELECT x FROM app_core JOIN t ON app_core.id=t.id")])
+        rc, out, err, art = p.run()
+        self.assertIn("CROSS_MODULE_READ", classifications(art))
+
+    def test_07_insert_select_write_violation_and_read(self):
+        p = project_b()
+        self._core_mapper(p, [("insert", "is", "INSERT INTO app_biz SELECT * FROM app_contract")])
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 4, out + err)
+        fs = findings_by_sql(art, "is")
+        by_table = {f["table"].upper(): (f["operation"], f["classification"]) for f in fs}
+        self.assertEqual(by_table["APP_BIZ"], ("WRITE", "ARCH_003_VIOLATION"))
+        self.assertEqual(by_table["APP_CONTRACT"], ("READ", "CROSS_MODULE_READ"))
+
+    def test_08_multi_table_write(self):
+        p = project_b()
+        self._core_mapper(p, [("update", "mw", "UPDATE app_core a JOIN app_biz b ON a.id=b.id SET a.x=b.y")])
+        rc, out, err, art = p.run()
+        fs = findings_by_sql(art, "mw")
+        by_table = {f["table"].upper(): (f["operation"], f["classification"]) for f in fs}
+        self.assertEqual(by_table["APP_CORE"], ("WRITE", "COMPLIANT"))
+        self.assertEqual(by_table["APP_BIZ"], ("READ", "CROSS_MODULE_READ"))
+        self.assertEqual(rc, 0, out + err)  # cross READ → review, not hard fail
+
+    def test_13_namespace_conflict(self):
+        p = project_b()
+        # core mapper file but namespace points at biz package → conflict
+        self._core_mapper(p, [("select", "ok", "SELECT x FROM app_core")], ns="com.demo.biz.BizMapper")
+        rc, out, err, art = p.run()
+        self.assertTrue(any("NAMESPACE" in r for r in struct_rules(art)), out)
+
+    def test_14_mapper_root_missing(self):
+        p = project_b()
+        p.add_module("ghost", "platform/ghost", ["app_ghost"], ["com.demo.ghost"],
+                     mapper_roots=("src/main/resources/mapper",))
+        p.put("platform/ghost/pom.xml", pom("ghost", "jar"))
+        # no mapper dir created → declared mapper root absent
+        rc, out, err, art = p.run()
+        self.assertTrue(rc == 2 or (art and any("MAPPER_ROOT_MISSING" in r or "MAPPER" in r
+                                                for r in struct_rules(art))), out)
+
+    def test_16_duplicate_owned_tables(self):
+        p = project_b()
+        # add app_core also to biz → duplicate ownership across modules
+        p.modules = []
+        p.add_module("core", "platform/core", ["app_core"], ["com.demo.core"],
+                     mapper_roots=("src/main/resources/mapper",))
+        p.add_module("biz", "platform/biz", ["app_core", "app_biz"], ["com.demo.biz"],
+                     mapper_roots=("src/main/resources/mapper",))
+        self._core_mapper(p, [("select", "ok", "SELECT x FROM app_core")])
+        rc, out, err, art = p.run()
+        self.assertTrue(rc in (2, 3) or (art and any("DUPLICATE_TABLE_OWNER" in r or "TABLE" in r
+                                                     for r in struct_rules(art))), out)
+
+    def test_17_active_exception_existing(self):
+        p = project_b()
+        self._core_mapper(p, [("select", "cr", "SELECT x FROM app_contract")])
+        p.exceptions([{"id": "EX-1", "source_module": "core", "target_module": "biz",
+                       "target_table": "app_contract", "operation": "READ",
+                       "expires_at": "2099-01-01"}])
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("EXISTING_EXCEPTION", classifications(art))
+        self.assertEqual(art["summary"]["existing_exception_count"], 1)
+
+    def test_18_expired_exception_block(self):
+        p = project_b()
+        self._core_mapper(p, [("select", "cr", "SELECT x FROM app_contract")])
+        p.exceptions([{"id": "EX-1", "source_module": "core", "target_module": "biz",
+                       "target_table": "app_contract", "operation": "READ",
+                       "expires_at": "2000-01-01"}])
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 4, out + err)
+        self.assertIn("EXPIRED_EXCEPTION", classifications(art))
+        self.assertIn("EXPIRED_EXCEPTION:", out)
+        self.assertEqual(art["summary"]["expired_exception_count"], 1)
+
+    def test_19_zero_scan_blocked(self):
+        p = project_b()  # modules declare mapper_roots but no XML files at all
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("BLOCKED", out)  # frozen contract: BLOCKED via stdout+exit, no artifact
+
+    def test_20_multilevel_maven(self):
+        p = Project("ml")
+        p.put("pom.xml", pom("root", "pom", ["group"]))
+        p.put("group/pom.xml", pom("group", "pom", ["sub"]))
+        p.put("group/sub/pom.xml", pom("sub", "jar"))
+        p.add_module("sub", "group/sub", ["app_sub"], ["com.demo.sub"],
+                     mapper_roots=("src/main/resources/mapper",))
+        p.java_iface("group/sub", "com.demo.sub", "SubMapper")
+        p.put("group/sub/src/main/resources/mapper/SubMapper.xml",
+              mapper_xml("com.demo.sub.SubMapper", [("select", "g", "SELECT x FROM app_sub")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(art["summary"]["scanned_files"], 1)
+        self.assertIn("COMPLIANT", classifications(art))
+        # aggregator topology recorded (root + group are aggregators)
+        aggs = {t["path"] for t in art.get("maven_topology", []) if t["is_aggregator"]}
+        self.assertIn("group", aggs)
+
+
+class FixtureCTests(unittest.TestCase):
+    """Java + Vue mixed — vue module ignored, java mapper still scanned."""
+
+    def test_mixed_vue_ignored_java_scanned(self):
+        p = project_c()
+        p.put("backend/src/main/resources/mapper/AssetMapper.xml",
+              mapper_xml("com.demo.backend.AssetMapper", [("select", "g", "SELECT x FROM app_asset")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(art["summary"]["scanned_files"], 1)
+        self.assertIn("COMPLIANT", classifications(art))
+
+
+class ProtocolTests(unittest.TestCase):
+    """Frozen gate/baseline consumption contract — task §7/§8/§10."""
+
+    def test_mybatis_disabled_skipped(self):
+        p = project_a()
+        p.mybatis = False
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper", [("select", "g", "SELECT x FROM app_order")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("SKIPPED", out)  # frozen contract: SKIPPED via stdout+exit, no artifact
+
+    def test_finding_schema_fields(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("update", "cu", "UPDATE app_contract SET x=1")]))
+        rc, out, err, art = p.run()
+        required = {"rule_id", "source_module", "target_module", "table", "operation",
+                    "classification", "file", "line", "sql_id", "evidence", "exception_status"}
+        for f in art["findings"]:
+            self.assertTrue(required.issubset(f.keys()), f.keys())
+            self.assertFalse(os.path.isabs(f["file"]), "file must be project-root-relative")
+            self.assertTrue(f["file"].startswith("platform/"))
+
+    def test_summary_schema_fields(self):
+        p = project_a()
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper", [("select", "g", "SELECT x FROM app_order")]))
+        rc, out, err, art = p.run()
+        required = {"scanned_files", "parsed_files", "failed_files", "read_count", "write_count",
+                    "unknown_count", "new_violation_count", "existing_exception_count",
+                    "expired_exception_count"}
+        self.assertTrue(required.issubset(art["summary"].keys()), art["summary"].keys())
+
+    def test_artifact_tool_identity(self):
+        p = project_a()
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper", [("select", "g", "SELECT x FROM app_order")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(art["checker"], "mapper-check")
+        self.assertIn("version", art)
+        self.assertEqual(art["execution_status"], "COMPLETED")
+        self.assertIn("summary", art)
+        self.assertIn("findings", art)
+
+    def test_large_output_markers_not_lost(self):
+        # >5000 chars of findings: every violation marker must still be present
+        p = project_b()
+        stmts = [("update", f"cu{i}", f"UPDATE app_contract SET x={i}") for i in range(60)]
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", stmts))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 4)
+        self.assertGreater(len(out), 5000)
+        for i in range(60):
+            self.assertIn(f"sql_id=cu{i}", out)
+        self.assertEqual(art["summary"]["new_violation_count"], 60)
+
+
+class GateIntegrationTests(unittest.TestCase):
+    """§10: feed REAL mapper subprocess output to the FROZEN gate/baseline logic.
+
+    gate-check.run_checker maps exit!=0 -> status FAIL, and classify_gate checks
+    FAIL before any output text. The frozen mapper text branch only yields REVIEW,
+    so hard violations (WRITE/expired/UNKNOWN/BLOCKED) surface as FAIL — the
+    blocking, non-PASS equivalent (gate-check.py has no mapper BLOCK branch).
+    """
+
+    def _gate(self, p):
+        rc, out, err, art = p.run()
+        cr = {"status": "PASS" if rc == 0 else "FAIL", "output": out[:5000], "exit_code": rc}
+        return rc, gate.classify_gate("mapper", cr, "ci"), art, out
+
+    def _core(self, p, stmts):
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", stmts))
+
+    def test_gate_classification_matrix(self):
+        cases = []
+        p = project_b(); self._core(p, [("select", "ok", "SELECT x FROM app_core")]); cases.append(("compliant", p, "PASS"))
+        p = project_b(); self._core(p, [("select", "cr", "SELECT x FROM app_contract")]); cases.append(("new_READ", p, "REVIEW"))
+        p = project_b(); self._core(p, [("update", "cu", "UPDATE app_contract SET x=1")]); cases.append(("new_WRITE", p, "FAIL"))
+        p = project_b(); self._core(p, [("select", "cr", "SELECT x FROM app_contract")])
+        p.exceptions([{"id": "EX", "source_module": "core", "target_module": "biz",
+                       "target_table": "app_contract", "operation": "READ", "expires_at": "2000-01-01"}])
+        cases.append(("expired", p, "FAIL"))
+        p = project_a(); p.put("src/main/resources/mapper/AppMapper.xml",
+                               mapper_xml("com.demo.app.AppMapper", [("select", "d", "SELECT x FROM ${t}")]))
+        cases.append(("UNKNOWN", p, "FAIL"))
+        cases.append(("BLOCKED_zero", project_b(), "FAIL"))
+        p = project_a(); p.mybatis = False
+        p.put("src/main/resources/mapper/AppMapper.xml",
+              mapper_xml("com.demo.app.AppMapper", [("select", "g", "SELECT x FROM app_order")]))
+        cases.append(("SKIPPED", p, "PASS"))
+        for name, p, expect in cases:
+            with self.subTest(case=name):
+                rc, g, art, out = self._gate(p)
+                self.assertEqual(g, expect, f"{name}: rc={rc} gate={g}\n{out[:400]}")
+
+    def test_unknown_and_blocked_never_pass(self):
+        p = project_a(); p.put("src/main/resources/mapper/AppMapper.xml",
+                               mapper_xml("com.demo.app.AppMapper", [("select", "d", "SELECT x FROM ${t}")]))
+        _, g, _, _ = self._gate(p); self.assertNotEqual(g, "PASS")
+        _, g, _, _ = self._gate(project_b()); self.assertNotEqual(g, "PASS")
+
+    def test_baseline_consumes_mapper_findings(self):
+        p = project_b(); self._core(p, [("update", "cu", "UPDATE app_contract SET x=1")])
+        rc, g, art, out = self._gate(p)
+        edges = base.normalize_arch_findings(art["findings"])
+        self.assertEqual(len(edges), 1)
+        e = edges[0]
+        self.assertEqual(e["rule"], "ARCH-003")
+        self.assertEqual(e["source"], "core")
+        self.assertEqual(e["target"], "biz")
+        self.assertEqual(e["classification"], "ARCH_003_VIOLATION")
+        self.assertTrue(e["id"].startswith("ARCH-003:core:biz"))
+
+    def test_large_read_marker_survives_gate_truncation(self):
+        p = project_b()
+        self._core(p, [("select", f"cr{i}", f"SELECT x FROM app_contract WHERE id={i}") for i in range(80)])
+        rc, g, art, out = self._gate(p)
+        self.assertGreater(len(out), 5000)
+        self.assertIn("CROSS_MODULE", out[:5000])  # classification marker before truncation
+        self.assertEqual(g, "REVIEW")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
