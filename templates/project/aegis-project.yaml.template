@@ -1,0 +1,87 @@
+# AEGIS project configuration template.
+# Copy to <your-project>/.aegis/aegis-project.yaml and edit.
+#
+# Path contract (validated by AEGIS core):
+#   project.root             -> relative to THIS FILE's directory (default "..")
+#   modules[].module_path    -> relative to project root
+#   source/test/mapper_roots -> relative to module_path
+#   commands[].working_dir   -> relative to project root
+# All paths must be relative; escaping the containment root is rejected.
+#
+# Rules:
+#   - No secrets in this file (credential-like keys/values are rejected).
+#   - Unknown fields are rejected; extend via a reviewed schema version bump.
+#   - This file is data only: loading it never executes any command.
+#   - Keep project-specific values HERE, never in AEGIS core.
+
+schema_version: 1
+
+project:
+  project_id: your-project          # lowercase slug, unique project key
+  project_name: Your Project
+  root: ".."                        # config lives in <project>/.aegis/
+
+technology:
+  java:
+    enabled: true
+    version: "17"
+    build_tool: maven               # maven | gradle
+  frontend:
+    enabled: true
+    framework: vue                  # vue | react | none
+    language: typescript            # typescript | javascript
+    package_manager: npm            # npm | pnpm | yarn
+  python:
+    enabled: false
+    # version: "3.12"
+    # build_tool: uv                # uv | poetry | pip
+  mybatis:
+    enabled: true
+    mapper_discovery: explicit      # auto | explicit
+
+# Multi-module example: a Maven-style backend module plus a frontend module.
+# A single-module project declares exactly one entry (module_path: ".").
+modules:
+  - module_id: app-core
+    module_path: "app-core"
+    kind: java                      # java | frontend | python | library
+    source_roots: ["src/main/java"]
+    test_roots: ["src/test/java"]
+    mapper_roots: ["src/main/resources/mapper"]
+    package_prefix: com.example.appcore
+    owned_tables: [app_user, app_order]   # one owner per table, project-wide
+    allowed_dependencies: []              # module_ids this module may depend on
+    public_services: []
+
+  - module_id: app-web
+    module_path: "app-web"
+    kind: frontend
+    source_roots: ["src"]
+    test_roots: ["tests"]
+    allowed_dependencies: [app-core]
+
+# Exec-style commands (argv arrays, never shell strings).
+# Each command has its own working_dir, relative to project root.
+build:
+  commands:
+    - id: build
+      argv: ["mvn", "-B", "-DskipTests", "package"]
+      working_dir: "."
+      timeout_seconds: 600
+    - id: test
+      argv: ["mvn", "-B", "test"]
+      working_dir: "."
+    - id: frontend-build
+      argv: ["npm", "run", "build"]
+      working_dir: "app-web"
+
+governance:
+  mode: observe                     # observe | review | enforce
+  applicable_profiles: [java-spring, vue-typescript]
+  # Defaults (relative to project root); uncomment to override:
+  # baseline_path: ".aegis/assessments/architecture/baseline.yaml"
+  # exceptions_path: ".aegis/assessments/architecture/exceptions.yaml"
+  checker_settings:
+    gate:
+      zero_files_policy: BLOCKED    # BLOCKED | SKIPPED (fail-closed default)
+      skipped_policy: BLOCKED       # BLOCKED | PASS

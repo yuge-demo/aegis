@@ -1,0 +1,241 @@
+# AEGIS Project Configuration Schema
+# Schema for <project>/.aegis/aegis-project.yaml
+#
+# This file is the SINGLE structural source of truth. The Python validator
+# (.aegis/core/validator.py) walks this schema generically; semantic rules
+# (uniqueness, references, path containment) live in the validator code.
+# Do not duplicate structural constraints in Python literals.
+#
+# Consumed by: core/loader.py (load + defaults), core/validator.py (structure).
+# No project-specific values may appear in this file (Core/Project separation).
+
+schema_version: 1
+
+# Explicit policy for fields not declared below. "reject" = structural error.
+# Unknown fields are NEVER silently ignored. Extensions require a schema
+# version bump (schema_version: 2) reviewed through the AEGIS change process.
+unknown_fields_policy: reject
+
+fields:
+  schema_version:
+    type: integer
+    required: true
+    enum: [1]
+
+  project:
+    type: map
+    required: true
+    fields:
+      project_id:
+        type: string
+        required: true
+        # Unique project key. One project per config file; the slug format
+        # guarantees it can serve as a stable unique identifier in reports,
+        # baselines and cross-project registries.
+        pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+      project_name:
+        type: string
+        required: true
+        min_length: 1
+      root:
+        # Project root, resolved RELATIVE TO THE DIRECTORY CONTAINING THE
+        # CONFIG FILE (not the process cwd). Default ".." because the canonical
+        # location is <project>/.aegis/aegis-project.yaml.
+        type: path
+        required: false
+        default: ".."
+
+  technology:
+    type: map
+    required: false
+    fields:
+      java:
+        type: map
+        required: false
+        fields:
+          enabled: {type: boolean, required: false, default: false}
+          version: {type: string, required: false, min_length: 1}
+          build_tool: {type: string, required: false, enum: [maven, gradle]}
+      frontend:
+        type: map
+        required: false
+        fields:
+          enabled: {type: boolean, required: false, default: false}
+          framework: {type: string, required: false, enum: [vue, react, none]}
+          language: {type: string, required: false, enum: [typescript, javascript]}
+          package_manager: {type: string, required: false, enum: [npm, pnpm, yarn]}
+      python:
+        type: map
+        required: false
+        fields:
+          enabled: {type: boolean, required: false, default: false}
+          version: {type: string, required: false, min_length: 1}
+          build_tool: {type: string, required: false, enum: [uv, poetry, pip]}
+      mybatis:
+        type: map
+        required: false
+        fields:
+          enabled: {type: boolean, required: false, default: false}
+          mapper_discovery: {type: string, required: false, enum: [auto, explicit], default: explicit}
+
+  modules:
+    type: list
+    required: true
+    min_items: 1
+    items:
+      type: map
+      fields:
+        module_id:
+          type: string
+          required: true
+          pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+        module_path:
+          # Resolved RELATIVE TO project root.
+          type: path
+          required: true
+        kind:
+          type: string
+          required: false
+          enum: [java, frontend, python, library]
+          default: java
+        source_roots:
+          # Each entry resolved RELATIVE TO module_path.
+          type: list
+          required: false
+          default: []
+          items: {type: path}
+        test_roots:
+          type: list
+          required: false
+          default: []
+          items: {type: path}
+        mapper_roots:
+          type: list
+          required: false
+          default: []
+          items: {type: path}
+        package_prefix:
+          type: string
+          required: false
+          min_length: 1
+        owned_tables:
+          # Table names owned by this module. A table may be owned by exactly
+          # one module across the whole config (validator enforces).
+          type: list
+          required: false
+          default: []
+          items: {type: string, min_length: 1}
+        allowed_dependencies:
+          # module_ids this module may depend on. Every entry must reference a
+          # declared module; self-dependency is rejected (validator enforces).
+          type: list
+          required: false
+          default: []
+          items: {type: string, min_length: 1}
+        public_services:
+          type: list
+          required: false
+          default: []
+          items: {type: string, min_length: 1}
+
+  build:
+    type: map
+    required: false
+    fields:
+      commands:
+        type: list
+        required: false
+        default: []
+        items:
+          type: map
+          fields:
+            id:
+              type: string
+              required: true
+              pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+            argv:
+              # Exec-style argument vector. NEVER passed through a shell.
+              # argv[0] is the executable; each item must be a non-empty string.
+              type: list
+              required: true
+              min_items: 1
+              items: {type: string, min_length: 1}
+            working_dir:
+              # Resolved RELATIVE TO project root (independent per command).
+              type: path
+              required: false
+              default: "."
+            timeout_seconds:
+              type: integer
+              required: false
+              default: 600
+              minimum: 1
+
+  governance:
+    type: map
+    required: false
+    fields:
+      mode:
+        type: string
+        required: false
+        enum: [observe, review, enforce]
+        default: observe
+      applicable_profiles:
+        # Multiple technology profiles may apply (e.g. java-spring + vue-typescript).
+        type: list
+        required: false
+        default: []
+        items: {type: string, min_length: 1}
+      baseline_path:
+        # Resolved RELATIVE TO project root. P1 does not create the baseline.
+        type: path
+        required: false
+        default: ".aegis/assessments/architecture/baseline.yaml"
+      exceptions_path:
+        # Resolved RELATIVE TO project root.
+        type: path
+        required: false
+        default: ".aegis/assessments/architecture/exceptions.yaml"
+      checker_settings:
+        type: map
+        required: false
+        fields:
+          arch:
+            type: map
+            required: false
+            fields:
+              enabled: {type: boolean, required: false, default: true}
+              timeout_seconds: {type: integer, required: false, default: 60, minimum: 1}
+          baseline:
+            type: map
+            required: false
+            fields:
+              enabled: {type: boolean, required: false, default: true}
+              timeout_seconds: {type: integer, required: false, default: 60, minimum: 1}
+          asset:
+            type: map
+            required: false
+            fields:
+              enabled: {type: boolean, required: false, default: true}
+              timeout_seconds: {type: integer, required: false, default: 60, minimum: 1}
+          mapper:
+            type: map
+            required: false
+            fields:
+              enabled: {type: boolean, required: false, default: true}
+              timeout_seconds: {type: integer, required: false, default: 60, minimum: 1}
+          health:
+            type: map
+            required: false
+            fields:
+              enabled: {type: boolean, required: false, default: true}
+              timeout_seconds: {type: integer, required: false, default: 60, minimum: 1}
+          gate:
+            type: map
+            required: false
+            fields:
+              # Approved Phase 0 decision #2: zero-file scans and missing tools
+              # default to BLOCKED (fail-closed). observe mode may relax these
+              # explicitly per project.
+              zero_files_policy: {type: string, required: false, enum: [BLOCKED, SKIPPED], default: BLOCKED}
+              skipped_policy: {type: string, required: false, enum: [BLOCKED, PASS], default: BLOCKED}

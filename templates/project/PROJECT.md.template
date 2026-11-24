@@ -1,0 +1,55 @@
+# {{PROJECT_NAME}} — AEGIS Governance Entry
+
+> Project-level governance entry point. Replace `{{...}}` placeholders when
+> adopting AEGIS. This file is project-owned; AEGIS installation must never
+> overwrite an existing project document.
+
+## Project
+
+- project_id: `{{PROJECT_ID}}` (must match `.aegis/aegis-project.yaml`)
+- Repository: `{{REPO_URL}}`
+- Owner: `{{TEAM_OR_OWNER}}`
+
+## Configuration
+
+The single source of project facts is `.aegis/aegis-project.yaml`
+(template: `templates/project/aegis-project.yaml.template` in the AEGIS core).
+It declares the technology stack, modules, owned tables, allowed module
+dependencies, build commands and governance wiring. AEGIS core contains no
+project-specific values.
+
+## Modules
+
+| module_id | Path | Kind | Owned tables | Allowed dependencies |
+|-----------|------|------|--------------|----------------------|
+| {{MODULE_ID}} | {{MODULE_PATH}} | {{KIND}} | {{TABLES}} | {{DEPS}} |
+
+## Technology profiles
+
+Applicable core profiles: `{{PROFILES}}` (e.g. java-spring, vue-typescript).
+Profile thresholds live in the AEGIS core; project overrides belong in
+`governance.checker_settings`, not in forked profile copies.
+
+## Governance mode
+
+Current mode: `{{MODE}}` (observe | review | enforce).
+
+- observe: findings are recorded; nothing blocks.
+- review: new findings require human review before merge.
+- enforce: new blocking findings stop the commit/CI.
+
+Mode changes are project decisions recorded here with date and rationale.
+
+## Verification
+
+- Configuration validity: load `.aegis/aegis-project.yaml` through the AEGIS
+  core loader; all STRUCTURE / PATH / ENVIRONMENT issues must be resolved.
+- Build/test commands: declared as argv vectors under `build.commands`
+  (executed by the gate/CI layer, never by config loading).
+- Evidence artifacts: `{{EVIDENCE_DIR}}` (e.g. `.aegis/assessments/`).
+
+## Change discipline
+
+Follow the AEGIS workflows (task context, risk tiering, quality gates) shipped
+with the core. Rule numbering (EQ/UER/ARCH) is owned by the core registry;
+projects must not invent local rule numbers.
