@@ -331,8 +331,16 @@ def compute_responsibility_bonus(signals):
     return min(bonus, 6)
 
 
-def analyze_java_file(filepath, project_root=None):
-    """Multi-signal Java analysis (historical signals + scoring PRESERVED)."""
+def analyze_java_file(filepath, project_root=None, framework_adapters=None):
+    """Java LANGUAGE analysis (framework-agnostic core).
+
+    Spring/RuoYi-specific signals (DI deps, @Transactional, stereotype path
+    heuristics, responsibility clusters) are contributed by Framework Adapters,
+    NOT by the language core. Default adapters = [SpringFrameworkAdapter()] so
+    historical behaviour and scoring are preserved verbatim. With no framework
+    adapter the language-level analysis still runs (Spring signals neutral) and
+    the capability gap is recorded — framework analysis is never marked executed.
+    """
     with open(filepath, encoding='utf-8', errors='replace') as f:
         content = f.read()
     lines = content.split('\n')
@@ -343,8 +351,6 @@ def analyze_java_file(filepath, project_root=None):
         "loc": len(lines),
         "class_name": extract_class_name(content, relpath),
         "methods": count_methods(content),
-        "autowired_deps": len(re.findall(r'@Autowired|@Resource', content)),
-        "transactional_count": len(re.findall(r'@Transactional', content)),
         "import_count": len(re.findall(r'^import ', content, re.MULTILINE)),
         "throw_count": len(re.findall(r'throw\s+', content)),
         "return_count": len(re.findall(r'return\s+', content)),
@@ -355,12 +361,21 @@ def analyze_java_file(filepath, project_root=None):
         "public_methods": len(re.findall(r'public\s+\w+\s+\w+\s*\(', content)),
         "private_methods": len(re.findall(r'private\s+\w+\s+\w+\s*\(', content)),
         "method_length_variance": method_length_variance(content),
-        "is_service": "ServiceImpl" in relpath or "service/impl" in relpath,
-        "is_controller": "Controller" in relpath,
-        "is_domain": "domain" in relpath,
     }
-    # New evidence-grounded responsibility observations (adds signals + evidence).
-    signals["observations"] = analyze_responsibility(content, signals)
+    if framework_adapters is None:
+        framework_adapters = [SpringFrameworkAdapter()]
+    applied = []
+    for ad in framework_adapters:
+        ad.augment(content, signals, filepath)
+        applied.append(ad.analyzer_id)
+    # Neutral defaults when no framework adapter supplied these signals.
+    signals.setdefault("autowired_deps", 0)
+    signals.setdefault("transactional_count", 0)
+    signals.setdefault("is_service", False)
+    signals.setdefault("is_controller", False)
+    signals.setdefault("is_domain", False)
+    signals.setdefault("observations", [])
+    signals["framework_adapters_applied"] = applied
     signals["score"] = round(compute_java_score(signals) + compute_responsibility_bonus(signals), 1)
     signals["tier"] = classify_tier(signals, "java")
     return signals
@@ -461,8 +476,12 @@ def compute_vue_score(signals):
 
 # ---- TypeScript Analyzer (NEW in P2-C) ----
 
-def analyze_ts_file(filepath, project_root=None):
-    """Multi-signal TypeScript analysis (NEW; evidence-grounded, max REVIEW)."""
+def _analyze_script_file(filepath, project_root=None, language="typescript"):
+    """Script analysis shared by TypeScript and JavaScript language analyzers.
+
+    Regex-based (framework-agnostic); handles .ts/.tsx/.mts/.cts and
+    .js/.jsx/.mjs/.cjs identically. `language` tags the result type.
+    """
     with open(filepath, encoding='utf-8', errors='replace') as f:
         content = f.read()
     lines = content.split('\n')
@@ -492,8 +511,8 @@ def analyze_ts_file(filepath, project_root=None):
         max_func_loc = max(max_func_loc, content[open_pos:end + 1].count("\n") + 1)
     any_usage = len(re.findall(r'(?::\s*any\b|\bas\s+any\b|<any>)', content))
     signals = {
-        "file": relpath, "type": "typescript", "loc": len(lines),
-        "class_name": os.path.basename(filepath).replace('.tsx', '').replace('.ts', ''),
+        "file": relpath, "type": language, "loc": len(lines),
+        "class_name": os.path.splitext(os.path.basename(filepath))[0],
         "methods": function_count, "function_count": function_count,
         "import_count": len(re.findall(r'^\s*import\s+', content, re.MULTILINE)),
         "class_count": len(re.findall(r'\bclass\s+\w+', content)),
@@ -552,6 +571,16 @@ def compute_ts_score(signals):
     if signals["class_count"] > 3:
         score += 1
     return round(score, 1)
+
+
+def analyze_ts_file(filepath, project_root=None):
+    """TypeScript language analyzer entry (backward-compatible)."""
+    return _analyze_script_file(filepath, project_root, "typescript")
+
+
+def analyze_js_file(filepath, project_root=None):
+    """JavaScript language analyzer entry (NEW in P2-C.1, fixes F-39)."""
+    return _analyze_script_file(filepath, project_root, "javascript")
 
 
 def compute_java_score(signals):
@@ -641,7 +670,7 @@ def classify_tier(signals, language):
             return "INFO"
         else:
             return "INFO"
-    elif language == "typescript":
+    elif language in ("typescript", "javascript"):
         if score >= 12:
             return "REVIEW"
         elif score >= 7:
@@ -675,30 +704,211 @@ def _load_previous_snapshot(project_root):
             prev[r["file"]] = r
         for r in snap.get("typescript", []):
             prev[r["file"]] = r
+        for r in snap.get("javascript", []):
+            prev[r["file"]] = r
         return prev
     except Exception:
         return None
 
 
-# ---- Project-aware scan orchestration (P2-C) ----
+# ---- Extensible Analyzer Registry (P2-C.1, task §4) ----
+#
+# Language Analyzer  : language-level code analysis (framework-agnostic).
+# Framework Adapter  : framework-specific structure/semantics, augments signals.
+# Registration is via the Python API only (register_analyzer). Executing arbitrary
+# Python files referenced from YAML is FORBIDDEN; external plugin discovery is
+# deferred to a later phase.
 
-_ANALYZERS = {"java": analyze_java_file, "vue": analyze_vue_file,
-              "typescript": analyze_ts_file}
-_EXT_LANG = {".java": "java", ".vue": "vue", ".ts": "typescript", ".tsx": "typescript"}
+
+class LanguageAnalyzer:
+    analyzer_type = "language"
+    analyzer_id = ""
+    supported_languages: set = set()
+    supported_extensions: set = set()
+    supported_profiles: set = set()
+    capabilities: dict = {}
+
+    def analyze(self, filepath, project_root, framework_adapters=None):
+        raise NotImplementedError
+
+    def metadata(self):
+        return {"analyzer_id": self.analyzer_id, "analyzer_type": self.analyzer_type,
+                "supported_languages": sorted(self.supported_languages),
+                "supported_extensions": sorted(self.supported_extensions),
+                "supported_profiles": sorted(self.supported_profiles),
+                "capabilities": self.capabilities}
 
 
-def _module_languages(module, java_enabled, frontend_enabled):
+class JavaLanguageAnalyzer(LanguageAnalyzer):
+    analyzer_id = "java"
+    supported_languages = {"java"}
+    supported_extensions = {".java"}
+    supported_profiles = {"java-spring"}
+    capabilities = {"loc": True, "methods": True, "imports": True, "throws": True,
+                    "method_length_variance": True, "constructor_params": True}
+
+    def analyze(self, filepath, project_root, framework_adapters=None):
+        return analyze_java_file(filepath, project_root, framework_adapters)
+
+
+class VueLanguageAnalyzer(LanguageAnalyzer):
+    analyzer_id = "vue"
+    supported_languages = {"vue"}
+    supported_extensions = {".vue"}
+    supported_profiles = {"java-spring"}
+    capabilities = {"sfc_sections": True, "script_ratio": True, "api_calls": True,
+                    "reactive_refs": True, "component_imports": True}
+
+    def analyze(self, filepath, project_root, framework_adapters=None):
+        return analyze_vue_file(filepath, project_root)
+
+
+class TypeScriptLanguageAnalyzer(LanguageAnalyzer):
+    analyzer_id = "typescript"
+    supported_languages = {"typescript"}
+    supported_extensions = {".ts", ".tsx", ".mts", ".cts"}
+    supported_profiles = {"java-spring"}
+    capabilities = {"loc": True, "functions": True, "complexity": True,
+                    "imports": True, "any_usage": True}
+
+    def analyze(self, filepath, project_root, framework_adapters=None):
+        return analyze_ts_file(filepath, project_root)
+
+
+class JavaScriptLanguageAnalyzer(LanguageAnalyzer):
+    """NEW in P2-C.1 — fixes F-39 (.js/.jsx previously silently skipped)."""
+    analyzer_id = "javascript"
+    supported_languages = {"javascript"}
+    supported_extensions = {".js", ".jsx", ".mjs", ".cjs"}
+    supported_profiles = {"java-spring"}
+    capabilities = {"loc": True, "functions": True, "complexity": True,
+                    "imports": True, "any_usage": True}
+
+    def analyze(self, filepath, project_root, framework_adapters=None):
+        return analyze_js_file(filepath, project_root)
+
+
+class FrameworkAdapter:
+    analyzer_type = "framework"
+    analyzer_id = ""
+    supported_languages: set = set()
+    supported_profiles: set = set()
+    capabilities: dict = {}
+
+    def augment(self, content, signals, filepath):
+        raise NotImplementedError
+
+    def metadata(self):
+        return {"analyzer_id": self.analyzer_id, "analyzer_type": self.analyzer_type,
+                "supported_languages": sorted(self.supported_languages),
+                "supported_profiles": sorted(self.supported_profiles),
+                "capabilities": self.capabilities}
+
+
+class SpringFrameworkAdapter(FrameworkAdapter):
+    """Isolates Spring/RuoYi-specific signals from the Java language core (task §5).
+
+    Reproduces the historical Spring signal extraction verbatim so scores are
+    unchanged when this adapter is active. The Health Core no longer hard-codes
+    these; without this adapter Java language analysis still runs (neutral signals).
+    """
+    analyzer_id = "spring"
+    supported_languages = {"java"}
+    supported_profiles = {"java-spring"}
+    capabilities = {"dependency_injection": True, "transaction_boundary": True,
+                    "stereotype": True, "remote_client": True,
+                    "responsibility_cluster": True}
+
+    def augment(self, content, signals, filepath):
+        rel = signals.get("file", "")
+        signals["autowired_deps"] = len(re.findall(r'@Autowired|@Resource', content))
+        signals["transactional_count"] = len(re.findall(r'@Transactional', content))
+        signals["is_service"] = "ServiceImpl" in rel or "service/impl" in rel
+        signals["is_controller"] = "Controller" in rel
+        signals["is_domain"] = "domain" in rel
+        obs = analyze_responsibility(content, signals)
+        signals["observations"] = signals.get("observations", []) + obs
+
+
+REGISTRY: dict = {}
+
+
+def register_analyzer(analyzer):
+    """Register a Language Analyzer or Framework Adapter by analyzer_id."""
+    REGISTRY[analyzer.analyzer_id] = analyzer
+    return analyzer
+
+
+register_analyzer(JavaLanguageAnalyzer())
+register_analyzer(VueLanguageAnalyzer())
+register_analyzer(TypeScriptLanguageAnalyzer())
+register_analyzer(JavaScriptLanguageAnalyzer())
+register_analyzer(SpringFrameworkAdapter())
+
+
+def extension_language_map():
+    m = {}
+    for a in REGISTRY.values():
+        if a.analyzer_type == "language":
+            for ext in a.supported_extensions:
+                m[ext] = next(iter(a.supported_languages))
+    return m
+
+
+def language_analyzer_for(lang):
+    for a in REGISTRY.values():
+        if a.analyzer_type == "language" and lang in a.supported_languages:
+            return a
+    return None
+
+
+def framework_adapters_for(profiles, language):
+    ps = set(profiles or [])
+    return [a for a in REGISTRY.values()
+            if a.analyzer_type == "framework" and language in a.supported_languages
+            and (set(a.supported_profiles) & ps)]
+
+
+# Source extensions recognised beyond registered analyzers (recorded as
+# unsupported when no analyzer is available — never silently passed).
+_EXTRA_SOURCE_EXTS = {".py", ".rb", ".go", ".kt", ".scala", ".rs", ".php",
+                      ".cs", ".c", ".cpp", ".h", ".swift", ".m", ".mm"}
+
+
+def _module_languages(module, tech):
+    """Config-driven language dispatch (F-39 fix). Reads REAL technology fields:
+    frontend.framework [vue,react,none] and frontend.language [typescript,javascript].
+    """
+    java_enabled = bool((tech.get("java") or {}).get("enabled", False))
+    fe = tech.get("frontend") or {}
+    frontend_enabled = bool(fe.get("enabled", False))
+    python_enabled = bool((tech.get("python") or {}).get("enabled", False))
     kind = module.kind
-    if kind == "java":
+    if kind in ("java", "library"):
         if not java_enabled:
             return set(), "technology.java.enabled is false — Java profile not active"
         return {"java"}, None
     if kind == "frontend":
         if not frontend_enabled:
             return set(), "technology.frontend.enabled is false — frontend profile not active"
-        return {"vue", "typescript"}, None
+        framework = fe.get("framework") or "none"
+        language = fe.get("language")
+        if language == "typescript":
+            script = {"typescript"}
+        elif language == "javascript":
+            script = {"javascript"}
+        else:
+            # language unset → scan BOTH script families so nothing is silently missed.
+            script = {"javascript", "typescript"}
+        if framework == "vue":
+            return {"vue"} | script, None
+        # react / none → script languages only (.vue not assumed).
+        return script, None
     if kind == "python":
-        return set(), "Python health scanner not implemented in P2-C (kind=python)"
+        if python_enabled:
+            return set(), ("technology.python.enabled is true but no Python analyzer "
+                           "is registered (P2-C.1) — enabled language lacks analyzer")
+        return set(), "technology.python.enabled is false — Python profile not active"
     return set(), f"kind={kind} has no source language for health scanning"
 
 
@@ -716,34 +926,66 @@ def scan_project(config_path):
     errors = []
     blocked = False
     lang_counts = {l: {"total": 0, "INFO": 0, "REVIEW": 0, "BLOCK": 0}
-                   for l in ("java", "vue", "typescript")}
+                   for l in ("java", "vue", "typescript", "javascript")}
+    coverage = {"discovered_files": 0, "analyzed_files": 0, "skipped_files": 0,
+                "unsupported_files": 0, "analyzer_counts": {},
+                "framework_adapter_counts": {}, "coverage_complete": True,
+                "missing_analyzer_languages": [], "unsupported_detail": []}
 
     if cfg is None:
         reasons = ["config could not be loaded"]
         for iss in cfg_result.issues:
             reasons.append(f"{getattr(iss.code, 'value', iss.code)}: {iss.message}")
+        coverage["coverage_complete"] = False
         return _report(STATUS_BLOCKED, project_root, module_stats, findings,
-                       reasons, errors, lang_counts, 0, 0)
+                       reasons, errors, lang_counts, 0, 0, coverage)
 
     tech = cfg.technology or {}
     java_enabled = bool((tech.get("java") or {}).get("enabled", False))
     frontend_enabled = bool((tech.get("frontend") or {}).get("enabled", False))
+    python_enabled = bool((tech.get("python") or {}).get("enabled", False))
+    profiles = list(cfg.governance.applicable_profiles or [])
     health_settings = (cfg.governance.checker_settings or {}).get("health") or {}
     if not health_settings.get("enabled", True):
         reasons.append("health checker disabled by governance.checker_settings.health.enabled")
         return _report(STATUS_SKIPPED, project_root, module_stats, findings,
-                       reasons, errors, lang_counts, 0, 0)
+                       reasons, errors, lang_counts, 0, 0, coverage)
 
+    # Enabled languages that have NO registered analyzer → must not PASS (task §6.6).
+    enabled_langs = set()
+    if java_enabled:
+        enabled_langs.add("java")
+    if frontend_enabled:
+        fe = tech.get("frontend") or {}
+        fw = fe.get("framework") or "none"
+        lg = fe.get("language")
+        enabled_langs |= ({"typescript"} if lg == "typescript"
+                          else {"javascript"} if lg == "javascript"
+                          else {"javascript", "typescript"})
+        if fw == "vue":
+            enabled_langs.add("vue")
+    if python_enabled:
+        enabled_langs.add("python")
+    missing_analyzer_langs = sorted(l for l in enabled_langs
+                                    if language_analyzer_for(l) is None)
+    coverage["missing_analyzer_languages"] = missing_analyzer_langs
+
+    ext_map = extension_language_map()
     prev_findings = _load_previous_snapshot(project_root) or {}
     seen_files = set()
     total_scanned = 0
     applicable_modules = 0
 
     for m in sorted(cfg.modules, key=lambda x: x.module_id):
-        langs, skip_reason = _module_languages(m, java_enabled, frontend_enabled)
+        langs, skip_reason = _module_languages(m, tech)
         stat = {"module_id": m.module_id, "module_path": _rel(m.module_path, project_root),
                 "kind": m.kind, "status": STATUS_PASS, "files_scanned": 0,
-                "by_language": {}, "dedup_skipped": 0, "reasons": []}
+                "by_language": {}, "dedup_skipped": 0, "reasons": [],
+                "discovered_files": 0, "analyzed_files": 0, "skipped_files": 0,
+                "unsupported_files": 0, "skipped_lang_disabled": 0,
+                "skipped_non_source": 0, "analyzer_counts": {},
+                "framework_adapter_counts": {}, "coverage_complete": True,
+                "unsupported_detail": []}
         if not langs:
             stat["status"] = STATUS_SKIPPED
             stat["reasons"].append(skip_reason)
@@ -753,12 +995,15 @@ def scan_project(config_path):
         if not m.source_roots:
             stat["status"] = STATUS_BLOCKED
             stat["reasons"].append("no source_roots declared for applicable module")
+            stat["coverage_complete"] = False
             blocked = True
             module_stats.append(stat)
             continue
 
+        # Framework adapters applicable to this module's languages + profiles.
+        adapters_by_lang = {l: framework_adapters_for(profiles, l) for l in langs}
         missing_roots = []
-        collected = []
+        discovered = []
         for root in m.source_roots:
             rp = Path(root)
             if not rp.is_dir():
@@ -767,71 +1012,122 @@ def scan_project(config_path):
             for f in sorted(rp.rglob("*")):
                 if not f.is_file() or _is_generated(f):
                     continue
-                lang = _EXT_LANG.get(f.suffix.lower())
-                if lang and lang in langs:
-                    collected.append((f, lang))
+                discovered.append(f)
         if missing_roots:
             stat["status"] = STATUS_BLOCKED
             stat["reasons"].append("required source_root missing: " + ", ".join(missing_roots))
+            stat["coverage_complete"] = False
             blocked = True
 
-        raw_count = len(collected)
-        for f, lang in collected:
-            rf = f.resolve()
-            if rf in seen_files:
-                stat["dedup_skipped"] += 1
-                continue
-            seen_files.add(rf)
-            try:
-                r = _ANALYZERS[lang](str(f), project_root)
-            except Exception as e:
-                errors.append(f"read error: {_rel(f, project_root)}: {e}")
-                continue
-            lang_counts[lang]["total"] += 1
-            lang_counts[lang][r["tier"]] = lang_counts[lang].get(r["tier"], 0) + 1
-            total_scanned += 1
-            stat["files_scanned"] += 1
-            stat["by_language"][lang] = stat["by_language"].get(lang, 0) + 1
+        stat["discovered_files"] = len(discovered)
+        coverage["discovered_files"] += len(discovered)
+        source_discovered = 0
+        for f in discovered:
+            ext = f.suffix.lower()
+            lang = ext_map.get(ext)
+            relf = _rel(f, project_root)
+            if lang is not None:
+                source_discovered += 1
+                if lang not in langs:
+                    # Supported source file whose language is not enabled here.
+                    stat["skipped_lang_disabled"] += 1
+                    stat["skipped_files"] += 1
+                    coverage["skipped_files"] += 1
+                    continue
+                rf = f.resolve()
+                if rf in seen_files:
+                    stat["dedup_skipped"] += 1
+                    stat["skipped_files"] += 1
+                    coverage["skipped_files"] += 1
+                    continue
+                seen_files.add(rf)
+                analyzer = language_analyzer_for(lang)
+                if analyzer is None:
+                    stat["unsupported_files"] += 1
+                    coverage["unsupported_files"] += 1
+                    stat["unsupported_detail"].append(
+                        {"file": relf, "extension": ext, "reason": "no registered analyzer"})
+                    continue
+                try:
+                    r = analyzer.analyze(str(f), project_root, adapters_by_lang.get(lang, []))
+                except Exception as e:
+                    errors.append(f"read error: {relf}: {e}")
+                    continue
+                lang_counts[lang]["total"] += 1
+                lang_counts[lang][r["tier"]] = lang_counts[lang].get(r["tier"], 0) + 1
+                total_scanned += 1
+                stat["files_scanned"] += 1
+                stat["analyzed_files"] += 1
+                coverage["analyzed_files"] += 1
+                stat["by_language"][lang] = stat["by_language"].get(lang, 0) + 1
+                aid = analyzer.analyzer_id
+                stat["analyzer_counts"][aid] = stat["analyzer_counts"].get(aid, 0) + 1
+                coverage["analyzer_counts"][aid] = coverage["analyzer_counts"].get(aid, 0) + 1
+                for faid in r.get("framework_adapters_applied", []):
+                    stat["framework_adapter_counts"][faid] = stat["framework_adapter_counts"].get(faid, 0) + 1
+                    coverage["framework_adapter_counts"][faid] = coverage["framework_adapter_counts"].get(faid, 0) + 1
 
-            # Report REVIEW findings (historical) + INFO findings carrying
-            # responsibility observations (evidence-worthy, task §5). INFO without
-            # observations stays trend-only (historical behaviour).
-            obs = r.get("observations", [])
-            if r["tier"] == "INFO" and not obs:
-                continue
-            rel = r["file"]
-            prev = prev_findings.get(rel)
-            if prev is None:
-                baseline_status = "NEW"
-            elif prev.get("tier") == r["tier"] and prev.get("score") == r["score"]:
-                baseline_status = "EXISTING_UNCHANGED"
-            elif prev.get("tier") == r["tier"] and prev.get("score", 0) < r["score"]:
-                baseline_status = "EXISTING_EXPANDED"
-            elif prev.get("tier") == "INFO" and r["tier"] != "INFO":
-                baseline_status = "NEW"
+                obs = r.get("observations", [])
+                if r["tier"] == "INFO" and not obs:
+                    continue
+                rel = r["file"]
+                prev = prev_findings.get(rel)
+                if prev is None:
+                    baseline_status = "NEW"
+                elif prev.get("tier") == r["tier"] and prev.get("score") == r["score"]:
+                    baseline_status = "EXISTING_UNCHANGED"
+                elif prev.get("tier") == r["tier"] and prev.get("score", 0) < r["score"]:
+                    baseline_status = "EXISTING_EXPANDED"
+                elif prev.get("tier") == "INFO" and r["tier"] != "INFO":
+                    baseline_status = "NEW"
+                else:
+                    baseline_status = "EXISTING_UNCHANGED"
+                findings.append({
+                    "file": rel, "module_id": m.module_id, "language": lang, "type": lang,
+                    "loc": r["loc"],
+                    "method_count": r.get("methods", r.get("function_count", 0)),
+                    "score": r["score"], "tier": r["tier"], "severity": r["tier"],
+                    "baseline_status": baseline_status,
+                    "signals": {k: r[k] for k in ("loc", "methods", "autowired_deps",
+                                                  "transactional_count", "method_length_variance",
+                                                  "class_name", "script_ratio", "api_calls",
+                                                  "reactive_refs", "complexity", "any_usage")
+                                if k in r},
+                    "findings": obs,
+                })
+            elif ext in _EXTRA_SOURCE_EXTS:
+                # Recognised source extension with no available analyzer.
+                source_discovered += 1
+                stat["unsupported_files"] += 1
+                coverage["unsupported_files"] += 1
+                detail = {"file": relf, "extension": ext,
+                          "reason": "no registered analyzer for this source language"}
+                stat["unsupported_detail"].append(detail)
+                coverage["unsupported_detail"].append(dict(detail, module_id=m.module_id))
             else:
-                baseline_status = "EXISTING_UNCHANGED"
-            findings.append({
-                "file": rel, "module_id": m.module_id, "language": lang, "type": lang,
-                "loc": r["loc"],
-                "method_count": r.get("methods", r.get("function_count", 0)),
-                "score": r["score"], "tier": r["tier"], "severity": r["tier"],
-                "baseline_status": baseline_status,
-                "signals": {k: r[k] for k in ("loc", "methods", "autowired_deps",
-                                              "transactional_count", "method_length_variance",
-                                              "class_name", "script_ratio", "api_calls",
-                                              "reactive_refs", "complexity", "any_usage")
-                            if k in r},
-                "findings": obs,
-            })
+                # Non-source asset (.json/.md/.css/...): classified, not analyzed.
+                stat["skipped_non_source"] += 1
+                stat["skipped_files"] += 1
+                coverage["skipped_files"] += 1
 
-        if raw_count == 0 and not missing_roots:
+        if source_discovered == 0 and not missing_roots:
             stat["status"] = STATUS_BLOCKED
             stat["reasons"].append("source_roots exist but zero scannable files")
+            stat["coverage_complete"] = False
             blocked = True
         elif stat["files_scanned"] == 0 and stat["dedup_skipped"] > 0:
             stat["reasons"].append("all files deduplicated to other modules/roots")
+        if stat["unsupported_files"] > 0 or stat["skipped_lang_disabled"] > 0:
+            stat["coverage_complete"] = False
+        if stat["status"] == STATUS_BLOCKED:
+            stat["coverage_complete"] = False
         module_stats.append(stat)
+
+    coverage["coverage_complete"] = (
+        not blocked and not errors
+        and coverage["unsupported_files"] == 0
+        and not missing_analyzer_langs
+        and all(s.get("coverage_complete", True) for s in module_stats))
 
     if blocked or errors:
         status = STATUS_BLOCKED
@@ -839,25 +1135,33 @@ def scan_project(config_path):
             reasons.append("one or more modules have missing/zero-file required source roots")
         if errors:
             reasons.append(f"{len(errors)} file read error(s)")
-    elif applicable_modules == 0:
+    elif applicable_modules == 0 and not missing_analyzer_langs:
         status = STATUS_SKIPPED
         reasons.append("no applicable module/profile enabled for health scanning")
     else:
         has_new = any(f["baseline_status"] == "NEW" for f in findings)
         has_expanded = any(f["baseline_status"] == "EXISTING_EXPANDED" for f in findings)
         has_review = any(f["severity"] == "REVIEW" for f in findings)
-        if (has_new or has_expanded) and has_review:
+        # Partial coverage is expressed via the EXISTING REVIEW protocol (task §6):
+        # no new top-level status is introduced for the frozen gate.
+        coverage_incomplete = not coverage["coverage_complete"]
+        if missing_analyzer_langs:
+            reasons.append("enabled language(s) without a registered analyzer: "
+                           + ", ".join(missing_analyzer_langs))
+        if coverage["unsupported_files"] > 0:
+            reasons.append(f"{coverage['unsupported_files']} unsupported source file(s) recorded")
+        if ((has_new or has_expanded) and has_review) or coverage_incomplete:
             status = STATUS_FINDINGS
         else:
             status = STATUS_PASS
 
     return _report(status, project_root, module_stats, findings, reasons, errors,
-                   lang_counts, total_scanned, applicable_modules)
+                   lang_counts, total_scanned, applicable_modules, coverage)
 
 
 def _report(status, project_root, module_stats, findings, reasons, errors,
-            lang_counts, total_scanned, applicable_modules):
-    summary: dict = {l: dict(lang_counts[l]) for l in ("java", "vue", "typescript")}
+            lang_counts, total_scanned, applicable_modules, coverage=None):
+    summary: dict = {l: dict(lang_counts[l]) for l in ("java", "vue", "typescript", "javascript")}
     summary["total_findings"] = len(findings)
     summary["total_review"] = sum(1 for f in findings if f["tier"] == "REVIEW")
     summary["total_info"] = sum(1 for f in findings if f["tier"] == "INFO")
@@ -866,11 +1170,21 @@ def _report(status, project_root, module_stats, findings, reasons, errors,
     summary["modules_applicable"] = applicable_modules
     summary["modules_blocked"] = sum(1 for s in module_stats if s["status"] == STATUS_BLOCKED)
     summary["modules_skipped"] = sum(1 for s in module_stats if s["status"] == STATUS_SKIPPED)
+    if coverage is not None:
+        summary["discovered_files"] = coverage["discovered_files"]
+        summary["analyzed_files"] = coverage["analyzed_files"]
+        summary["skipped_files"] = coverage["skipped_files"]
+        summary["unsupported_files"] = coverage["unsupported_files"]
+        summary["analyzer_counts"] = coverage["analyzer_counts"]
+        summary["framework_adapter_counts"] = coverage["framework_adapter_counts"]
+        summary["coverage_complete"] = coverage["coverage_complete"]
+        summary["missing_analyzer_languages"] = coverage["missing_analyzer_languages"]
     return {
         "checker": "health", "version": VERSION, "execution_status": status,
         "project_root": str(project_root), "timestamp": datetime.now().isoformat(),
         "summary": summary, "module_stats": module_stats, "findings": findings,
         "reasons": reasons, "errors": errors,
+        "coverage": coverage or {},
     }
 
 
@@ -949,14 +1263,17 @@ def gate_stdout(report):
 
 def print_report(report):
     print(f"\n{'='*60}")
-    print(f"  AEGIS P2-C — Project-aware Code Health Scan")
+    print(f"  AEGIS P2-C.1 — Project-aware Code Health Scan")
     print(f"{'='*60}")
     print(f"  execution_status: {report['execution_status']}")
     s = report["summary"]
     print(f"  files_scanned={s['files_scanned']} modules={s['modules_total']} "
           f"applicable={s['modules_applicable']} blocked={s['modules_blocked']} "
           f"skipped={s['modules_skipped']}")
-    for lang in ("java", "vue", "typescript"):
+    print(f"  coverage: discovered={s.get('discovered_files')} analyzed={s.get('analyzed_files')} "
+          f"skipped={s.get('skipped_files')} unsupported={s.get('unsupported_files')} "
+          f"complete={s.get('coverage_complete')}")
+    for lang in ("java", "vue", "typescript", "javascript"):
         d = s[lang]
         print(f"    {lang}: {d['total']} files → {d['INFO']} INFO, {d['REVIEW']} REVIEW, {d['BLOCK']} BLOCK")
     print("\n  Module scan stats:")

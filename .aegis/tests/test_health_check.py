@@ -746,5 +746,305 @@ class BaselineTests(FixtureTestCase):
         self.assertEqual(f["baseline_status"], "NEW")
 
 
+# ============================================================================
+# P2-C.1 — Extensible Analyzer Architecture (F-39 dispatch + registry + coverage)
+# ============================================================================
+
+def flex_config(pid, java=True, frontend=None, python=False, modules="",
+                profiles="[java-spring]"):
+    head = ('schema_version: 1\nproject:\n  project_id: %s\n  project_name: %s\n'
+            '  root: ".."\ntechnology:\n' % (pid, pid))
+    head += "  java: {enabled: %s, build_tool: maven}\n" % str(java).lower()
+    if frontend:
+        head += "  frontend: {enabled: %s, framework: %s, language: %s}\n" % (
+            str(frontend.get("enabled", True)).lower(),
+            frontend.get("framework", "none"), frontend.get("language", "typescript"))
+    if python:
+        head += "  python: {enabled: true}\n"
+    head += "modules:\n" + modules
+    head += "governance:\n  mode: observe\n  applicable_profiles: %s\n" % profiles
+    return head
+
+
+class FlexProject(Project):
+    def __init__(self, pid, java=True, frontend=None, python=False,
+                 profiles="[java-spring]"):
+        super().__init__(pid)
+        self._java = java
+        self._frontend = frontend
+        self._python = python
+        self._profiles = profiles
+
+    def write_config(self):
+        cfg = flex_config(self.pid, self._java, self._frontend, self._python,
+                          "".join(self.modules), self._profiles)
+        return self.put(".aegis/aegis-project.yaml", cfg)
+
+
+VUE_FILE = ("<template><div>{{ msg }}</div></template>\n<script setup>\n"
+            "import { ref } from 'vue';\nconst msg = ref('hi');\n</script>\n")
+TS_FILE = "export function add(a: number, b: number): number { return a + b; }\n"
+JS_FILE = ("import { helper } from './util';\n"
+           "export function load(){ const x = helper(); if(x){ return x; } return null; }\n")
+JSX_FILE = "export default function App(){ return <div>hi</div>; }\n"
+
+
+class P2C1DispatchTests(FixtureTestCase):
+    """Task §7 fixtures A–L via the REAL subprocess checker + frozen gate."""
+
+    def flex(self, pid, **kw):
+        p = FlexProject(pid, **kw)
+        self.addCleanup(lambda: __import__("shutil").rmtree(p.tmp, ignore_errors=True))
+        return p
+
+    def _fe(self, p):
+        p.add_module("ui", "ui", kind="frontend", source_roots=("src",))
+
+    # A. Vue + JavaScript — .js must NOT be missed (F-39 core).
+    def test_A_vue_javascript(self):
+        p = self.flex("p2c1a", java=False,
+                      frontend={"framework": "vue", "language": "javascript"})
+        self._fe(p)
+        p.put("ui/src/App.vue", VUE_FILE)
+        p.put("ui/src/main.js", JS_FILE)
+        p.put("ui/src/util.js", JS_FILE)
+        rc, out, err, art = p.run()
+        self.assertEqual(art["summary"]["vue"]["total"], 1)
+        self.assertEqual(art["summary"]["javascript"]["total"], 2)
+        self.assertEqual(art["summary"]["analyzed_files"], 3)
+        self.assertEqual(art["summary"]["discovered_files"], 3)
+        self.assertTrue(art["summary"]["coverage_complete"])
+        self.assertEqual(art["execution_status"], "PASS")
+        self.assertEqual(p.gate(out, rc), "PASS")
+
+    # B. Vue + TypeScript.
+    def test_B_vue_typescript(self):
+        p = self.flex("p2c1b", java=False,
+                      frontend={"framework": "vue", "language": "typescript"})
+        self._fe(p)
+        p.put("ui/src/App.vue", VUE_FILE)
+        p.put("ui/src/app.ts", TS_FILE)
+        p.put("ui/src/app2.tsx", TS_FILE)
+        _, out, _, art = p.run()
+        self.assertEqual(art["summary"]["vue"]["total"], 1)
+        self.assertEqual(art["summary"]["typescript"]["total"], 2)
+        self.assertTrue(art["summary"]["coverage_complete"])
+
+    # C. React + JavaScript — .jsx must NOT be skipped (F-39 core).
+    def test_C_react_javascript(self):
+        p = self.flex("p2c1c", java=False,
+                      frontend={"framework": "react", "language": "javascript"})
+        self._fe(p)
+        p.put("ui/src/App.jsx", JSX_FILE)
+        p.put("ui/src/index.jsx", JSX_FILE)
+        p.put("ui/src/main.js", JS_FILE)
+        _, _, _, art = p.run()
+        self.assertEqual(art["summary"]["javascript"]["total"], 3)
+        self.assertEqual(art["summary"]["vue"]["total"], 0)
+        self.assertTrue(art["summary"]["coverage_complete"])
+        files = {s["by_language"].get("javascript") for s in art["module_stats"]}
+        self.assertIn(3, files)
+
+    # D. React + TypeScript — .tsx scanned.
+    def test_D_react_typescript(self):
+        p = self.flex("p2c1d", java=False,
+                      frontend={"framework": "react", "language": "typescript"})
+        self._fe(p)
+        p.put("ui/src/App.tsx", TS_FILE)
+        p.put("ui/src/main.ts", TS_FILE)
+        _, _, _, art = p.run()
+        self.assertEqual(art["summary"]["typescript"]["total"], 2)
+        self.assertTrue(art["summary"]["coverage_complete"])
+
+    # E. Pure JavaScript (framework none) incl. .mjs/.cjs.
+    def test_E_pure_javascript(self):
+        p = self.flex("p2c1e", java=False,
+                      frontend={"framework": "none", "language": "javascript"})
+        self._fe(p)
+        p.put("ui/src/a.js", JS_FILE)
+        p.put("ui/src/b.mjs", JS_FILE)
+        p.put("ui/src/c.cjs", JS_FILE)
+        _, _, _, art = p.run()
+        self.assertEqual(art["summary"]["javascript"]["total"], 3)
+        self.assertTrue(art["summary"]["coverage_complete"])
+
+    # F. Pure TypeScript incl. .mts/.cts.
+    def test_F_pure_typescript(self):
+        p = self.flex("p2c1f", java=False,
+                      frontend={"framework": "none", "language": "typescript"})
+        self._fe(p)
+        p.put("ui/src/a.ts", TS_FILE)
+        p.put("ui/src/b.mts", TS_FILE)
+        p.put("ui/src/c.cts", TS_FILE)
+        _, _, _, art = p.run()
+        self.assertEqual(art["summary"]["typescript"]["total"], 3)
+        self.assertTrue(art["summary"]["coverage_complete"])
+
+    # G. Java + Vue + TypeScript mixed.
+    def test_G_java_vue_ts(self):
+        p = self.flex("p2c1g", java=True,
+                      frontend={"framework": "vue", "language": "typescript"})
+        p.java("biz", "com.x.biz.service.impl", "BizServiceImpl", simple_service("BizServiceImpl"))
+        p.add_module("biz", "biz")
+        self._fe(p)
+        p.put("ui/src/App.vue", VUE_FILE)
+        p.put("ui/src/app.ts", TS_FILE)
+        _, _, _, art = p.run()
+        self.assertEqual(art["summary"]["java"]["total"], 1)
+        self.assertEqual(art["summary"]["vue"]["total"], 1)
+        self.assertEqual(art["summary"]["typescript"]["total"], 1)
+        self.assertTrue(art["summary"]["coverage_complete"])
+        self.assertEqual(art["summary"]["framework_adapter_counts"].get("spring"), 1)
+
+    # I. Unsupported language source file → recorded, NOT silent PASS.
+    def test_I_unsupported_language(self):
+        p = self.flex("p2c1i", java=True)
+        p.java("biz", "com.x.biz", "Biz", simple_service("Biz"))
+        p.put("biz/src/main/java/com/x/biz/tool.py", "print('hi')\n")
+        p.add_module("biz", "biz")
+        rc, out, _, art = p.run()
+        self.assertEqual(art["summary"]["unsupported_files"], 1)
+        self.assertFalse(art["summary"]["coverage_complete"])
+        self.assertEqual(art["execution_status"], "COMPLETED_WITH_FINDINGS")
+        self.assertEqual(p.gate(out, rc), "REVIEW")
+        self.assertTrue(any(d["file"].endswith("tool.py")
+                            for d in art["coverage"]["unsupported_detail"]))
+
+    # J. Config-enabled language without an analyzer → must NOT PASS.
+    def test_J_enabled_language_missing_analyzer(self):
+        p = self.flex("p2c1j", java=False, python=True)
+        p.add_module("svc", "svc", kind="python", source_roots=("src",))
+        p.put("svc/src/app.py", "print('hi')\n")
+        rc, out, _, art = p.run()
+        self.assertIn("python", art["summary"]["missing_analyzer_languages"])
+        self.assertNotEqual(art["execution_status"], "PASS")
+        self.assertEqual(p.gate(out, rc), "REVIEW")
+
+    # K. Profile not enabled → SKIPPED with a reason.
+    def test_K_profile_disabled_skipped(self):
+        p = self.flex("p2c1k", java=False)
+        p.java("biz", "com.x.biz", "Biz", simple_service("Biz"))
+        p.add_module("biz", "biz")
+        _, _, _, art = p.run()
+        self.assertEqual(art["execution_status"], "SKIPPED")
+        st = art["module_stats"][0]
+        self.assertEqual(st["status"], "SKIPPED")
+        self.assertTrue(any("enabled is false" in r for r in st["reasons"]))
+
+    # L. Mixed-language partial coverage → REVIEW, not complete PASS.
+    def test_L_mixed_partial_coverage(self):
+        p = self.flex("p2c1l", java=False,
+                      frontend={"framework": "vue", "language": "typescript"})
+        self._fe(p)
+        p.put("ui/src/App.vue", VUE_FILE)
+        p.put("ui/src/app.ts", TS_FILE)
+        p.put("ui/src/stray.js", JS_FILE)  # javascript not enabled for this module
+        rc, out, _, art = p.run()
+        self.assertFalse(art["summary"]["coverage_complete"])
+        self.assertGreaterEqual(art["summary"]["skipped_files"], 1)
+        self.assertEqual(art["execution_status"], "COMPLETED_WITH_FINDINGS")
+        self.assertEqual(p.gate(out, rc), "REVIEW")
+
+    # stdout <= gate limit; ALL findings preserved in the artifact.
+    def test_stdout_budget_and_artifact_findings(self):
+        p = self.flex("p2c1big", java=True)
+        for i in range(20):
+            p.java("biz", "com.x.biz.service.impl", f"Multi{i}ServiceImpl",
+                   multisvc(f"Multi{i}ServiceImpl"))
+        p.add_module("biz", "biz")
+        rc, out, _, art = p.run()
+        self.assertLessEqual(len(out), 5000)
+        parsed = json.loads(out)  # complete valid JSON within the gate window
+        self.assertEqual(parsed["checker"], "health")
+        self.assertEqual(len(art["findings"]), 20)
+        self.assertGreaterEqual(len(art["findings"]), len(parsed.get("findings", [])))
+        self.assertEqual(p.gate(out, rc), "REVIEW")
+
+
+class P2C1RegistryTests(unittest.TestCase):
+    """Task §4/§5: registry, custom adapter, framework independence (in-process)."""
+
+    def test_builtin_registry_metadata(self):
+        for aid in ("java", "vue", "typescript", "javascript", "spring"):
+            self.assertIn(aid, hc.REGISTRY)
+        for aid in ("java", "vue", "typescript", "javascript"):
+            md = hc.REGISTRY[aid].metadata()
+            self.assertEqual(md["analyzer_type"], "language")
+            for key in ("analyzer_id", "supported_languages", "supported_extensions",
+                        "supported_profiles", "capabilities"):
+                self.assertIn(key, md)
+        self.assertEqual(hc.REGISTRY["spring"].metadata()["analyzer_type"], "framework")
+
+    def test_extension_map_complete(self):
+        m = hc.extension_language_map()
+        for ext in (".java", ".vue", ".ts", ".tsx", ".mts", ".cts",
+                    ".js", ".jsx", ".mjs", ".cjs"):
+            self.assertIn(ext, m)
+        self.assertEqual(m[".js"], "javascript")
+        self.assertEqual(m[".jsx"], "javascript")
+        self.assertEqual(m[".tsx"], "typescript")
+
+    def test_custom_adapter_registration_and_dispatch(self):
+        class CustomAdapter(hc.FrameworkAdapter):
+            analyzer_id = "custom-test"
+            supported_languages = {"java"}
+            supported_profiles = {"java-spring"}
+            capabilities = {"custom_marker": True}
+
+            def augment(self, content, signals, filepath):
+                signals["custom_marker"] = True
+
+        hc.register_analyzer(CustomAdapter())
+        try:
+            adapters = hc.framework_adapters_for(["java-spring"], "java")
+            self.assertIn("custom-test", [a.analyzer_id for a in adapters])
+            with tempfile.TemporaryDirectory() as td:
+                f = Path(td) / "X.java"
+                f.write_text("public class X { public void m(){return;} }")
+                sig = hc.analyze_java_file(str(f), td, adapters)
+            self.assertIn("custom-test", sig["framework_adapters_applied"])
+            self.assertTrue(sig.get("custom_marker"))
+        finally:
+            hc.REGISTRY.pop("custom-test", None)
+
+    def test_language_analysis_without_framework_adapter(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "Svc.java"
+            f.write_text("import org.springframework.beans.factory.annotation.Autowired;\n"
+                         "public class Svc { @Autowired private Object dep; "
+                         "public void m(){return;} }")
+            sig = hc.analyze_java_file(str(f), td, framework_adapters=[])
+        # Language-level analysis still runs; Spring signals neutral, none applied.
+        self.assertGreater(sig["loc"], 0)
+        self.assertGreaterEqual(sig["methods"], 1)
+        self.assertEqual(sig["framework_adapters_applied"], [])
+        self.assertEqual(sig["autowired_deps"], 0)
+        self.assertIn(sig["tier"], ("INFO", "REVIEW", "BLOCK"))
+        # With the Spring adapter active the same file yields the framework signal.
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "Svc.java"
+            f.write_text("import org.springframework.beans.factory.annotation.Autowired;\n"
+                         "public class Svc { @Autowired private Object dep; "
+                         "public void m(){return;} }")
+            sig2 = hc.analyze_java_file(str(f), td, [hc.SpringFrameworkAdapter()])
+        self.assertEqual(sig2["autowired_deps"], 1)
+        self.assertIn("spring", sig2["framework_adapters_applied"])
+
+    def test_yaml_cannot_inject_python_analyzer(self):
+        # unknown_fields_policy=reject: a YAML-named plugin path is rejected, proving
+        # there is no dynamic-execution dispatch path (task §4).
+        p = FlexProject("p2c1evil", java=True)
+        self.addCleanup(lambda: __import__("shutil").rmtree(p.tmp, ignore_errors=True))
+        p.java("biz", "com.x.biz", "Biz", simple_service("Biz"))
+        p.add_module("biz", "biz")
+        cfg = flex_config("p2c1evil", java=True, modules="".join(p.modules))
+        cfg = cfg.replace("technology:\n", "technology:\n  analyzer_plugin: \"/tmp/evil.py\"\n")
+        path = p.put(".aegis/aegis-project.yaml", cfg)
+        r = subprocess.run([sys.executable, str(SCRIPT), "scan", "--json", "--config", str(path)],
+                           capture_output=True, text=True)
+        rep = json.loads(r.stdout)
+        self.assertEqual(rep["execution_status"], "BLOCKED")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
