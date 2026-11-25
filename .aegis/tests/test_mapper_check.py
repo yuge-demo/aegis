@@ -932,5 +932,325 @@ class GateLinkageP2B1Tests(unittest.TestCase):
         self.assertNotEqual(g, "PASS")
 
 
+# ---------------------------------------------------------------------------
+# P2-B.2 — F-36 MySQL multi-table DELETE form B (DELETE FROM targets USING refs)
+# ---------------------------------------------------------------------------
+class MultiDeleteUsingTests(unittest.TestCase):
+    def ops(self, sql):
+        return {r["name"]: r["operation"] for r in mc.extract_tables(sql)}
+
+    def test_form_b_real_tables_multi_write(self):
+        ops = self.ops("DELETE FROM app_core, app_biz USING app_core a JOIN app_biz b ON a.id=b.id")
+        self.assertEqual(ops.get("APP_CORE"), mc.WRITE)
+        self.assertEqual(ops.get("APP_BIZ"), mc.WRITE)
+
+    def test_form_b_aliases_multi_write(self):
+        ops = self.ops("DELETE FROM a, b USING app_core a JOIN app_biz b ON a.id=b.id")
+        self.assertEqual(ops.get("APP_CORE"), mc.WRITE)
+        self.assertEqual(ops.get("APP_BIZ"), mc.WRITE)
+        self.assertNotIn("A", ops)
+        self.assertNotIn("B", ops)
+
+    def test_form_b_schema_qualified_targets(self):
+        ops = self.ops("DELETE FROM core.app_core, biz.app_biz "
+                       "USING core.app_core a JOIN biz.app_biz b ON a.id=b.id")
+        self.assertEqual(ops.get("APP_CORE"), mc.WRITE)
+        self.assertEqual(ops.get("APP_BIZ"), mc.WRITE)
+
+    def test_form_b_backtick_identifiers(self):
+        ops = self.ops("DELETE FROM `app_core`, `app_biz` "
+                       "USING `app_core` a JOIN `app_biz` b ON a.id=b.id")
+        self.assertEqual(ops.get("APP_CORE"), mc.WRITE)
+        self.assertEqual(ops.get("APP_BIZ"), mc.WRITE)
+
+    def test_form_b_single_target(self):
+        ops = self.ops("DELETE FROM app_core USING app_core a JOIN app_biz b ON a.id=b.id")
+        self.assertEqual(ops.get("APP_CORE"), mc.WRITE)
+        self.assertEqual(ops.get("APP_BIZ"), mc.READ)
+
+    def test_form_b_unknown_target_unknown(self):
+        ops = self.ops("DELETE FROM zzz USING app_core a JOIN app_biz b ON a.id=b.id")
+        self.assertIn(mc._DYN, ops)
+        self.assertEqual(ops.get("APP_CORE"), mc.READ)
+        self.assertEqual(ops.get("APP_BIZ"), mc.READ)
+
+    def test_form_a_multi_target_regression(self):
+        ops = self.ops("DELETE a, b FROM app_core a JOIN app_biz b ON a.id=b.id")
+        self.assertEqual(ops.get("APP_CORE"), mc.WRITE)
+        self.assertEqual(ops.get("APP_BIZ"), mc.WRITE)
+
+    def test_single_table_delete_regression(self):
+        ops = self.ops("DELETE FROM app_core WHERE id=1")
+        self.assertEqual(ops.get("APP_CORE"), mc.WRITE)
+
+    def test_form_b_cross_module_dual_write(self):
+        p = project_b()
+        # both delete targets are owned by biz -> two cross-module WRITEs
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("delete", "d", "DELETE FROM app_biz, app_contract "
+                           "USING app_biz a JOIN app_contract b ON a.id=b.id")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 4, out + err)
+        writes = [f for f in art["findings"]
+                  if f["operation"] == "WRITE" and f["classification"] == "ARCH_003_VIOLATION"]
+        self.assertEqual({f["table"] for f in writes}, {"app_biz", "app_contract"})
+
+
+# ---------------------------------------------------------------------------
+# P2-B.2 — F-37 cross-namespace include resolution (global fragment index)
+# ---------------------------------------------------------------------------
+class CrossNamespaceIncludeTests(unittest.TestCase):
+    CORE = "platform/core/src/main/resources/mapper/CoreMapper.xml"
+    BIZ = "platform/biz/src/main/resources/mapper/BizMapper.xml"
+    QCOLS = "com.demo.biz.BizMapper.cols"
+
+    def test_local_fragment(self):
+        p = project_b()
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("sql", "cols", "app_core"),
+               ("select", "x", 'SELECT * FROM <include refid="cols"/>')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual([(f["table"], f["classification"]) for f in art["findings"]],
+                         [("app_core", "COMPLIANT")])
+
+    def test_external_namespace_fragment(self):
+        p = project_b()
+        p.put(self.BIZ, mapper_xml("com.demo.biz.BizMapper", [("sql", "cols", "app_biz")]))
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("select", "x", f'SELECT * FROM <include refid="{self.QCOLS}"/>')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual([(f["table"], f["classification"]) for f in art["findings"]],
+                         [("app_biz", "CROSS_MODULE_READ")])
+
+    def test_external_same_name_no_local_fallback(self):
+        p = project_b()
+        p.put(self.BIZ, mapper_xml("com.demo.biz.BizMapper", [("sql", "cols", "app_biz")]))
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("sql", "cols", "app_core"),
+               ("select", "x", f'SELECT * FROM <include refid="{self.QCOLS}"/>')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        tables = {f["table"] for f in art["findings"]}
+        self.assertIn("app_biz", tables)       # external fragment wins
+        self.assertNotIn("app_core", tables)   # never the local same-name
+
+    def test_external_fragment_missing_unknown(self):
+        p = project_b()
+        p.put(self.BIZ, mapper_xml("com.demo.biz.BizMapper", [("sql", "other", "app_biz")]))
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("select", "x", f'SELECT * FROM <include refid="{self.QCOLS}"/>')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("UNKNOWN", classifications(art))
+
+    def test_local_same_name_external_target_missing_unknown(self):
+        p = project_b()
+        # no biz mapper file; core has a LOCAL cols but the qualified refid
+        # targets biz.cols which does not exist -> UNKNOWN, no local fallback
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("sql", "cols", "app_core"),
+               ("select", "x", f'SELECT * FROM <include refid="{self.QCOLS}"/>')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("UNKNOWN", classifications(art))
+        self.assertFalse(any(f["table"] == "app_core" for f in art["findings"]))
+
+    def test_nested_cross_namespace_include(self):
+        p = project_b()
+        # core.stmt -> biz.A -> core.B (= app_core): cross-namespace nesting
+        p.put(self.BIZ, mapper_xml("com.demo.biz.BizMapper",
+              [("sql", "A", '<include refid="com.demo.core.CoreMapper.B"/>')]))
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("sql", "B", "app_core"),
+               ("select", "x", 'SELECT * FROM <include refid="com.demo.biz.BizMapper.A"/>')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual([(f["table"], f["classification"]) for f in art["findings"]],
+                         [("app_core", "COMPLIANT")])
+
+    def test_nested_local_refid_inside_external_fragment(self):
+        p = project_b()
+        # biz.A includes short refid B which must resolve in the BIZ namespace
+        p.put(self.BIZ, mapper_xml("com.demo.biz.BizMapper",
+              [("sql", "A", '<include refid="B"/>'), ("sql", "B", "app_biz")]))
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("select", "x", 'SELECT * FROM <include refid="com.demo.biz.BizMapper.A"/>')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual([(f["table"], f["classification"]) for f in art["findings"]],
+                         [("app_biz", "CROSS_MODULE_READ")])
+
+    def test_multi_level_include(self):
+        p = project_b()
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("sql", "f1", '<include refid="f2"/>'),
+               ("sql", "f2", '<include refid="f3"/>'),
+               ("sql", "f3", "app_core"),
+               ("select", "x", 'SELECT * FROM <include refid="f1"/>')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(art["findings"][0]["table"], "app_core")
+
+    def test_cross_namespace_cycle_unknown(self):
+        p = project_b()
+        p.put(self.BIZ, mapper_xml("com.demo.biz.BizMapper",
+              [("sql", "B", '<include refid="com.demo.core.CoreMapper.A"/>')]))
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("sql", "A", '<include refid="com.demo.biz.BizMapper.B"/>'),
+               ("select", "x", 'SELECT * FROM <include refid="A"/>')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("INCLUDE_CYCLE", out)
+
+    def test_depth_exceeded_unknown(self):
+        p = project_b()
+        stmts = [("sql", f"f{i}", f'<include refid="f{i+1}"/>') for i in range(25)]
+        stmts += [("sql", "f25", "app_core"),
+                  ("select", "x", 'SELECT * FROM <include refid="f0"/>')]
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper", stmts))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("INCLUDE_DEPTH_EXCEEDED", out)
+
+    def test_merge_with_fragment_no_regression(self):
+        p = project_b()
+        p.put(self.CORE, mapper_xml("com.demo.core.CoreMapper",
+              [("sql", "src", "SELECT id FROM app_biz"),
+               ("update", "m", 'MERGE INTO app_core t USING (<include refid="src"/>) s '
+                'ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET t.x = 1')]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 0, out + err)
+        got = {(f["table"], f["operation"], f["classification"]) for f in art["findings"]}
+        self.assertIn(("app_core", "WRITE", "COMPLIANT"), got)
+        self.assertIn(("app_biz", "READ", "CROSS_MODULE_READ"), got)
+
+
+# ---------------------------------------------------------------------------
+# P2-B.2 — F-38 UNKNOWN count consistency (summary == COUNT(findings UNKNOWN))
+# ---------------------------------------------------------------------------
+class UnknownCountTests(unittest.TestCase):
+    def _run_json(self, p):
+        cfg = p.write_config()
+        r = subprocess.run([sys.executable, str(SCRIPT), "--config", str(cfg), "--json"],
+                           capture_output=True, text=True)
+        return r.returncode, json.loads(r.stdout)
+
+    def _assert_consistent(self, rep):
+        counted = sum(1 for f in rep["findings"] if f["classification"] == "UNKNOWN")
+        self.assertEqual(rep["summary"]["unknown_count"], counted)
+
+    def test_completed_summary_equals_unknown_findings(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("select", "a", "SELECT x FROM ghost1"),
+                          ("select", "b", "SELECT y FROM ghost2"),
+                          ("select", "c", 'SELECT * FROM <include refid="nope"/>')]))
+        rc, rep = self._run_json(p)
+        self.assertEqual(rep["execution_status"], "COMPLETED")
+        self.assertGreater(rep["summary"]["unknown_count"], 0)
+        self._assert_consistent(rep)
+
+    def test_unassigned_blocked_count_consistent(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "g", "SELECT x FROM app_core")]))
+        p.put("platform/core/src/main/resources/stray/StrayMapper.xml",
+              mapper_xml("com.demo.core.StrayMapper", [("update", "w", "UPDATE app_biz SET x=1")]))
+        rc, rep = self._run_json(p)
+        self.assertEqual(rep["execution_status"], "BLOCKED")
+        self.assertEqual(rc, 2)                  # BLOCKED, not UNKNOWN exit 3
+        self.assertEqual(rep["summary"]["unknown_count"], 1)
+        self._assert_consistent(rep)
+
+    def test_skipped_zero_unknown(self):
+        p = project_b()
+        p.mybatis = False
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "g", "SELECT x FROM ghost1")]))
+        rc, rep = self._run_json(p)
+        self.assertEqual(rep["execution_status"], "SKIPPED")
+        self.assertEqual(rep["summary"]["unknown_count"], 0)
+        self.assertEqual(rep["findings"], [])
+        self._assert_consistent(rep)
+
+    def test_no_double_count_single_unknown(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "a", "SELECT x FROM ghost1")]))
+        rc, rep = self._run_json(p)
+        unknowns = [f for f in rep["findings"] if f["classification"] == "UNKNOWN"]
+        self.assertEqual(len(unknowns), 1)
+        self.assertEqual(rep["summary"]["unknown_count"], 1)
+        self._assert_consistent(rep)
+
+    def test_gate_unknown_not_pass(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper", [("select", "a", "SELECT x FROM ghost1")]))
+        rc, out, err, art = p.run()
+        self.assertEqual(rc, 3)
+        # real subprocess output fed through the frozen gate consumption logic
+        cr = {"status": "PASS" if rc == 0 else "FAIL", "output": out[:5000], "exit_code": rc}
+        self.assertEqual(cr["status"], "FAIL")    # UNKNOWN must not PASS
+        self.assertEqual(gate.classify_gate("mapper", cr, "ci"), "FAIL")
+
+
+# ---------------------------------------------------------------------------
+# P2-B.2 — real Gate linkage for the new grammar / include behaviour
+# ---------------------------------------------------------------------------
+class GateLinkageP2B2Tests(unittest.TestCase):
+    def _gate(self, p):
+        rc, out, err, art = p.run()
+        cr = {"status": "PASS" if rc == 0 else "FAIL", "output": out[:5000], "exit_code": rc}
+        return rc, gate.classify_gate("mapper", cr, "ci"), art, out
+
+    def test_form_b_dual_cross_write_gate_fail(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("delete", "d", "DELETE FROM app_biz, app_contract "
+                           "USING app_biz a JOIN app_contract b ON a.id=b.id")]))
+        rc, g, art, out = self._gate(p)
+        self.assertEqual(rc, 4)
+        self.assertNotEqual(g, "PASS")
+
+    def test_cross_namespace_include_gate_review(self):
+        p = project_b()
+        p.put("platform/biz/src/main/resources/mapper/BizMapper.xml",
+              mapper_xml("com.demo.biz.BizMapper", [("sql", "cols", "app_biz")]))
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("select", "x", 'SELECT * FROM <include refid="com.demo.biz.BizMapper.cols"/>')]))
+        rc, g, art, out = self._gate(p)
+        self.assertEqual(rc, 0)
+        self.assertIn("CROSS_MODULE_READ", out)
+        self.assertEqual(g, "REVIEW")
+
+    def test_unresolved_include_unknown_gate_fail(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("select", "x", 'SELECT * FROM <include refid="com.demo.biz.BizMapper.cols"/>')]))
+        rc, g, art, out = self._gate(p)
+        self.assertEqual(rc, 3)
+        self.assertNotEqual(g, "PASS")
+
+    def test_large_dual_write_marker_survives_truncation(self):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("delete", f"d{i}", "DELETE FROM app_biz, app_contract "
+                           f"USING app_biz a JOIN app_contract b ON a.id=b.id AND a.k={i}")
+                          for i in range(60)]))
+        rc, g, art, out = self._gate(p)
+        self.assertGreater(len(out), 5000)
+        self.assertIn("ARCH_003_VIOLATION", out[:5000])
+        self.assertNotEqual(g, "PASS")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

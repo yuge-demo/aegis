@@ -61,7 +61,7 @@ build_classifier = _arch.build_classifier
 _rel = _arch._rel
 _line_of = _arch._line_of
 
-VERSION = "1.1.1-p2b1"
+VERSION = "1.1.2-p2b2"
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
 ARTIFACT_RELPATH = ".aegis/assessments/architecture/p3c-scan.json"
 
@@ -575,29 +575,65 @@ def _parse_update(toks, i, n, parens, cte_names, out, add):
     return j
 
 
+def _read_delete_target_list(toks, j, n, cte_names):
+    """Read a comma-separated DELETE target list (aliases or real table names;
+    schema-qualified / backtick identifiers ok). Stops at a clause keyword
+    (USING / FROM / WHERE ...). Returns (refs, next_j). Reuses _read_table —
+    no simple keyword guessing of the write target (F-36)."""
+    refs = []
+    while j < n and _is_table_token(toks, j):
+        ref, j2 = _read_table(toks, j, cte_names)
+        if ref is not None:
+            refs.append(ref)
+        j = j2
+        if j < n and toks[j][0] == "sym" and toks[j][1] == ",":
+            j += 1
+            continue
+        break
+    return refs, j
+
+
 def _parse_delete(toks, i, n, parens, cte_names, out, add):
-    """Multi-table DELETE: explicit target aliases -> WRITE; FROM sources READ.
-    Single-table DELETE FROM t -> t WRITE. Unknown target alias -> UNKNOWN."""
+    """MySQL multi-table DELETE write targeting (F-36).
+
+    A: DELETE target_list FROM table_references
+    B: DELETE FROM target_list USING table_references
+    Single: DELETE FROM t [WHERE ...]
+
+    Every target (alias or real name) is mapped to its real table via the
+    alias/name map built from the table_references scope; ALL resolved targets
+    are WRITE, the remaining scope tables are READ. An unresolved/ambiguous
+    target yields UNKNOWN (never downgraded to READ)."""
     j = i
     while j < n and toks[j][0] == "word" and toks[j][1] in (
             "LOW_PRIORITY", "QUICK", "IGNORE"):
         j += 1
-    targets = []
-    if j < n and not (toks[j][0] == "word" and toks[j][1] == "FROM"):
-        while j < n and _is_table_token(toks, j):
-            ref, j2 = _read_table(toks, j, cte_names)
-            if ref is not None:
-                targets.append(ref["name"])
-            j = j2
-            if j < n and toks[j][0] == "sym" and toks[j][1] == ",":
-                j += 1
-                continue
-            break
+    stop = {"WHERE", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "RETURNING"}
+    target_refs = []
     scope = []
     if j < n and toks[j][0] == "word" and toks[j][1] == "FROM":
-        j, scope = _collect_table_scope(
-            toks, j + 1, n, parens, cte_names, out,
-            {"WHERE", "ORDER", "LIMIT", "GROUP", "HAVING", "UNION", "RETURNING"})
+        # DELETE FROM ... : a target list, optionally USING table_references.
+        j += 1
+        from_refs, j = _read_delete_target_list(toks, j, n, cte_names)
+        target_refs = from_refs
+        if j < n and toks[j][0] == "word" and toks[j][1] == "USING":
+            # form B: targets resolve against the USING table_references.
+            j += 1
+            j, scope = _collect_table_scope(
+                toks, j, n, parens, cte_names, out, stop)
+        else:
+            # no USING: the FROM list itself are the delete targets; any
+            # following JOIN sources are READ scope.
+            j, extra = _collect_table_scope(
+                toks, j, n, parens, cte_names, out, stop)
+            scope = [(r, None) for r in from_refs] + extra
+    else:
+        # form A: DELETE target_list FROM table_references.
+        target_refs, j = _read_delete_target_list(toks, j, n, cte_names)
+        if j < n and toks[j][0] == "word" and toks[j][1] == "FROM":
+            j, scope = _collect_table_scope(
+                toks, j + 1, n, parens, cte_names, out, stop)
+    targets = [r["name"] for r in target_refs]
     alias_map, name_map = {}, {}
     for ref, alias in scope:
         if ref["is_cte"]:
@@ -636,12 +672,15 @@ _DYNAMIC_TAGS = {"if", "choose", "when", "otherwise", "foreach", "where",
 _MAX_INCLUDE_DEPTH = 20
 
 
-def _flatten(elem, fragments, unresolved, depth=0, stack=(), include_errors=None,
-             namespace=""):
-    """Concatenate SQL text from an element, resolving <include> and unfolding
-    dynamic tags. Records unresolved include refids and include cycle/depth
-    errors. A cycle or depth overflow yields a ${...} marker (UNKNOWN), never an
-    empty string that would silently erase the SQL."""
+def _flatten(elem, global_fragments, namespace, unresolved, depth=0, stack=(),
+             include_errors=None):
+    """Concatenate SQL text, resolving <include> against the GLOBAL fragment
+    index keyed by (namespace, sql_id) (F-37). A short refid resolves in the
+    current namespace; a fully-qualified refid must match EXACTLY — there is no
+    fallback to a local same-name fragment. Unresolved / dynamic refids and
+    cycle/depth overflow yield a ${...} marker (UNKNOWN), never an empty string
+    that would silently erase the SQL. A nested fragment resolves its own short
+    refids in ITS namespace, preserving the include call context."""
     if include_errors is None:
         include_errors = []
     if depth > _MAX_INCLUDE_DEPTH:
@@ -654,32 +693,39 @@ def _flatten(elem, fragments, unresolved, depth=0, stack=(), include_errors=None
     for child in elem:
         tag = child.tag.lower() if isinstance(child.tag, str) else ""
         if tag == "include":
-            refid = child.get("refid", "")
-            frag = fragments.get(refid)
-            if frag is None:
-                # try local-name match (namespace-qualified refid)
-                local = refid.split(".")[-1]
-                frag = fragments.get(local)
-            if frag is None:
+            refid = (child.get("refid", "") or "").strip()
+            if not refid:
+                unresolved.append("(empty)")
+                parts.append(f" {_DYN} ")
+            elif "${" in refid or "#{" in refid:
+                # dynamic refid cannot be resolved statically -> UNKNOWN
                 unresolved.append(refid)
-                parts.append(f" {_DYN} ")   # unresolved -> dynamic UNKNOWN
+                parts.append(f" {_DYN} ")
             else:
-                # cycle detection keyed by namespace + sql fragment id
-                key = refid if "." in refid else f"{namespace}.{refid}"
-                if key in stack:
-                    include_errors.append(("INCLUDE_CYCLE",
-                                           f"circular include refid={refid}"))
+                if "." in refid:
+                    fns, fid = refid.rsplit(".", 1)   # fully-qualified refid
+                else:
+                    fns, fid = namespace, refid        # local short refid
+                key = (fns, fid)
+                frag = global_fragments.get(key)
+                if frag is None:
+                    # exact match only; never fall back to a local same-name
+                    unresolved.append(refid)
+                    parts.append(f" {_DYN} ")
+                elif key in stack:
+                    include_errors.append((
+                        "INCLUDE_CYCLE",
+                        "circular include " + " -> ".join(
+                            f"{ns}.{sid}" for ns, sid in stack + (key,))))
                     parts.append(f" {_DYN} ")
                 else:
-                    parts.append(_flatten(frag, fragments, unresolved, depth + 1,
-                                          stack + (key,), include_errors, namespace))
-        elif tag in _DYNAMIC_TAGS or tag in _STMT_TAGS:
-            parts.append(_flatten(child, fragments, unresolved, depth + 1,
-                                  stack, include_errors, namespace))
+                    parts.append(_flatten(frag, global_fragments, fns,
+                                          unresolved, depth + 1,
+                                          stack + (key,), include_errors))
         else:
-            # unknown tag (e.g. selectKey): still unfold text
-            parts.append(_flatten(child, fragments, unresolved, depth + 1,
-                                  stack, include_errors, namespace))
+            # dynamic tags / nested statements / unknown tags: still unfold text
+            parts.append(_flatten(child, global_fragments, namespace,
+                                  unresolved, depth + 1, stack, include_errors))
         if child.tail:
             parts.append(child.tail)
     return " ".join(parts)
@@ -704,40 +750,67 @@ def _statement_line(content: str, sql_id: str, table_raw: str, fallback: int):
     return start_line
 
 
-def parse_mapper_file(path: Path):
-    """Return (namespace, statements, parse_error). statements: list of
-    {sql_id, kind, sql, unresolved, dynamic_dollar}."""
+def _read_mapper_raw(path: Path):
+    """F-37 Phase 1: parse a Mapper XML WITHOUT resolving includes.
+    Return (namespace, fragment_elems, statement_elems, content, err).
+    fragment_elems: {sql_id: elem}; statement_elems: [(sql_id, tag, elem)]."""
     try:
         content = path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        return None, [], f"read failed: {exc}"
+        return None, {}, [], "", f"read failed: {exc}"
     try:
         root = ET.fromstring(content)
     except ET.ParseError as exc:
-        return None, [], f"XML parse error: {exc}"
+        return None, {}, [], "", f"XML parse error: {exc}"
     if root.tag != "mapper":
-        return None, [], "root element is not <mapper>"
+        return None, {}, [], "", "root element is not <mapper>"
     namespace = root.get("namespace", "")
-    fragments = {}
+    frag_elems = {}
     for sql in root.findall("sql"):
         sid = sql.get("id")
         if sid:
-            fragments[sid] = sql
-    statements = []
+            frag_elems[sid] = sql
+    stmt_elems = []
     for elem in root:
         tag = elem.tag.lower() if isinstance(elem.tag, str) else ""
-        if tag not in _STMT_TAGS:
-            continue
-        sql_id = elem.get("id", "")
+        if tag in _STMT_TAGS:
+            stmt_elems.append((elem.get("id", ""), tag, elem))
+    return namespace, frag_elems, stmt_elems, content, None
+
+
+def _resolve_statements(stmt_elems, namespace, global_fragments, content):
+    """F-37 Phase 2: resolve each statement's includes against the global
+    (namespace, sql_id) fragment index. Returns the statement dict list."""
+    statements = []
+    for sql_id, tag, elem in stmt_elems:
         unresolved = []
         include_errors = []
-        sql = _flatten(elem, fragments, unresolved, 0, (), include_errors, namespace)
+        sql = _flatten(elem, global_fragments, namespace, unresolved, 0, (),
+                       include_errors)
         statements.append({
             "sql_id": sql_id, "kind": tag, "sql": sql,
             "unresolved": unresolved, "include_errors": include_errors,
             "dynamic_dollar": "${" in sql,
             "content": content,
         })
+    return statements
+
+
+def parse_mapper_file(path: Path, global_fragments=None):
+    """Return (namespace, statements, parse_error). statements: list of
+    {sql_id, kind, sql, unresolved, include_errors, dynamic_dollar, content}.
+
+    global_fragments: optional {(namespace, sql_id): elem} index spanning ALL
+    mapper files (F-37 two-phase scan). When None, a local single-file index is
+    used (backward-compatible standalone behaviour)."""
+    namespace, frag_elems, stmt_elems, content, err = _read_mapper_raw(path)
+    if err is not None:
+        return None, [], err
+    if global_fragments is None:
+        global_fragments = {(namespace, sid): e
+                            for sid, e in frag_elems.items()}
+    statements = _resolve_statements(stmt_elems, namespace, global_fragments,
+                                     content)
     return namespace, statements, None
 
 
@@ -854,7 +927,6 @@ def scan_project(config_path: Path):
     failed_files = 0
     read_count = 0
     write_count = 0
-    unknown_count = 0
     new_violation_count = 0
     existing_exception_count = 0
     expired_exception_count = 0
@@ -909,11 +981,25 @@ def scan_project(config_path: Path):
                      "ownership undeterminable",
             exception_status="NONE"))
 
+    # F-37 Phase 1: parse every single-owner Mapper XML and build the GLOBAL
+    # sql-fragment index (namespace, sql_id) -> elem BEFORE resolving includes.
+    raw_by_file = {}
+    global_fragments = {}
+    for xpath, owners in sorted(file_owners.items(), key=lambda kv: str(kv[0])):
+        if len(owners) != 1:
+            continue                      # ambiguous files handled in phase 2
+        raw = _read_mapper_raw(xpath)
+        raw_by_file[xpath] = raw
+        ns, frag_elems, _stmts, _content, rerr = raw
+        if rerr is None:
+            for sid, elem in frag_elems.items():
+                global_fragments.setdefault((ns, sid), elem)
+
+    # F-37 Phase 2: resolve includes against the global index, then classify.
     for xpath, owners in sorted(file_owners.items(), key=lambda kv: str(kv[0])):
         scanned_files += 1
         rel = _rel(xpath, project_root)
         if len(owners) > 1:
-            unknown_count += 1
             sf("MODULE_AMBIGUOUS",
                f"{rel}: claimed by multiple modules "
                f"{', '.join(o.module_id for o in owners)}", file=rel)
@@ -925,10 +1011,9 @@ def scan_project(config_path: Path):
                 exception_status="NONE"))
             continue
         src = owners[0]
-        namespace, statements, err = parse_mapper_file(xpath)
-        if err:
+        namespace, frag_elems, stmt_elems, content, err = raw_by_file[xpath]
+        if err is not None:
             failed_files += 1
-            unknown_count += 1
             sf("MAPPER_PARSE_FAILED", f"{rel}: {err}", file=rel)
             findings.append(_finding(
                 source_module=src.module_id, target_module=None, table=None,
@@ -941,7 +1026,6 @@ def scan_project(config_path: Path):
         if namespace:
             ns_module = classifier(namespace)
             if ns_module is not None and ns_module != src.module_id:
-                unknown_count += 1
                 sf("NAMESPACE_CONFLICT",
                    f"{rel}: namespace {namespace} maps to module {ns_module} "
                    f"but mapper_root belongs to {src.module_id}",
@@ -953,6 +1037,8 @@ def scan_project(config_path: Path):
                     evidence=f"namespace {namespace} conflicts with mapper_root owner",
                     exception_status="NONE"))
 
+        statements = _resolve_statements(stmt_elems, namespace,
+                                         global_fragments, content)
         if not statements:
             # a mapper file with no CRUD statements is not itself a violation
             continue
@@ -962,7 +1048,6 @@ def scan_project(config_path: Path):
             unresolved = st["unresolved"]
             include_errors = st.get("include_errors", [])
             if include_errors:
-                unknown_count += 1
                 for code, detail in include_errors:
                     sf(code, f"{rel}: sql_id={st['sql_id']} {detail}",
                        file=rel, sql_id=st["sql_id"])
@@ -975,7 +1060,6 @@ def scan_project(config_path: Path):
                     exception_status="NONE"))
                 continue
             if unresolved:
-                unknown_count += 1
                 findings.append(_finding(
                     source_module=src.module_id, target_module=None, table=None,
                     operation=None, classification="UNKNOWN", file=rel,
@@ -986,7 +1070,6 @@ def scan_project(config_path: Path):
             if not refs and not unresolved:
                 # no table identified and no unresolved include: dynamic/unknown
                 if st["dynamic_dollar"] or _DYN in st["sql"]:
-                    unknown_count += 1
                     findings.append(_finding(
                         source_module=src.module_id, target_module=None,
                         table=None, operation=None, classification="UNKNOWN",
@@ -1004,7 +1087,6 @@ def scan_project(config_path: Path):
                     write_count += 1
                 line = _statement_line(st["content"], st["sql_id"], ref["raw"], 1)
                 if ref["dynamic"]:
-                    unknown_count += 1
                     findings.append(_finding(
                         source_module=src.module_id, target_module=None,
                         table=ref["raw"], operation=op, classification="UNKNOWN",
@@ -1015,7 +1097,6 @@ def scan_project(config_path: Path):
                 key = _norm_table(ref["name"])
                 owner = owner_map.get(key)
                 if owner is None:
-                    unknown_count += 1
                     findings.append(_finding(
                         source_module=src.module_id, target_module=None,
                         table=ref["raw"], operation=op, classification="UNKNOWN",
@@ -1081,36 +1162,42 @@ def scan_project(config_path: Path):
                            f"not assignable to any module mapper_roots")
         return _report(STATUS_BLOCKED, reasons, project_root, scanned_files,
                        parsed_files, failed_files, findings, structure, cfg_result,
-                       counts=_counts(read_count, write_count, unknown_count,
-                                      new_violation_count, existing_exception_count,
-                                      expired_exception_count, compliant_count))
+                       counts=_counts(findings, read_count, write_count,
+                                                              new_violation_count, existing_exception_count,
+                                                              expired_exception_count, compliant_count))
 
     # zero-scan guard: MyBatis enabled but no valid mapper scanned
     if scanned_files == 0:
         reasons.append("MyBatis profile enabled but zero mapper XML files scanned")
         return _report(STATUS_BLOCKED, reasons, project_root, scanned_files,
                        parsed_files, failed_files, findings, structure, cfg_result,
-                       counts=_counts(read_count, write_count, unknown_count,
-                                      new_violation_count, existing_exception_count,
-                                      expired_exception_count, compliant_count))
+                       counts=_counts(findings, read_count, write_count,
+                                                              new_violation_count, existing_exception_count,
+                                                              expired_exception_count, compliant_count))
     if parsed_files == 0:
         reasons.append("mapper XML files found but none parsed successfully")
         return _report(STATUS_BLOCKED, reasons, project_root, scanned_files,
                        parsed_files, failed_files, findings, structure, cfg_result,
-                       counts=_counts(read_count, write_count, unknown_count,
-                                      new_violation_count, existing_exception_count,
-                                      expired_exception_count, compliant_count))
+                       counts=_counts(findings, read_count, write_count,
+                                                              new_violation_count, existing_exception_count,
+                                                              expired_exception_count, compliant_count))
 
     return _report(STATUS_COMPLETED, reasons, project_root, scanned_files,
                    parsed_files, failed_files, findings, structure, cfg_result,
-                   counts=_counts(read_count, write_count, unknown_count,
-                                  new_violation_count, existing_exception_count,
-                                  expired_exception_count, compliant_count),
+                   counts=_counts(findings, read_count, write_count,
+                                                      new_violation_count, existing_exception_count,
+                                                      expired_exception_count, compliant_count),
                    topology=topology)
 
 
-def _counts(read_count, write_count, unknown_count, new_violation_count,
+def _counts(findings, read_count, write_count, new_violation_count,
             existing_exception_count, expired_exception_count, compliant_count):
+    # F-38: single source of truth — unknown_count is EXACTLY the number of
+    # UNKNOWN findings. No manual counter can drift again. BLOCKED/SKIPPED do
+    # not masquerade as UNKNOWN: _gate_exit_code reports BLOCKED first, and a
+    # SKIPPED run has no findings (count 0).
+    unknown_count = sum(1 for f in findings
+                        if f.get("classification") == "UNKNOWN")
     return {
         "read_count": read_count, "write_count": write_count,
         "unknown_count": unknown_count,
@@ -1129,7 +1216,7 @@ def _finding(**kw):
 
 def _report(status, reasons, project_root, scanned, parsed, failed, findings,
             structure, cfg_result, counts=None, topology=None):
-    counts = counts or _counts(0, 0, 0, 0, 0, 0, 0)
+    counts = counts or _counts([], 0, 0, 0, 0, 0, 0)
     summary = {
         "scanned_files": scanned, "parsed_files": parsed, "failed_files": failed,
         **counts,
