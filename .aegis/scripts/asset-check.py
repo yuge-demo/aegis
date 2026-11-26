@@ -765,6 +765,48 @@ def _git_show_file(project_root, relpath, source=None):
     return None, prov
 
 
+def _snapshot_exists(project_root, basis, relpath):
+    """F-51: does relpath exist in one specific Git snapshot?
+
+    basis is "HEAD" (staged deletion), "index" (unstaged deletion) or a revision
+    such as "<delete_commit>^" (committed deletion). Returns True/False, or None
+    when the snapshot query fails (UNKNOWN — never silently 'absent').
+    subprocess argv only; -z keeps spaces / non-ASCII paths intact.
+    """
+    root = str(Path(project_root).resolve())
+    if basis == "index":
+        argv = ["git", "ls-files", "-z", "--", relpath]
+    else:
+        argv = ["git", "ls-tree", "-z", "--name-only", basis, "--", relpath]
+    try:
+        res = subprocess.run(argv, cwd=root, capture_output=True,
+                             text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return bool(res.stdout.strip("\0"))
+
+
+def _snapshot_content(project_root, basis, relpath):
+    """F-51: read relpath's historical content from one specific snapshot.
+
+    basis "index" -> ":<path>"; otherwise "<basis>:<path>". Reads blob text only,
+    NEVER executes historical code. Returns the text, or None when unreadable
+    (UNKNOWN). subprocess argv only (spaces / non-ASCII safe).
+    """
+    root = str(Path(project_root).resolve())
+    spec = f":{relpath}" if basis == "index" else f"{basis}:{relpath}"
+    try:
+        res = subprocess.run(["git", "show", spec], cwd=root,
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout
+
+
 def _historical_exists(project_root, relpath, source):
     """F-50: unified historical file-existence check for one deletion event.
 
@@ -779,67 +821,107 @@ def _historical_exists(project_root, relpath, source):
     Returns {exists: True/False/None, basis, [reason], [delete_commit]}.
     """
     root = str(Path(project_root).resolve())
-
-    def run(argv):
-        try:
-            return subprocess.run(argv, cwd=root, capture_output=True,
-                                  text=True, timeout=15)
-        except (OSError, subprocess.SubprocessError):
-            return None
-
-    def tree_has(tree):
-        res = run(["git", "ls-tree", "-z", "--name-only", tree, "--", relpath])
-        if res is None or res.returncode != 0:
-            return None
-        return bool(res.stdout.strip("\0"))
-
     if source == "staged":
-        ex = tree_has("HEAD")
-        if ex is None:
-            return {"exists": None, "basis": "HEAD", "reason": "HEAD tree query failed"}
-        return {"exists": ex, "basis": "HEAD"}
-    if source == "unstaged":
-        res = run(["git", "ls-files", "-z", "--", relpath])
-        if res is None or res.returncode != 0:
-            return {"exists": None, "basis": "index", "reason": "index query failed"}
-        return {"exists": bool(res.stdout.strip("\0")), "basis": "index"}
-    if source == "committed":
+        basis = "HEAD"
+    elif source == "unstaged":
+        basis = "index"
+    elif source == "committed":
         commit = _find_delete_commit(root, relpath)
         if not commit:
             return {"exists": None, "basis": None, "delete_commit": None,
                     "reason": "delete commit not uniquely identifiable"}
-        mp = run(["git", "rev-parse", "--verify", "-q", f"{commit}^2"])
+        try:
+            mp = subprocess.run(["git", "rev-parse", "--verify", "-q", f"{commit}^2"],
+                                cwd=root, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            mp = None
         if mp is not None and mp.returncode == 0:
             return {"exists": None, "basis": None, "delete_commit": commit,
                     "reason": "delete commit is a merge; parent ambiguous"}
-        ex = tree_has(f"{commit}^")
+        basis = f"{commit}^"
+        ex = _snapshot_exists(root, basis, relpath)
         if ex is None:
-            return {"exists": None, "basis": f"{commit}^", "delete_commit": commit,
+            return {"exists": None, "basis": basis, "delete_commit": commit,
                     "reason": "parent tree query failed"}
-        return {"exists": ex, "basis": f"{commit}^", "delete_commit": commit}
-    return {"exists": None, "basis": None, "reason": f"unknown deletion source: {source}"}
+        return {"exists": ex, "basis": basis, "delete_commit": commit}
+    else:
+        return {"exists": None, "basis": None,
+                "reason": f"unknown deletion source: {source}"}
+    ex = _snapshot_exists(root, basis, relpath)
+    if ex is None:
+        return {"exists": None, "basis": basis, "reason": f"{basis} tree query failed"}
+    return {"exists": ex, "basis": basis}
 
 
-def _disambig_entry(mf, candidates, evidence, status):
-    """F-50: a deletion-reference finding retaining raw reference + location +
-    full normalized candidate paths + per-candidate historical evidence."""
+def _historical_consumer(project_root, test_relpath, reference, basis):
+    """F-51: validate a deletion consumer against the SAME pre-deletion snapshot.
+
+    A test is a genuine historical consumer only if, in the deletion event's
+    snapshot (HEAD / index / deleting-commit parent):
+      (a) the test file existed, AND
+      (b) its historical content already contained the same resource reference.
+    Current working-tree content alone is NOT trusted. Rules:
+      VALID       test + reference both present before deletion (rule A)
+      NO_RELATION test created after deletion (B) or reference added after (C)
+      UNKNOWN     historical test file unreadable (D) or extraction unreliable (E)
+    Returns {status, test_existed, [ref_present], [reason]}.
+    """
+    if not test_relpath:
+        return {"status": "NO_RELATION", "test_existed": None,
+                "reason": "no consumer test file"}
+    if not basis:
+        return {"status": "UNKNOWN", "test_existed": None,
+                "reason": "no pre-deletion snapshot basis"}
+    tex = _snapshot_exists(project_root, basis, test_relpath)
+    if tex is None:
+        return {"status": "UNKNOWN", "test_existed": None,
+                "reason": "historical test file unreadable"}
+    if tex is False:
+        return {"status": "NO_RELATION", "test_existed": False,
+                "reason": "test file created after deletion"}
+    content = _snapshot_content(project_root, basis, test_relpath)
+    if content is None:
+        return {"status": "UNKNOWN", "test_existed": True,
+                "reason": "historical test content unreadable"}
+    try:
+        hist_refs = {r for r, _ in extract_references(content)}
+    except Exception:                               # Tier-2: unreliable extraction
+        return {"status": "UNKNOWN", "test_existed": True,
+                "reason": "historical reference extraction unreliable"}
+    if reference in hist_refs:
+        return {"status": "VALID", "test_existed": True, "ref_present": True}
+    return {"status": "NO_RELATION", "test_existed": True, "ref_present": False,
+            "reason": "reference added after deletion"}
+
+
+def _disambig_entry(mf, candidates, evidence, status, consumer_evidence=None):
+    """F-50/F-51: a deletion-reference finding retaining raw reference + location
+    + full normalized candidate paths + per-candidate historical asset evidence
+    (historical_evidence) AND per-candidate historical consumer evidence
+    (consumer_evidence: did the test exist and already contain the reference)."""
     return {"reference": mf.get("reference"), "test": mf.get("test"),
             "module_id": mf.get("module_id"),
             "reference_line": mf.get("reference_line"),
             "status": status, "candidates": candidates,
-            "historical_evidence": evidence}
+            "historical_evidence": evidence,
+            "consumer_evidence": consumer_evidence or {}}
 
 
 def disambiguate_deletion_refs(missing_fixtures, deleted, project_root):
-    """F-50: reference-centric disambiguation of MISSING refs against deletions.
+    """F-50/F-51: reference-centric disambiguation of MISSING refs against deletions.
 
     For each missing reference: take its normalized project-root-relative
     candidate paths, keep those matching a current deletion event, and check each
-    against THAT event's pre-deletion historical snapshot. Rules:
-      A exactly one historically-present candidate -> unique consumer (RESOLVED_UNIQUE)
-      B >=2 historically-present candidates        -> AMBIGUOUS (no multi-attribution)
-      C no candidate historically present          -> NO_RELATION (no consumer link)
-      D any snapshot unreadable / query failed     -> UNKNOWN (never 'no consumer')
+    against THAT event's pre-deletion historical snapshot. A candidate qualifies
+    only when BOTH the asset existed before deletion (F-50) AND the consumer test
+    file existed before deletion and already contained the same reference (F-51).
+    Rules:
+      A exactly one qualifying candidate            -> unique consumer (RESOLVED_UNIQUE)
+      F >=2 qualifying candidates                   -> AMBIGUOUS (no multi-attribution)
+      B/C test created after deletion, or reference added after -> NO_RELATION
+      C no candidate qualifies                      -> NO_RELATION (no consumer link)
+      D/E asset snapshot or historical test unreadable / extraction unreliable
+                                                    -> UNKNOWN (never 'no consumer')
 
     Returns {attributed: {deleted_path: set(consumers)}, ref_results (aligned to
     missing_fixtures), ambiguous: [...], unknown: [...]}.
@@ -855,29 +937,39 @@ def disambiguate_deletion_refs(missing_fixtures, deleted, project_root):
             cands.add(ref)
         deleted_cands = sorted(c for c in cands if c in deleted_paths)
         res = {"status": "NO_DELETION", "target": None,
-               "candidates": deleted_cands, "evidence": {}}
+               "candidates": deleted_cands, "evidence": {}, "consumer_evidence": {}}
         if deleted_cands:
-            existed, unreadable = [], []
+            qualified, unreadable = [], []
             for c in deleted_cands:
                 h = _historical_exists(project_root, c, deleted_map[c])
                 res["evidence"][c] = h
                 if h["exists"] is True:
-                    existed.append(c)
+                    # F-51: validate the consumer against the SAME deletion snapshot.
+                    ch = _historical_consumer(project_root, mf.get("test"),
+                                              ref, h.get("basis"))
+                    res["consumer_evidence"][c] = ch
+                    if ch["status"] == "VALID":
+                        qualified.append(c)
+                    elif ch["status"] == "UNKNOWN":
+                        unreadable.append(c)
+                    # NO_RELATION (test/ref post-date deletion) -> not qualified
                 elif h["exists"] is None:
                     unreadable.append(c)
-            if len(existed) >= 2:
+            if len(qualified) >= 2:
                 res["status"] = "AMBIGUOUS"
-                res["candidates"] = existed
-                ambiguous.append(_disambig_entry(mf, existed, res["evidence"], "AMBIGUOUS"))
+                res["candidates"] = qualified
+                ambiguous.append(_disambig_entry(mf, qualified, res["evidence"],
+                                                 "AMBIGUOUS", res["consumer_evidence"]))
             elif unreadable:
                 res["status"] = "UNKNOWN"
                 res["candidates"] = deleted_cands
-                unknown.append(_disambig_entry(mf, deleted_cands, res["evidence"], "UNKNOWN"))
-            elif len(existed) == 1:
+                unknown.append(_disambig_entry(mf, deleted_cands, res["evidence"],
+                                               "UNKNOWN", res["consumer_evidence"]))
+            elif len(qualified) == 1:
                 res["status"] = "RESOLVED_UNIQUE"
-                res["target"] = existed[0]
+                res["target"] = qualified[0]
                 if mf.get("test"):
-                    attributed[existed[0]].add(mf["test"])
+                    attributed[qualified[0]].add(mf["test"])
             else:
                 res["status"] = "NO_RELATION"
         ref_results.append(res)

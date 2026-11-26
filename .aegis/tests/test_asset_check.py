@@ -1773,5 +1773,309 @@ class TestP2D4Disambiguation(unittest.TestCase):
         self.assertEqual(r["resolution_status"], "RESOLVED")
 
 
+class TestP2D5ConsumerProvenance(unittest.TestCase):
+    """P2-D.5 / F-51: historical consumer provenance.
+
+    A test may be attributed as a DELETED consumer only if, in the deletion
+    event's pre-deletion snapshot (HEAD / index / deleting-commit parent), the
+    test file existed AND already contained the same resource reference. A test
+    created after the deletion (B) or a reference added after the deletion (C) is
+    NO_RELATION — never a historical consumer. Unreadable historical test (D) or
+    unreliable extraction (E) -> UNKNOWN, never silently 'no consumer'. Multiple
+    qualifying candidates keep the F-50 AMBIGUOUS logic (F). All Git scenarios use
+    independent temp repos cleaned via addCleanup; behavioural tests run the REAL
+    checker subprocess and assert the FROZEN gate contract.
+    """
+
+    def mk(self, pid, owned=("t_seed",)):
+        p = Project(pid)
+        self.addCleanup(p.cleanup)
+        p.add_module("module", "module", kind="java",
+                     test_roots=("src/test",), owned_tables=owned)
+        return p
+
+    def jv(self, p, ref, n="DemoTest"):
+        p.put(f"module/src/test/{n}.java", java_test(f'  String path = "{ref}";', n))
+
+    def git_init(self, p):
+        p.git("init", "-q"); p.git("config", "user.email", "t@t.local")
+        p.git("config", "user.name", "tester"); p.git("add", "-A")
+        p.git("commit", "-q", "-m", "init")
+
+    def _impact(self, a, dpath):
+        hits = [i for i in a["deletion_impacts"] if i["deleted_path"] == dpath]
+        self.assertEqual(len(hits), 1, f"expected one impact for {dpath}")
+        return hits[0]
+
+    def _rr_for(self, a, path):
+        for rr in a["deletion_disambiguation"]["ref_results"]:
+            if path in rr.get("evidence", {}):
+                return rr
+        return None
+
+    def _ce(self, a, path):
+        for rr in a["deletion_disambiguation"]["ref_results"]:
+            if path in rr.get("consumer_evidence", {}):
+                return rr["consumer_evidence"][path]
+        return None
+
+    # 1. test file CREATED AFTER the deletion -> NO_RELATION, not a consumer (B)
+    def test_01_post_deletion_test_not_attributed(self):
+        p = self.mk("d5b"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.write_config(); self.git_init(p)                 # commit seed, NO test yet
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del")
+        self.jv(p, "seed.sql")                             # test created AFTER deletion
+        a = p.scan()["art"]
+        hit = self._impact(a, "seed.sql")
+        self.assertEqual(hit["consumers"], [])
+        self.assertEqual(hit["consumer_count"], 0)
+        rr = self._rr_for(a, "seed.sql")
+        self.assertEqual(rr["status"], "NO_RELATION")
+        ce = self._ce(a, "seed.sql")
+        self.assertIs(ce["test_existed"], False)
+        self.assertEqual(ce["status"], "NO_RELATION")
+        # the asset is still genuinely missing -> plain missing finding retained
+        self.assertGreaterEqual(a["summary"]["missing_fixtures"], 1)
+
+    # 2. test existed before, but reference ADDED AFTER deletion -> NO_RELATION (C)
+    def test_02_post_deletion_reference_not_attributed(self):
+        p = self.mk("d5c")
+        p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("keep.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "keep.sql")                             # before: references keep.sql
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del")
+        self.jv(p, "seed.sql")                             # after: reference added
+        a = p.scan()["art"]
+        self.assertEqual(self._impact(a, "seed.sql")["consumers"], [])
+        rr = self._rr_for(a, "seed.sql")
+        self.assertEqual(rr["status"], "NO_RELATION")
+        ce = self._ce(a, "seed.sql")
+        self.assertIs(ce["test_existed"], True)
+        self.assertIs(ce["ref_present"], False)
+
+    # 3. test AND reference present before deletion -> valid unique consumer (A)
+    def test_03_pre_existing_test_and_ref_valid(self):
+        p = self.mk("d5a"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del")
+        a = p.scan()["art"]
+        hit = self._impact(a, "seed.sql")
+        self.assertEqual(hit["consumers"], ["module/src/test/DemoTest.java"])
+        self.assertEqual(hit["consumer_count"], 1)
+        ce = self._ce(a, "seed.sql")
+        self.assertEqual(ce["status"], "VALID")
+        self.assertIs(ce["ref_present"], True)
+
+    # 4. staged deletion uses HEAD test content (valid + ref-added-after variants)
+    def test_04_staged_historical_test_content(self):
+        p = self.mk("d5st"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql")                      # staged; HEAD test has ref
+        a = p.scan()["art"]
+        self.assertEqual(self._impact(a, "seed.sql")["consumers"],
+                         ["module/src/test/DemoTest.java"])
+        self.assertEqual(self._ce(a, "seed.sql")["status"], "VALID")
+        # variant: HEAD test lacks the ref (added in worktree after staging) -> NO_RELATION
+        q = self.mk("d5st2"); q.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        q.put("keep.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(q, "keep.sql"); q.write_config(); self.git_init(q)
+        q.git("rm", "-q", "seed.sql")                      # staged
+        self.jv(q, "seed.sql")                             # worktree ref added after
+        b = q.scan()["art"]
+        self.assertEqual(self._impact(b, "seed.sql")["consumers"], [])
+        self.assertEqual(self._rr_for(b, "seed.sql")["status"], "NO_RELATION")
+
+    # 5. unstaged deletion uses Git Index test content
+    def test_05_unstaged_index_test_content(self):
+        p = self.mk("d5un"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        (p.tmp / "seed.sql").unlink()                      # unstaged; index test has ref
+        a = p.scan()["art"]
+        self.assertEqual(self._impact(a, "seed.sql")["consumers"],
+                         ["module/src/test/DemoTest.java"])
+        ce = self._ce(a, "seed.sql")
+        self.assertEqual(ce["status"], "VALID")
+        self.assertEqual(self._rr_for(a, "seed.sql")["evidence"]["seed.sql"]["basis"], "index")
+        # variant: index test lacks the ref (worktree-only addition) -> NO_RELATION
+        q = self.mk("d5un2"); q.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        q.put("keep.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(q, "keep.sql"); q.write_config(); self.git_init(q)
+        (q.tmp / "seed.sql").unlink()                      # unstaged
+        self.jv(q, "seed.sql")                             # worktree ref added after
+        b = q.scan()["art"]
+        self.assertEqual(self._impact(b, "seed.sql")["consumers"], [])
+        self.assertEqual(self._rr_for(b, "seed.sql")["status"], "NO_RELATION")
+
+    # 6. committed deletion uses the deleting commit's PARENT test content
+    def test_06_committed_parent_test_content(self):
+        p = self.mk("d5co"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del")
+        del_commit = p.git("rev-parse", "HEAD").stdout.strip()
+        a = p.scan()["art"]
+        self.assertEqual(self._impact(a, "seed.sql")["consumers"],
+                         ["module/src/test/DemoTest.java"])
+        ev = self._rr_for(a, "seed.sql")["evidence"]["seed.sql"]
+        self.assertEqual(ev["basis"], f"{del_commit}^")
+        self.assertEqual(self._ce(a, "seed.sql")["status"], "VALID")
+
+    # 7. historical test file unreadable -> UNKNOWN (D), never 'no consumer'
+    def test_07_historical_test_unreadable_unknown(self):
+        p = self.mk("d5ur"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql")
+        mf = [{"reference": "seed.sql", "test": "module/src/test/DemoTest.java",
+               "module_id": "module", "candidates": ["seed.sql"], "reference_line": 2}]
+        deleted = [("seed.sql", "staged")]
+        orig = ac.subprocess.run
+
+        def fail_show(argv, **kw):
+            # asset ls-tree succeeds; reading the historical TEST blob fails
+            if argv[:2] == ["git", "show"] and "DemoTest.java" in argv[-1]:
+                return subprocess.CompletedProcess(argv, 128, "", "fatal: unreadable")
+            return orig(argv, **kw)
+
+        ac.subprocess.run = fail_show
+        try:
+            d = ac.disambiguate_deletion_refs(mf, deleted, str(p.tmp))
+        finally:
+            ac.subprocess.run = orig
+        self.assertEqual(d["ref_results"][0]["status"], "UNKNOWN")
+        self.assertEqual(len(d["unknown"]), 1)
+        self.assertEqual(d["unknown"][0]["test"], "module/src/test/DemoTest.java")
+        self.assertEqual(dict(d["attributed"]), {})
+        ce = d["ref_results"][0]["consumer_evidence"]["seed.sql"]
+        self.assertEqual(ce["status"], "UNKNOWN")
+
+    # 8. multiple candidates both match the historical test reference -> AMBIGUOUS (F)
+    def test_08_multi_candidate_historical_ref_ambiguous(self):
+        p = self.mk("d5f"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql", "module/seed.sql")
+        a = p.scan()["art"]
+        amb = a["deletion_disambiguation"]["ambiguous"]
+        self.assertEqual(len(amb), 1)
+        self.assertEqual(set(amb[0]["candidates"]), {"seed.sql", "module/seed.sql"})
+        for ce in amb[0]["consumer_evidence"].values():
+            self.assertEqual(ce["status"], "VALID")
+        self.assertEqual(a["summary"]["deletion_ambiguous"], 1)
+        self.assertEqual(self._impact(a, "seed.sql")["consumers"], [])
+        self.assertEqual(self._impact(a, "module/seed.sql")["consumers"], [])
+
+    # 9. test modification AND asset deletion in the SAME commit -> parent content used
+    def test_09_test_modified_and_deleted_same_commit(self):
+        p = self.mk("d5sm")
+        p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("keep.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "keep.sql"); p.write_config(); self.git_init(p)
+        # one commit deletes seed.sql AND changes the test reference to seed.sql
+        self.jv(p, "seed.sql")
+        p.git("rm", "-q", "seed.sql"); p.git("add", "-A")
+        p.git("commit", "-q", "-m", "del seed + edit test")
+        a = p.scan()["art"]
+        # parent (pre-commit) test referenced keep.sql, NOT seed.sql -> NO_RELATION
+        self.assertEqual(self._impact(a, "seed.sql")["consumers"], [])
+        rr = self._rr_for(a, "seed.sql")
+        self.assertEqual(rr["status"], "NO_RELATION")
+        self.assertIs(rr["consumer_evidence"]["seed.sql"]["ref_present"], False)
+        self.assertTrue(rr["evidence"]["seed.sql"]["basis"].endswith("^"))
+
+    # 10. historical reference extraction unreliable -> UNKNOWN (E)
+    def test_10_extraction_unreliable_unknown(self):
+        p = self.mk("d5eu"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql")
+        mf = [{"reference": "seed.sql", "test": "module/src/test/DemoTest.java",
+               "module_id": "module", "candidates": ["seed.sql"], "reference_line": 2}]
+        deleted = [("seed.sql", "staged")]
+        orig = ac.extract_references
+
+        def boom(text):
+            raise ValueError("simulated unreliable extraction")
+
+        ac.extract_references = boom
+        try:
+            d = ac.disambiguate_deletion_refs(mf, deleted, str(p.tmp))
+        finally:
+            ac.extract_references = orig
+        self.assertEqual(d["ref_results"][0]["status"], "UNKNOWN")
+        self.assertEqual(len(d["unknown"]), 1)
+        self.assertEqual(dict(d["attributed"]), {})
+        self.assertEqual(d["ref_results"][0]["consumer_evidence"]["seed.sql"]["status"],
+                         "UNKNOWN")
+
+    # ---- §6 Gate linkage (real subprocess + frozen gate) ---------------------
+    def test_g1_historical_consumer_recovered_review(self):
+        p = self.mk("d5g1"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del")
+        res = p.scan()
+        self.assertEqual(p.classify(res), "REVIEW")
+        self.assertIn("NEW missing (deleted)", res["stdout"][:5000])
+
+    def test_g2_post_deletion_test_not_attributed(self):
+        p = self.mk("d5g2"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del")
+        self.jv(p, "seed.sql")
+        res = p.scan(); a = res["art"]
+        self.assertEqual(self._impact(a, "seed.sql")["consumers"], [])
+        self.assertEqual(p.classify(res), "REVIEW")        # asset still missing
+        self.assertNotIn("NEW missing (deleted)", res["stdout"][:5000])
+        self.assertIn("NEW missing", res["stdout"][:5000])
+
+    def test_g3_post_deletion_reference_not_attributed(self):
+        p = self.mk("d5g3")
+        p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("keep.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "keep.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del")
+        self.jv(p, "seed.sql")
+        res = p.scan()
+        self.assertEqual(self._impact(res["art"], "seed.sql")["consumers"], [])
+        self.assertEqual(p.classify(res), "REVIEW")
+        self.assertNotIn("NEW missing (deleted)", res["stdout"][:5000])
+
+    def test_g4_unknown_not_pass(self):
+        p = self.mk("d5g4"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql")
+        # force the historical TEST blob read to fail via a real subprocess scan:
+        # corrupt the test blob object in HEAD so `git show HEAD:<test>` fails.
+        blob = p.git("rev-parse", "HEAD:module/src/test/DemoTest.java").stdout.strip()
+        obj = p.tmp / ".git" / "objects" / blob[:2] / blob[2:]
+        if obj.is_file():
+            obj.unlink()
+        res = p.scan()
+        self.assertEqual(p.classify(res), "REVIEW")        # not a silent PASS
+        self.assertIn("UNKNOWN", res["stdout"][:5000])
+
+    def test_g5_ambiguous_not_pass(self):
+        p = self.mk("d5g5"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql", "module/seed.sql")
+        res = p.scan()
+        self.assertEqual(p.classify(res), "REVIEW")
+        self.assertIn("AMBIGUOUS", res["stdout"][:5000])
+        self.assertIn("MISSING", res["stdout"][:5000])
+
+    def test_g6_summary_finding_consistency_and_evidence(self):
+        p = self.mk("d5g6"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del")
+        self.jv(p, "seed.sql")
+        a = p.scan()["art"]; s = a["summary"]
+        self.assertEqual(s["missing_fixtures"], len(a["missing_fixtures"]))
+        self.assertEqual(s["deletion_impacts"], len(a["deletion_impacts"]))
+        self.assertEqual(s["deletion_ambiguous"], len(a["deletion_disambiguation"]["ambiguous"]))
+        self.assertEqual(s["deletion_unknown"], len(a["deletion_disambiguation"]["unknown"]))
+        rr = self._rr_for(a, "seed.sql")
+        self.assertIn("consumer_evidence", rr)
+        self.assertIs(rr["consumer_evidence"]["seed.sql"]["test_existed"], False)
+
+
 if __name__ == "__main__":
     unittest.main()
