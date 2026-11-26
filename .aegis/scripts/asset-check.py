@@ -43,7 +43,7 @@ AEGIS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(AEGIS_DIR))
 from core.loader import load_config            # noqa: E402
 
-VERSION = "1.1.0-p2d1"
+VERSION = "1.1.0-p2d2"
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
 ARTIFACT_RELPATH = ".aegis/assessments/architecture/phase3-asset-gate.json"
 LEGACY_ARTIFACT_RELPATH = ".aegis/assessments/architecture/p3a-scan.json"
@@ -112,8 +112,12 @@ def _norm_table(name):
 
 
 def _path_match(a, b):
-    """Full-path equality or directory-boundary suffix; never bare basename."""
-    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+    """F-45: exact full project-relative path equality only.
+
+    Suffix / basename inference is forbidden — sql/a/data.sql and
+    other/sql/a/data.sql are distinct files, never conflated.
+    """
+    return bool(a) and bool(b) and a == b
 
 
 # ---- discovery -------------------------------------------------------------
@@ -223,19 +227,83 @@ def _sql_statements(text):
 
 
 def discover_assets(project_root):
-    """Walk the configured project root for asset files; dedup by realpath."""
-    assets = {}
+    """F-44: walk the project root for asset files with symlink boundary control.
+
+    Returns (assets, out_of_scope). External / dangling / looping symlinks never
+    enter the assets set (their content is never read, so external DDL cannot
+    pollute table ownership); each is reported as an OUT_OF_SCOPE finding.
+    Internal symlinks resolve to their canonical real project-relative key and
+    are deduplicated. Directory symlinks are traversed only when internal and
+    non-looping. No false PASS: callers surface out_of_scope as findings.
+    """
     root = Path(project_root).resolve()
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDE_DIRS)
+    assets = {}
+    out_of_scope = []
+    visited_dirs = set()
+
+    def link_rel(p):
+        try:
+            return str(Path(p).relative_to(root)).replace(os.sep, "/")
+        except ValueError:
+            return Path(p).as_posix()
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        dp_real = str(Path(dirpath).resolve())
+        if dp_real in visited_dirs:        # symlink loop back into a walked dir
+            dirnames[:] = []
+            continue
+        visited_dirs.add(dp_real)
+        keep = []
+        for d in sorted(dirnames):
+            if d in EXCLUDE_DIRS:
+                continue
+            full = Path(dirpath) / d
+            if full.is_symlink():
+                try:
+                    real = full.resolve()
+                except (OSError, RuntimeError):
+                    out_of_scope.append({"path": link_rel(full), "kind": "directory",
+                                         "reason": "symlink_loop"})
+                    continue
+                if not full.exists():
+                    out_of_scope.append({"path": link_rel(full), "kind": "directory",
+                                         "reason": "dangling_symlink"})
+                    continue
+                if not _within_root(full, root):
+                    out_of_scope.append({"path": link_rel(full), "kind": "directory",
+                                         "reason": "external_symlink", "target": str(real)})
+                    continue
+                if str(real) == dp_real or dp_real.startswith(str(real) + os.sep):
+                    out_of_scope.append({"path": link_rel(full), "kind": "directory",
+                                         "reason": "symlink_loop"})   # ancestor cycle
+                    continue
+                if str(real) in visited_dirs:
+                    continue   # cross-link to an already-walked dir: dedup, not a loop
+            keep.append(d)
+        dirnames[:] = keep
         for fn in sorted(filenames):
             ext = os.path.splitext(fn)[1].lower()
             if ext not in ASSET_EXTS:
                 continue
             ap = Path(dirpath) / fn
+            if ap.is_symlink():
+                try:
+                    real = ap.resolve()
+                except (OSError, RuntimeError):
+                    out_of_scope.append({"path": link_rel(ap), "kind": "file",
+                                         "reason": "symlink_loop"})
+                    continue
+                if not ap.exists():
+                    out_of_scope.append({"path": link_rel(ap), "kind": "file",
+                                         "reason": "dangling_symlink"})
+                    continue
+                if not _within_root(ap, root):
+                    out_of_scope.append({"path": link_rel(ap), "kind": "file",
+                                         "reason": "external_symlink", "target": str(real)})
+                    continue
             rp = _rel(ap, root)
-            assets.setdefault(rp, str(ap.resolve()))
-    return assets
+            assets.setdefault(rp, str(ap.resolve()))   # dedup by canonical real key
+    return assets, out_of_scope
 
 
 def discover_tests(cfg, project_root):
@@ -335,30 +403,33 @@ def _resolve_literal(ref, test, assets, project_root):
         if _within_root(assets[r], root):
             return "RESOLVED", r, [r]
         return "OUT_OF_BOUNDS", None, [str(Path(assets[r]).resolve())]
-    # base/ref existence (relative to project root, test dir); '..' preserved
-    bases = [root, Path(test["abspath"]).parent]
+    # F-45: resolve against candidate bases by REAL filesystem path, normalized
+    # to a canonical project-relative key. No suffix / basename guessing; legal
+    # internal '../' is collapsed by _rel; symlinks resolve to their real key.
+    test_dir = Path(test["abspath"]).parent
+    bases = [root, test_dir]
+    mod = test.get("module_path")
+    if mod:
+        bases.append(root / mod)
+    candidates = set()
     outside = []
-    for cand in bases:
-        fp = cand / ref
-        if fp.is_file():
-            if _within_root(fp, root):
-                rp = _rel(fp, root)
-                return "RESOLVED", rp, [rp]
-            outside.append(str(fp.resolve()))
+    for b in bases:
+        fp = b / r
+        try:
+            if fp.is_file():
+                if _within_root(fp, root):
+                    candidates.add(_rel(fp, root))
+                else:
+                    outside.append(str(fp.resolve()))
+        except (OSError, RuntimeError):
+            continue
     if outside:
         return "OUT_OF_BOUNDS", None, sorted(set(outside))
-    # directory-boundary suffix match against discovered assets (within root only)
-    matches = sorted(a for a in assets
-                     if (a == r or a.endswith("/" + r)) and _within_root(assets[a], root))
-    if len(matches) == 1:
-        return "RESOLVED", matches[0], matches
-    if len(matches) > 1:
-        # disambiguate by the referencing test's module path context
-        mod_ctx = [a for a in matches if a.startswith(test.get("module_path", "") + "/")] \
-            if test.get("module_path") else []
-        if len(mod_ctx) == 1:
-            return "RESOLVED", mod_ctx[0], matches
-        return "AMBIGUOUS", None, matches
+    if len(candidates) == 1:
+        rp = next(iter(candidates))
+        return "RESOLVED", rp, [rp]
+    if len(candidates) > 1:
+        return "AMBIGUOUS", None, sorted(candidates)
     return "MISSING", None, []
 
 
@@ -548,18 +619,65 @@ def git_deletions(project_root):
     return sorted(deleted.items()), available
 
 
-def _git_show_file(project_root, relpath):
-    """F-43: historical content of a deleted file (HEAD, then index). None if absent."""
+def _find_delete_commit(root, relpath):
+    """F-46: most recent commit that deleted relpath (argv only, no shell)."""
+    try:
+        res = subprocess.run(["git", "log", "--diff-filter=D", "--format=%H",
+                              "-n", "1", "--", relpath], cwd=root,
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip().splitlines()[0]
+    return None
+
+
+def _git_show_file(project_root, relpath, source=None):
+    """F-46: recover historical content of a deleted file WITH provenance.
+
+    staged   -> HEAD still holds the file -> read HEAD:relpath
+    unstaged -> index still holds the file -> read :relpath
+    committed-> locate the deleting commit, read its PARENT (<commit>^:relpath)
+
+    Returns (content_or_None, provenance). Content is only read/parsed as text,
+    never executed. Paths go through subprocess argv (no shell interpolation).
+    A None result carries an explicit reason — callers must mark UNKNOWN, never
+    silently default tables to [].
+    """
     root = str(Path(project_root).resolve())
-    for spec in (f"HEAD:{relpath}", f":{relpath}"):
+    prov = {"source": source, "recovered_from": None, "delete_commit": None}
+
+    def show(spec):
         try:
             res = subprocess.run(["git", "show", spec], cwd=root,
                                  capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.SubprocessError):
-            continue
-        if res.returncode == 0 and res.stdout:
-            return res.stdout
-    return None
+            return None
+        return res.stdout if res.returncode == 0 and res.stdout else None
+
+    if source == "staged":
+        order = [(f"HEAD:{relpath}", "HEAD")]
+    elif source == "unstaged":
+        order = [(f":{relpath}", "index")]
+    elif source == "committed":
+        commit = _find_delete_commit(root, relpath)
+        prov["delete_commit"] = commit
+        order = ([(f"{commit}^:{relpath}", f"{commit}^")] if commit else [])
+        order += [(f"HEAD:{relpath}", "HEAD"), (f":{relpath}", "index")]
+    else:
+        commit = _find_delete_commit(root, relpath)
+        prov["delete_commit"] = commit
+        order = [(f"HEAD:{relpath}", "HEAD"), (f":{relpath}", "index")]
+        if commit:
+            order.append((f"{commit}^:{relpath}", f"{commit}^"))
+    for spec, label in order:
+        content = show(spec)
+        if content is not None:
+            prov["recovered_from"] = label
+            return content, prov
+    prov["reason"] = ("historical content not recoverable from HEAD/index/"
+                      "deleting-commit parent")
+    return None, prov
 
 
 def build_deletion_impacts(deleted, reverse_index, missing_fixtures, ownership,
@@ -583,14 +701,32 @@ def build_deletion_impacts(deleted, reverse_index, missing_fixtures, ownership,
         consumers = sorted(consumers)
         tables = sorted(t for t, e in ownership.items()
                         if any(_path_match(f, dpath) for f in e["files"]))
-        if not tables and os.path.splitext(dpath)[1].lower() in (".sql", ".ddl"):
-            hist = _git_show_file(project_root, dpath)
-            if hist:
+        is_sql = os.path.splitext(dpath)[1].lower() in (".sql", ".ddl")
+        provenance = {"source": source, "recovered_from": "ownership" if tables else None,
+                      "delete_commit": None}
+        recovery_reason = None
+        if tables:
+            tables_status = "RECOVERED"
+        elif not is_sql:
+            tables_status = "NOT_APPLICABLE"
+        else:
+            # F-46: recover historical DDL text (never execute it); on failure
+            # mark UNKNOWN with a reason — never silently default tables to [].
+            hist, prov = _git_show_file(project_root, dpath, source)
+            provenance = prov
+            if hist is not None:
                 tables = _tables_from_content(hist)
+                tables_status = "RECOVERED"
+            else:
+                tables_status = "UNKNOWN"
+                recovery_reason = prov.get("reason", "historical content not recoverable")
         is_asset = os.path.splitext(dpath)[1].lower() in ASSET_EXTS
         impact = {"deleted_path": dpath, "source": source,
                   "consumers": consumers, "consumer_count": len(consumers),
-                  "tables": tables, "is_asset": is_asset}
+                  "tables": tables, "tables_status": tables_status,
+                  "provenance": provenance, "is_asset": is_asset}
+        if recovery_reason:
+            impact["recovery_reason"] = recovery_reason
         impacts.append(impact)
         if consumers:
             broken.append({"reference": dpath, "test": consumers[0],
@@ -612,6 +748,7 @@ def _report(status, project_root, **kw):
         "dialect_check_status": "SKIPPED", "ambiguous_references": [],
         "out_of_bounds": [], "reverse_index": {}, "wildcard_consumers": [],
         "seed_uniqueness_issues": [], "ddl_idempotency_issues": [],
+        "out_of_scope": [],
     }
     base.update(kw)
     return base
@@ -634,7 +771,7 @@ def scan_project(config_path):
                        reasons=["asset checker disabled by checker_settings.asset.enabled"])
 
     try:
-        assets = discover_assets(project_root)
+        assets, out_of_scope = discover_assets(project_root)
         tests, gaps, missing_roots = discover_tests(cfg, project_root)
         refs = build_references(tests, assets, cfg, project_root)
         ownership, contents, sql_assets = build_ddl_ownership(assets, cfg)
@@ -664,6 +801,12 @@ def scan_project(config_path):
         reasons.append(f"unknown table owner: {t}")
     if not git_ok:
         reasons.append("git unavailable; deletion impact UNKNOWN")
+    unknown_deletions = [i for i in impacts if i.get("tables_status") == "UNKNOWN"]
+    for i in unknown_deletions:
+        reasons.append(f"deletion history UNKNOWN: {i['deleted_path']} "
+                       f"({i.get('recovery_reason', 'not recoverable')})")
+    for o in out_of_scope:
+        reasons.append(f"asset out of scope: {o['path']} ({o['reason']})")
 
     scanned_modules = sorted({t["module_id"] for t in tests} |
                              {m.module_id for m in cfg.modules if m.test_roots})
@@ -676,6 +819,8 @@ def scan_project(config_path):
         "unsupported_languages": len(gaps), "unknown_owner_tables": len(unknown_tables),
         "ambiguous_references": len(refs["ambiguous_references"]),
         "out_of_bounds_refs": len(refs["out_of_bounds"]),
+        "out_of_scope_assets": len(out_of_scope),
+        "deletion_history_unknown": len(unknown_deletions),
         "coverage_complete": coverage_complete, "dialect_check_status": "SKIPPED",
         "git_deletion_source_available": git_ok,
     }
@@ -687,6 +832,7 @@ def scan_project(config_path):
         ddl_issues=ddl_issues, unsupported_details=gaps, reasons=reasons,
         ambiguous_references=refs["ambiguous_references"],
         out_of_bounds=refs["out_of_bounds"],
+        out_of_scope=out_of_scope,
         reverse_index=refs["reverse_index"], wildcard_consumers=refs["wildcard_consumers"],
         seed_uniqueness_issues=seed_issues, ddl_idempotency_issues=ddl_issues,
         missing_test_roots=missing_roots, references=refs["references"],
@@ -696,7 +842,8 @@ def scan_project(config_path):
         return _report(STATUS_BLOCKED, project_root, **kw)
     has_findings = bool(missing or impacts or seed_issues or ddl_issues or gaps
                         or missing_roots or refs["ambiguous_references"]
-                        or refs["out_of_bounds"] or unknown_tables)
+                        or refs["out_of_bounds"] or unknown_tables
+                        or out_of_scope or unknown_deletions)
     status = STATUS_FINDINGS if has_findings else STATUS_PASS
     return _report(status, project_root, **kw)
 
@@ -741,6 +888,11 @@ def _marker_lines(report):
     for ob in report.get("out_of_bounds", []):
         lines.append(f"MISSING path boundary (out-of-bounds): {ob['reference']} "
                      f"referenced by {ob['test']} -> {ob.get('targets')}")
+    for o in report.get("out_of_scope", []):
+        lines.append(f"MISSING asset boundary (out-of-scope): {o['path']} ({o['reason']})")
+    for i in report.get("deletion_impacts", []):
+        if i.get("tables_status") == "UNKNOWN":
+            lines.append(f"MISSING deletion history (UNKNOWN): {i['deleted_path']}")
     for si in report.get("seed_uniqueness_issues", []):
         if si.get("dialect_check") == "UNKNOWN":
             lines.append(f"MISSING reliable SQL analysis (UNKNOWN): {si['file']}")

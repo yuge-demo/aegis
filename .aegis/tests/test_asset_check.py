@@ -19,6 +19,8 @@ production-purity guarantee (no self-fabricated MISSING).
 import importlib.util
 import json
 import os
+import atexit
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,20 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "scripts" / "asset-check.py"
+
+# §6 unified cleanup: every Project fixture registers its own temp dir here;
+# all are removed at interpreter exit. Only dirs THIS suite creates are tracked
+# (never another session's hermes-verify residue). New tests may also bind a
+# Project to a TestCase via addCleanup(p.cleanup) for per-test determinism.
+_PROJECT_TMP_DIRS = []
+
+
+def _cleanup_project_tmp_dirs():
+    for d in _PROJECT_TMP_DIRS:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_project_tmp_dirs)
 
 _spec = importlib.util.spec_from_file_location("asset_check_under_test", SCRIPT)
 ac = importlib.util.module_from_spec(_spec)
@@ -63,6 +79,11 @@ class Project:
         self.tmp = Path(tempfile.mkdtemp(prefix="p2d_" + pid + "_"))
         self.pid = pid
         self.modules = []
+        _PROJECT_TMP_DIRS.append(str(self.tmp))   # §6 unified atexit cleanup
+
+    def cleanup(self):
+        """Remove this fixture's own temp dir (for unittest addCleanup)."""
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def put(self, rel, content):
         f = self.tmp / rel
@@ -173,9 +194,12 @@ class TestJavaMyBatis(unittest.TestCase):
         ri = res["art"]["reverse_index"]
         self.assertIn("sql/a/seed.sql", ri)
         self.assertIn("sql/b/seed.sql", ri)
-        # bare basename must NOT silently resolve to one dir -> flagged ambiguous
-        self.assertTrue(res["art"]["ambiguous_references"])
-        self.assertEqual(res["art"]["summary"]["ambiguous_references"], 1)
+        # F-45: bare basename must NOT resolve (suffix/basename guessing removed);
+        # it is flagged MISSING rather than silently picked or suffix-ambiguous.
+        self.assertNotIn("seed.sql", ri)
+        bare_missing = [m for m in res["art"]["missing_fixtures"]
+                        if m["reference"] == "seed.sql"]
+        self.assertTrue(bare_missing)
 
     def test_05_wildcard_reference(self):
         p = self.make()
@@ -817,6 +841,304 @@ class TestP2D1Integrity(unittest.TestCase):
         self.assertEqual(leg["execution_status"], art["execution_status"])
         self.assertEqual(leg["seed_uniqueness_issues"], art["seed_uniqueness_issues"])
         self.assertEqual(leg["missing_fixtures"], art["missing_fixtures"])
+
+
+class TestP2D2Discovery(unittest.TestCase):
+    """P2-D.2: F-44 discovery boundary, F-45 exact consumer match, F-46 deletion provenance.
+
+    Every fixture is bound to addCleanup; Git scenarios use independent temp repos;
+    no test touches a real business database.
+    """
+
+    def mk(self, pid, owned=("t",)):
+        p = Project(pid)
+        self.addCleanup(p.cleanup)
+        p.add_module("system", "ruoyi-system", kind="java",
+                     test_roots=("src/test/java",), owned_tables=owned)
+        return p
+
+    def jv(self, p, ref, n="DemoTest"):
+        p.put(f"ruoyi-system/src/test/java/{n}.java", java_test(f'  String f = "{ref}";', n))
+
+    def extdir(self):
+        d = Path(tempfile.mkdtemp(prefix="p2d2_ext_"))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        return d
+
+    def git_init(self, p):
+        p.git("init", "-q"); p.git("config", "user.email", "t@t.local")
+        p.git("config", "user.name", "tester"); p.git("add", "-A")
+        p.git("commit", "-q", "-m", "init")
+
+    def symlink(self, target, link):
+        link = Path(link)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        os.symlink(str(target), str(link))
+
+    # ---------------- F-44: asset discovery boundary ----------------
+    def test_f44_external_file_symlink(self):
+        ext = self.extdir()
+        (ext / "evil.sql").write_text("CREATE TABLE t_ext (id INT);\n")
+        p = self.mk("f44ef", owned=("t_ext",))
+        self.symlink(ext / "evil.sql", p.tmp / "sql" / "ext.sql")
+        self.jv(p, "sql/ext.sql")
+        a = p.scan()["art"]
+        self.assertTrue(any(o["reason"] == "external_symlink" and o["kind"] == "file"
+                            for o in a["out_of_scope"]))
+        self.assertNotIn("t_ext", a["ddl_ownership"])
+        self.assertNotEqual(a["execution_status"], "PASS")
+
+    def test_f44_external_dir_symlink(self):
+        ext = self.extdir()
+        (ext / "sub.sql").write_text("CREATE TABLE t_dir_ext (id INT);\n")
+        p = self.mk("f44ed", owned=("t_dir_ext",))
+        p.put("sql/ok.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.symlink(ext, p.tmp / "sql" / "extdir")
+        self.jv(p, "sql/ok.sql")
+        a = p.scan()["art"]
+        self.assertTrue(any(o["reason"] == "external_symlink" and o["kind"] == "directory"
+                            for o in a["out_of_scope"]))
+        self.assertNotIn("t_dir_ext", a["ddl_ownership"])
+        self.assertNotEqual(a["execution_status"], "PASS")
+
+    def test_f44_internal_file_symlink(self):
+        p = self.mk("f44if")
+        p.put("sql/real.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\nINSERT IGNORE INTO t VALUES (1);\n")
+        self.symlink(p.tmp / "sql" / "real.sql", p.tmp / "sql" / "link.sql")
+        self.jv(p, "sql/link.sql")
+        a = p.scan()["art"]
+        self.assertEqual(a["out_of_scope"], [])
+        self.assertEqual(a["execution_status"], "PASS")
+        self.assertTrue(a["reverse_index"])
+
+    def test_f44_internal_dir_symlink(self):
+        p = self.mk("f44id")
+        p.put("realdir/real.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\nINSERT IGNORE INTO t VALUES (1);\n")
+        self.symlink(p.tmp / "realdir", p.tmp / "sql" / "linkdir")
+        self.jv(p, "realdir/real.sql")
+        a = p.scan()["art"]
+        self.assertEqual(a["out_of_scope"], [])
+        self.assertGreaterEqual(a["assets_scanned"], 1)
+        self.assertEqual(a["execution_status"], "PASS")
+
+    def test_f44_symlink_loop(self):
+        p = self.mk("f44loop")
+        p.put("sql/ok.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        (p.tmp / "sql").mkdir(parents=True, exist_ok=True)
+        self.symlink(p.tmp / "sql", p.tmp / "sql" / "loop")
+        self.jv(p, "sql/ok.sql")
+        a = p.scan()["art"]
+        self.assertTrue(any(o["reason"] == "symlink_loop" for o in a["out_of_scope"]))
+        self.assertNotEqual(a["execution_status"], "PASS")
+
+    def test_f44_dangling_symlink(self):
+        p = self.mk("f44dang")
+        p.put("sql/ok.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.symlink(p.tmp / "sql" / "nope.sql", p.tmp / "sql" / "dangling.sql")
+        self.jv(p, "sql/ok.sql")
+        a = p.scan()["art"]
+        self.assertTrue(any(o["reason"] == "dangling_symlink" for o in a["out_of_scope"]))
+        self.assertNotEqual(a["execution_status"], "PASS")
+
+    def test_f44_external_ddl_not_owned(self):
+        ext = self.extdir()
+        (ext / "evil.sql").write_text("CREATE TABLE t_ext_owned (id INT);\n")
+        p = self.mk("f44own", owned=("t",))
+        p.put("sql/ok.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.symlink(ext / "evil.sql", p.tmp / "sql" / "ext.sql")
+        self.jv(p, "sql/ok.sql")
+        a = p.scan()["art"]
+        self.assertNotIn("t_ext_owned", a["ddl_ownership"])
+        self.assertEqual(a["summary"]["unknown_owner_tables"], 0)
+
+    # ---------------- F-45: exact consumer path matching ----------------
+    def test_f45_nested_same_suffix_distinct(self):
+        p = self.mk("f45nest")
+        p.put("sql/a/data.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        p.put("other/sql/a/data.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.jv(p, "sql/a/data.sql")
+        a = p.scan()["art"]
+        self.assertIn("sql/a/data.sql", a["reverse_index"])
+        self.assertNotIn("other/sql/a/data.sql", a["reverse_index"])
+        self.assertEqual(a["ambiguous_references"], [])
+
+    def test_f45_same_name_different_dirs(self):
+        p = self.mk("f45same")
+        p.put("sql/a/seed.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        p.put("sql/b/seed.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.jv(p, "sql/a/seed.sql", "A")
+        self.jv(p, "sql/b/seed.sql", "B")
+        a = p.scan()["art"]
+        self.assertEqual(a["reverse_index"]["sql/a/seed.sql"], ["ruoyi-system/src/test/java/A.java"])
+        self.assertEqual(a["reverse_index"]["sql/b/seed.sql"], ["ruoyi-system/src/test/java/B.java"])
+
+    def test_f45_legal_internal_dotdot(self):
+        p = self.mk("f45dd")
+        p.put("ruoyi-system/src/test/resources/sql/x.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        p.put("ruoyi-system/src/test/java/DdTest.java",
+              java_test('  String f = "../resources/sql/x.sql";', "DdTest"))
+        a = p.scan()["art"]
+        self.assertIn("ruoyi-system/src/test/resources/sql/x.sql", a["reverse_index"])
+        self.assertEqual(a["execution_status"], "PASS")
+
+    def test_f45_test_dir_relative(self):
+        p = self.mk("f45td")
+        p.put("ruoyi-system/src/test/java/data/local.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        p.put("ruoyi-system/src/test/java/TdTest.java",
+              java_test('  String f = "data/local.sql";', "TdTest"))
+        a = p.scan()["art"]
+        self.assertIn("ruoyi-system/src/test/java/data/local.sql", a["reverse_index"])
+
+    def test_f45_project_root_relative(self):
+        p = self.mk("f45root")
+        p.put("sql/root.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.jv(p, "sql/root.sql")
+        a = p.scan()["art"]
+        self.assertIn("sql/root.sql", a["reverse_index"])
+        self.assertEqual(a["execution_status"], "PASS")
+
+    def test_f45_internal_symlink_reference(self):
+        p = self.mk("f45sym")
+        p.put("sql/real.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\nINSERT IGNORE INTO t VALUES (1);\n")
+        self.symlink(p.tmp / "sql" / "real.sql", p.tmp / "sql" / "link.sql")
+        self.jv(p, "sql/link.sql")
+        a = p.scan()["art"]
+        self.assertIn("sql/real.sql", a["reverse_index"])
+        self.assertEqual(a["execution_status"], "PASS")
+
+    def test_f45_ambiguous_path(self):
+        p = self.mk("f45amb")
+        p.put("ruoyi-system/src/test/java/sql/x.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        p.put("ruoyi-system/sql/x.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.jv(p, "sql/x.sql")
+        r = p.scan(); a = r["art"]
+        self.assertTrue(a["ambiguous_references"])
+        self.assertNotEqual(p.classify(r), "PASS")
+
+    def test_f45_nonexistent_missing(self):
+        p = self.mk("f45miss")
+        self.jv(p, "sql/absent.sql")
+        a = p.scan()["art"]
+        self.assertTrue(any(m["reference"] == "sql/absent.sql" for m in a["missing_fixtures"]))
+        self.assertEqual(a["reverse_index"], {})
+
+    def test_f45_dot_normalization(self):
+        p = self.mk("f45dot")
+        p.put("sql/n.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.jv(p, "./sql/n.sql")
+        a = p.scan()["art"]
+        self.assertIn("sql/n.sql", a["reverse_index"])
+
+    # ---------------- F-46: Git deletion provenance ----------------
+    def test_f46_staged_deletion(self):
+        p = self.mk("f46st", owned=("t_s",))
+        p.put("sql/schema.sql", "CREATE TABLE t_s (id INT);\n")
+        self.jv(p, "sql/schema.sql")
+        self.git_init(p)
+        p.git("rm", "-q", "sql/schema.sql")
+        a = p.scan()["art"]
+        hit = [i for i in a["deletion_impacts"] if i["deleted_path"] == "sql/schema.sql"][0]
+        self.assertEqual(hit["source"], "staged")
+        self.assertEqual(hit["tables_status"], "RECOVERED")
+        self.assertIn("t_s", hit["tables"])
+        self.assertEqual(hit["provenance"]["recovered_from"], "HEAD")
+        self.assertTrue(hit["consumers"])
+
+    def test_f46_unstaged_deletion(self):
+        p = self.mk("f46un", owned=("t_u",))
+        p.put("sql/schema.sql", "CREATE TABLE t_u (id INT);\n")
+        self.jv(p, "sql/schema.sql")
+        self.git_init(p)
+        (p.tmp / "sql" / "schema.sql").unlink()
+        a = p.scan()["art"]
+        hit = [i for i in a["deletion_impacts"] if i["deleted_path"] == "sql/schema.sql"][0]
+        self.assertEqual(hit["source"], "unstaged")
+        self.assertEqual(hit["tables_status"], "RECOVERED")
+        self.assertIn("t_u", hit["tables"])
+        self.assertEqual(hit["provenance"]["recovered_from"], "index")
+
+    def test_f46_committed_deletion(self):
+        p = self.mk("f46co", owned=("t_hist",))
+        p.put("sql/schema.sql", "CREATE TABLE t_hist (id INT);\n")
+        self.jv(p, "sql/schema.sql")
+        self.git_init(p)
+        p.git("rm", "-q", "sql/schema.sql"); p.git("commit", "-q", "-m", "delete")
+        a = p.scan()["art"]
+        hit = [i for i in a["deletion_impacts"] if i["deleted_path"] == "sql/schema.sql"][0]
+        self.assertEqual(hit["source"], "committed")
+        self.assertEqual(hit["tables_status"], "RECOVERED")
+        self.assertIn("t_hist", hit["tables"])
+        self.assertTrue(hit["provenance"]["delete_commit"])
+
+    def test_f46_history_table_name_recovery(self):
+        p = self.mk("f46name", owned=("t_named",))
+        p.put("sql/ddl.sql", "CREATE TABLE t_named (id INT);\n")
+        self.jv(p, "sql/ddl.sql")
+        self.git_init(p)
+        p.git("rm", "-q", "sql/ddl.sql"); p.git("commit", "-q", "-m", "del")
+        a = p.scan()["art"]
+        hit = [i for i in a["deletion_impacts"] if i["deleted_path"] == "sql/ddl.sql"][0]
+        self.assertEqual(hit["tables"], ["t_named"])
+        self.assertEqual(hit["tables_status"], "RECOVERED")
+
+    def test_f46_multi_table_recovery(self):
+        p = self.mk("f46multi", owned=("t1", "t2"))
+        p.put("sql/multi.sql", "CREATE TABLE t1 (id INT);\nCREATE TABLE t2 (id INT);\n")
+        self.jv(p, "sql/multi.sql")
+        self.git_init(p)
+        p.git("rm", "-q", "sql/multi.sql"); p.git("commit", "-q", "-m", "del")
+        a = p.scan()["art"]
+        hit = [i for i in a["deletion_impacts"] if i["deleted_path"] == "sql/multi.sql"][0]
+        self.assertEqual(hit["tables"], ["t1", "t2"])
+        self.assertEqual(hit["tables_status"], "RECOVERED")
+
+    def test_f46_history_not_exist_unknown(self):
+        p = self.mk("f46unk")
+        p.put("sql/ok.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.jv(p, "sql/ok.sql")
+        self.git_init(p)
+        content, prov = ac._git_show_file(str(p.tmp), "sql/never.sql", "committed")
+        self.assertIsNone(content)
+        self.assertIn("reason", prov)
+        impacts, _ = ac.build_deletion_impacts(
+            [("sql/never.sql", "committed")], {}, [], {}, {}, str(p.tmp))
+        hit = impacts[0]
+        self.assertEqual(hit["tables_status"], "UNKNOWN")
+        self.assertTrue(hit.get("recovery_reason"))
+
+    def test_f46_delete_commit_parent_identified(self):
+        p = self.mk("f46parent", owned=("t_p",))
+        p.put("sql/p.sql", "CREATE TABLE t_p (id INT);\n")
+        self.jv(p, "sql/p.sql")
+        self.git_init(p)
+        p.git("rm", "-q", "sql/p.sql"); p.git("commit", "-q", "-m", "del")
+        del_commit = p.git("rev-parse", "HEAD").stdout.strip()
+        a = p.scan()["art"]
+        hit = [i for i in a["deletion_impacts"] if i["deleted_path"] == "sql/p.sql"][0]
+        self.assertEqual(hit["provenance"]["delete_commit"], del_commit)
+        self.assertEqual(hit["provenance"]["recovered_from"], f"{del_commit}^")
+        self.assertIn("t_p", hit["tables"])
+
+    def test_f46_unrecoverable_history_unknown_subprocess(self):
+        # Real subprocess: committed deletion detected via tree diff, but the
+        # parent's blob object is lost -> content unrecoverable -> UNKNOWN (not []).
+        p = self.mk("f46lost", owned=("t_g",))
+        p.put("sql/ghost.sql", "CREATE TABLE t_g (id INT);\n")
+        self.jv(p, "sql/ghost.sql")
+        p.write_config()
+        self.git_init(p)
+        p.git("rm", "-q", "sql/ghost.sql"); p.git("commit", "-q", "-m", "del")
+        blob = p.git("rev-parse", "HEAD^:sql/ghost.sql").stdout.strip()
+        obj = p.tmp / ".git" / "objects" / blob[:2] / blob[2:]
+        if obj.is_file():
+            obj.unlink()
+        a = p.scan()["art"]
+        hit = [i for i in a["deletion_impacts"] if i["deleted_path"] == "sql/ghost.sql"][0]
+        self.assertEqual(hit["tables_status"], "UNKNOWN")
+        self.assertTrue(hit.get("recovery_reason"))
+        self.assertEqual(a["summary"]["deletion_history_unknown"], 1)
 
 
 if __name__ == "__main__":
