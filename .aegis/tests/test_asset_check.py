@@ -1141,5 +1141,248 @@ class TestP2D2Discovery(unittest.TestCase):
         self.assertEqual(a["summary"]["deletion_history_unknown"], 1)
 
 
+class TestP2D3Accuracy(unittest.TestCase):
+    """P2-D.3: F-47 deletion relative-reference consumer recovery, F-48 precise
+    historical DDL parsing, F-49 path-candidate priority.
+
+    Git scenarios use independent temp repos; behavioural tests run the REAL
+    checker subprocess and assert the frozen gate contract; DDL-precision unit
+    tests call ac._tables_from_content directly. No real business database.
+    """
+
+    def mk(self, pid, owned=("t",)):
+        p = Project(pid)
+        self.addCleanup(p.cleanup)
+        p.add_module("system", "ruoyi-system", kind="java",
+                     test_roots=("src/test/java",), owned_tables=owned)
+        return p
+
+    def jv(self, p, ref, n="DemoTest"):
+        p.put(f"ruoyi-system/src/test/java/{n}.java", java_test(f'  String f = "{ref}";', n))
+
+    def git_init(self, p):
+        p.git("init", "-q"); p.git("config", "user.email", "t@t.local")
+        p.git("config", "user.name", "tester"); p.git("add", "-A")
+        p.git("commit", "-q", "-m", "init")
+
+    def ext_sibling(self, p, name, content="CREATE TABLE t_ext (id INT);\n"):
+        fp = p.tmp.parent / name
+        fp.write_text(content)
+        self.addCleanup(fp.unlink, missing_ok=True)
+        return fp
+
+    def _impact(self, a, dpath):
+        hits = [i for i in a["deletion_impacts"] if i["deleted_path"] == dpath]
+        self.assertEqual(len(hits), 1, f"expected one impact for {dpath}")
+        return hits[0]
+
+    # ---------------- F-47: deletion relative-reference consumer recovery ----------------
+    def test_f47_staged_delete_test_root_relative(self):
+        p = self.mk("f47st", owned=("t_seed",))
+        p.put("ruoyi-system/src/test/resources/sql/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "../resources/sql/seed.sql")
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "ruoyi-system/src/test/resources/sql/seed.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "ruoyi-system/src/test/resources/sql/seed.sql")
+        self.assertEqual(hit["source"], "staged")
+        self.assertEqual(hit["consumers"], ["ruoyi-system/src/test/java/DemoTest.java"])
+        self.assertEqual(hit["consumer_count"], 1)
+        self.assertEqual(hit["tables"], ["t_seed"])
+        self.assertEqual(a["execution_status"], "COMPLETED_WITH_FINDINGS")
+
+    def test_f47_unstaged_delete_test_root_relative(self):
+        p = self.mk("f47un", owned=("t_seed",))
+        p.put("ruoyi-system/src/test/resources/sql/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "../resources/sql/seed.sql")
+        p.write_config(); self.git_init(p)
+        (p.tmp / "ruoyi-system/src/test/resources/sql/seed.sql").unlink()
+        a = p.scan()["art"]
+        hit = self._impact(a, "ruoyi-system/src/test/resources/sql/seed.sql")
+        self.assertEqual(hit["source"], "unstaged")
+        self.assertEqual(hit["consumers"], ["ruoyi-system/src/test/java/DemoTest.java"])
+
+    def test_f47_committed_delete_test_root_relative(self):
+        p = self.mk("f47co", owned=("t_seed",))
+        p.put("ruoyi-system/src/test/resources/sql/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "../resources/sql/seed.sql")
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "ruoyi-system/src/test/resources/sql/seed.sql")
+        p.git("commit", "-q", "-m", "drop seed")
+        a = p.scan()["art"]
+        hit = self._impact(a, "ruoyi-system/src/test/resources/sql/seed.sql")
+        self.assertEqual(hit["source"], "committed")
+        self.assertEqual(hit["consumers"], ["ruoyi-system/src/test/java/DemoTest.java"])
+        self.assertEqual(hit["tables"], ["t_seed"])
+        self.assertEqual(hit["tables_status"], "RECOVERED")
+        self.assertEqual(hit["table_owners"], {"t_seed": ["system"]})
+
+    def test_f47_module_root_relative_delete(self):
+        p = self.mk("f47mr", owned=("t_seed",))
+        p.put("ruoyi-system/resources/sql/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "resources/sql/seed.sql")
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "ruoyi-system/resources/sql/seed.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "ruoyi-system/resources/sql/seed.sql")
+        self.assertEqual(hit["consumers"], ["ruoyi-system/src/test/java/DemoTest.java"])
+
+    def test_f47_project_root_relative_delete(self):
+        p = self.mk("f47pr", owned=("t_seed",))
+        p.put("sql/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "sql/seed.sql")
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "sql/seed.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "sql/seed.sql")
+        self.assertEqual(hit["consumers"], ["ruoyi-system/src/test/java/DemoTest.java"])
+
+    def test_f47_missing_entry_keeps_raw_test_module_candidates(self):
+        p = self.mk("f47ms")
+        self.jv(p, "sql/absent.sql")
+        a = p.scan()["art"]
+        m = [x for x in a["missing_fixtures"] if x["reference"] == "sql/absent.sql"][0]
+        self.assertEqual(m["test"], "ruoyi-system/src/test/java/DemoTest.java")
+        self.assertEqual(m["module_id"], "system")
+        self.assertEqual(m["status"], "MISSING")
+        self.assertIn("sql/absent.sql", m["candidates"])  # normalized project-relative key
+
+    def test_f47_same_name_different_dirs_not_confused(self):
+        p = self.mk("f47sn", owned=("t_a", "t_b"))
+        p.put("sql/a/data.sql", "CREATE TABLE t_a (id INT);\n")
+        p.put("sql/b/data.sql", "CREATE TABLE t_b (id INT);\n")
+        self.jv(p, "sql/a/data.sql")
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "sql/a/data.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "sql/a/data.sql")
+        self.assertEqual(hit["consumers"], ["ruoyi-system/src/test/java/DemoTest.java"])
+        self.assertEqual(hit["tables"], ["t_a"])
+        # the same-named file in another dir is untouched and owns its own table
+        self.assertIn("t_b", a["ddl_ownership"])
+        self.assertFalse(any(i["deleted_path"] == "sql/b/data.sql" for i in a["deletion_impacts"]))
+
+    def test_f47_multi_candidate_is_ambiguous_not_resolved(self):
+        p = self.mk("f47am")
+        p.put("ruoyi-system/src/test/java/sql/x.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        p.put("ruoyi-system/sql/x.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.jv(p, "sql/x.sql")
+        a = p.scan()["art"]
+        amb = [r for r in a["ambiguous_references"] if r["reference"] == "sql/x.sql"]
+        self.assertEqual(len(amb), 1)
+        self.assertEqual(len(amb[0]["candidates"]), 2)
+
+    # ---------------- F-48: precise historical DDL parsing ----------------
+    def test_f48_single_line_comment_ignored(self):
+        tables, status = ac._tables_from_content("-- CREATE TABLE fake (id INT);\nCREATE TABLE real_t (id INT);\n")
+        self.assertEqual(tables, ["real_t"]); self.assertEqual(status, "OK")
+
+    def test_f48_block_comment_ignored(self):
+        tables, status = ac._tables_from_content("/* CREATE TABLE fake (id INT); */\nCREATE TABLE real_t (id INT);\n")
+        self.assertEqual(tables, ["real_t"]); self.assertEqual(status, "OK")
+
+    def test_f48_string_literal_ignored(self):
+        tables, status = ac._tables_from_content("INSERT INTO real_t VALUES ('CREATE TABLE fake (id INT)');\n")
+        self.assertEqual(tables, []); self.assertEqual(status, "OK")  # empty set, NOT a failure
+
+    def test_f48_multiple_real_tables(self):
+        sql = ("CREATE TABLE a (id INT);\nCREATE TABLE b (id INT);\n"
+               "CREATE VIEW v AS SELECT 1;\nALTER TABLE a ADD c INT;\n")
+        tables, status = ac._tables_from_content(sql)
+        self.assertEqual(tables, ["a", "b", "v"]); self.assertEqual(status, "OK")
+
+    def test_f48_multiline_ddl(self):
+        sql = "CREATE TABLE\n  multi_line_t\n  (id INT,\n   name VARCHAR(20));\n"
+        tables, status = ac._tables_from_content(sql)
+        self.assertEqual(tables, ["multi_line_t"]); self.assertEqual(status, "OK")
+
+    def test_f48_quoted_identifier_supported(self):
+        tables, status = ac._tables_from_content('CREATE TABLE "quoted_t" (id INT);\nCREATE TABLE `back_t` (id INT);\n')
+        self.assertEqual(tables, ["back_t", "quoted_t"]); self.assertEqual(status, "OK")
+
+    def test_f48_unrecognizable_name_is_unknown(self):
+        tables, status = ac._tables_from_content("CREATE TABLE ${dyn} (id INT);\n")
+        self.assertEqual(tables, []); self.assertEqual(status, "UNKNOWN")
+
+    def test_f48_empty_set_vs_parse_failure(self):
+        # comment-only / no DDL -> reliable empty set (OK), distinct from failure
+        self.assertEqual(ac._tables_from_content("-- nothing here\n"), ([], "OK"))
+        self.assertEqual(ac._tables_from_content("SELECT 1;\n"), ([], "OK"))
+        # stored-procedure body / DELIMITER -> unreliable -> UNKNOWN
+        self.assertEqual(ac._tables_from_content("DELIMITER //\nCREATE PROCEDURE p() BEGIN END//\n")[1], "UNKNOWN")
+        self.assertEqual(ac._tables_from_content("CREATE TABLE ${x} (id INT);")[1], "UNKNOWN")
+
+    def test_f48_historical_recovery_links_ownership(self):
+        p = self.mk("f48ow", owned=("t_real",))
+        p.put("sql/h.sql",
+              "-- CREATE TABLE fake_comment (id INT);\n"
+              "/* CREATE TABLE fake_block (id INT); */\n"
+              "CREATE TABLE t_real (id INT);\n"
+              "INSERT INTO t_real VALUES ('CREATE TABLE fake_str');\n")
+        self.jv(p, "sql/h.sql")
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "sql/h.sql"); p.git("commit", "-q", "-m", "drop")
+        a = p.scan()["art"]
+        hit = self._impact(a, "sql/h.sql")
+        self.assertEqual(hit["tables"], ["t_real"])
+        self.assertEqual(hit["tables_status"], "RECOVERED")
+        self.assertEqual(hit["table_owners"], {"t_real": ["system"]})
+        self.assertEqual(hit["consumers"], ["ruoyi-system/src/test/java/DemoTest.java"])
+
+    def test_f48_historical_unparseable_is_unknown(self):
+        p = self.mk("f48uk", owned=("t_dyn",))
+        p.put("sql/d.sql", "CREATE TABLE ${dyn} (id INT);\n")
+        self.jv(p, "sql/d.sql")
+        p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "sql/d.sql"); p.git("commit", "-q", "-m", "drop")
+        a = p.scan()["art"]
+        hit = self._impact(a, "sql/d.sql")
+        self.assertEqual(hit["tables_status"], "UNKNOWN")
+        self.assertIn("recovery_reason", hit)
+        self.assertEqual(a["summary"]["deletion_history_unknown"], 1)
+        self.assertEqual(a["execution_status"], "COMPLETED_WITH_FINDINGS")
+
+    # ---------------- F-49: path-candidate priority ----------------
+    def test_f49_unique_internal_resolved(self):
+        p = self.mk("f49ui")
+        p.put("sql/only.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.jv(p, "sql/only.sql")
+        a = p.scan()["art"]
+        r = [x for x in a["references"] if x["reference"] == "sql/only.sql"][0]
+        self.assertEqual(r["status"], "RESOLVED")
+        self.assertEqual(r["resolved"], "sql/only.sql")
+        self.assertEqual(a["out_of_bounds"], [])
+
+    def test_f49_multiple_internal_ambiguous(self):
+        p = self.mk("f49mi")
+        p.put("ruoyi-system/src/test/java/sql/x.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        p.put("ruoyi-system/sql/x.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.jv(p, "sql/x.sql")
+        a = p.scan()["art"]
+        r = [x for x in a["references"] if x["reference"] == "sql/x.sql"][0]
+        self.assertEqual(r["status"], "AMBIGUOUS")
+        self.assertEqual(len(r["candidates"]), 2)
+
+    def test_f49_only_external_out_of_bounds(self):
+        p = self.mk("f49oe")
+        self.ext_sibling(p, "x49only.sql")          # root/../x49only.sql exists outside
+        self.jv(p, "../x49only.sql")                # no internal candidate exists
+        a = p.scan()["art"]
+        r = [x for x in a["references"] if x["reference"] == "../x49only.sql"][0]
+        self.assertEqual(r["status"], "OUT_OF_BOUNDS")
+        self.assertEqual(len(a["out_of_bounds"]), 1)
+
+    def test_f49_internal_and_external_internal_wins(self):
+        p = self.mk("f49ie")
+        p.put("ruoyi-system/src/test/x49both.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self.ext_sibling(p, "x49both.sql")          # external candidate also exists
+        self.jv(p, "../x49both.sql")                # test_dir base -> internal candidate
+        a = p.scan()["art"]
+        r = [x for x in a["references"] if x["reference"] == "../x49both.sql"][0]
+        self.assertEqual(r["status"], "RESOLVED")
+        self.assertEqual(r["resolved"], "ruoyi-system/src/test/x49both.sql")
+        self.assertEqual(a["out_of_bounds"], [])    # legal internal NOT judged out-of-bounds
+
+
 if __name__ == "__main__":
     unittest.main()

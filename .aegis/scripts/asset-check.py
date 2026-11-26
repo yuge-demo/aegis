@@ -80,7 +80,7 @@ SEED_GUARD_RE = re.compile(
     r"INSERT\s+OR\s+IGNORE|INSERT\s+OR\s+REPLACE|MERGE\s+INTO", re.IGNORECASE)
 INSERT_RE = re.compile(r"\bINSERT\s+INTO\b", re.IGNORECASE)
 CREATE_TABLE_RE = re.compile(
-    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([`\"]?[\w.]+[`\"]?)", re.IGNORECASE)
+    r"CREATE\s+(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([`\"]?[\w.]+[`\"]?)", re.IGNORECASE)
 CREATE_VIEW_RE = re.compile(
     r"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?([`\"]?[\w.]+[`\"]?)",
     re.IGNORECASE)
@@ -92,6 +92,11 @@ SP_GUARD_RE = re.compile(r"CREATE\s+PROCEDURE|DELIMITER|\bSIGNAL\b", re.IGNORECA
 # skeleton of EACH statement, never a file-level search or fixed char window.
 SEED_STMT_RE = re.compile(r"\bINSERT\b|\bREPLACE\s+INTO\b|\bMERGE\s+INTO\b", re.IGNORECASE)
 CREATE_TABLE_STMT_RE = re.compile(r"\bCREATE\s+(?:TEMPORARY\s+)?TABLE\b", re.IGNORECASE)
+# F-48: keyword-only detectors (no name capture) used to locate REAL DDL keyword
+# positions in the comment/string-blanked skeleton; the table name is then read
+# from the length-aligned statement text so quoted identifiers survive.
+CREATE_VIEW_STMT_RE = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?VIEW\b", re.IGNORECASE)
+ALTER_TABLE_STMT_RE = re.compile(r"\bALTER\s+TABLE\b", re.IGNORECASE)
 QUOTED_RE = re.compile(r"""["'`]([^"'`\n]+)["'`]""")
 READ_CALL_RE = re.compile(
     r"(readModuleFile|getResourceAsStream|newDirectoryStream|Files\.list|readFileSync|"
@@ -179,7 +184,7 @@ def _sql_statements(text):
                     state = "$"; dollar_tag = m.group(0)
                     if start_line is None:
                         start_line = line
-                    buf.append(dollar_tag); skel.append(" ")
+                    buf.append(dollar_tag); skel.append(" " * len(dollar_tag))
                     i += len(dollar_tag); continue
             if ch == ";":
                 sk = "".join(skel)
@@ -192,12 +197,12 @@ def _sql_statements(text):
                 start_line = line
             buf.append(ch); skel.append(ch); i += 1; continue
         if state in ("'", '"', '`'):
-            buf.append(ch)
+            buf.append(ch); skel.append(" ")
             if ch == "\\" and state in ("'", '"') and i + 1 < n:
-                buf.append(text[i + 1]); i += 2; continue
+                buf.append(text[i + 1]); skel.append(" "); i += 2; continue
             if ch == state:
                 if state == "'" and nxt == "'":
-                    buf.append(nxt); i += 2; continue
+                    buf.append(nxt); skel.append(" "); i += 2; continue
                 state = None
             if ch == "\n":
                 line += 1
@@ -214,10 +219,11 @@ def _sql_statements(text):
             i += 1; continue
         if state == "$":
             if text[i:i + len(dollar_tag)] == dollar_tag:
-                buf.append(dollar_tag); state = None; i += len(dollar_tag); continue
+                buf.append(dollar_tag); skel.append(" " * len(dollar_tag))
+                state = None; i += len(dollar_tag); continue
             if ch == "\n":
                 line += 1
-            buf.append(ch); i += 1; continue
+            buf.append(ch); skel.append(" "); i += 1; continue
     if state is not None:
         reliable = False
     sk = "".join(skel)
@@ -403,34 +409,46 @@ def _resolve_literal(ref, test, assets, project_root):
         if _within_root(assets[r], root):
             return "RESOLVED", r, [r]
         return "OUT_OF_BOUNDS", None, [str(Path(assets[r]).resolve())]
-    # F-45: resolve against candidate bases by REAL filesystem path, normalized
-    # to a canonical project-relative key. No suffix / basename guessing; legal
-    # internal '../' is collapsed by _rel; symlinks resolve to their real key.
+    # F-45/F-49: resolve against candidate bases by REAL filesystem path,
+    # normalized to a canonical project-relative key. No suffix / basename
+    # guessing; legal internal '../' is collapsed; symlinks resolve to real key.
+    # F-49 priority: a legal INTERNAL candidate always wins over an external one
+    # (internal+external existing -> internal; only external existing -> OUT_OF_BOUNDS;
+    # multiple legal internal -> AMBIGUOUS). A legal internal ref is never judged
+    # out-of-bounds merely because another base yields an external candidate.
+    # F-47: lexical internal keys are retained even when the file is absent, so a
+    # deleted asset's consumers can still be recovered by exact normalized path.
     test_dir = Path(test["abspath"]).parent
     bases = [root, test_dir]
     mod = test.get("module_path")
     if mod:
         bases.append(root / mod)
-    candidates = set()
+    internal_existing = set()
+    internal_keys = set()
     outside = []
     for b in bases:
         fp = b / r
         try:
+            real = fp.resolve()
+            try:
+                key = real.relative_to(root).as_posix()
+            except ValueError:
+                if fp.is_file():
+                    outside.append(str(real))
+                continue
+            internal_keys.add(key)
             if fp.is_file():
-                if _within_root(fp, root):
-                    candidates.add(_rel(fp, root))
-                else:
-                    outside.append(str(fp.resolve()))
+                internal_existing.add(key)
         except (OSError, RuntimeError):
             continue
+    if internal_existing:
+        if len(internal_existing) == 1:
+            rp = next(iter(internal_existing))
+            return "RESOLVED", rp, [rp]
+        return "AMBIGUOUS", None, sorted(internal_existing)
     if outside:
         return "OUT_OF_BOUNDS", None, sorted(set(outside))
-    if len(candidates) == 1:
-        rp = next(iter(candidates))
-        return "RESOLVED", rp, [rp]
-    if len(candidates) > 1:
-        return "AMBIGUOUS", None, sorted(candidates)
-    return "MISSING", None, []
+    return "MISSING", None, sorted(internal_keys)
 
 
 def _resolve_wildcard(ref, assets, project_root):
@@ -473,6 +491,7 @@ def build_references(tests, assets, cfg, project_root):
                 if not matches:
                     entry["status"] = "MISSING"
                     missing.append({"reference": ref, "test": t["relpath"],
+                                    "module_id": t["module_id"],
                                     "status": "MISSING", "ref_type": "WILDCARD"})
             else:
                 status, resolved, cands = _resolve_literal(ref, tctx, assets, project_root)
@@ -485,8 +504,13 @@ def build_references(tests, assets, cfg, project_root):
                     out_of_bounds.append({"reference": ref, "test": t["relpath"],
                                           "module_id": t["module_id"], "targets": cands})
                 else:
+                    # F-47: keep raw reference + test + module_id AND the normalized
+                    # internal candidate keys so a deleted asset's consumer can be
+                    # recovered by exact project-relative path (no basename guess).
                     missing.append({"reference": ref, "test": t["relpath"],
-                                    "status": "MISSING", "ref_type": rtype})
+                                    "module_id": t["module_id"],
+                                    "status": "MISSING", "ref_type": rtype,
+                                    "candidates": cands})
             references.append(entry)
     return {
         "reverse_index": {k: sorted(v) for k, v in sorted(reverse_index.items())},
@@ -501,19 +525,42 @@ def build_references(tests, assets, cfg, project_root):
 # ---- SQL / DDL analysis ----------------------------------------------------
 
 def _tables_from_content(content):
+    """F-48: precise DDL table extraction reusing _sql_statements.
+
+    Comments and string literals cannot masquerade as DDL: keyword positions are
+    located in the comment/string-blanked skeleton, then the table name is read
+    from the length-aligned statement text so backtick/quoted identifiers survive.
+    Returns (tables_sorted, status): status 'OK' means the split was reliable and
+    every detected DDL keyword yielded a recognizable name (tables may legitimately
+    be empty); 'UNKNOWN' means unreliable split or unrecognizable table syntax.
+    An empty table set is NOT a parse failure.
+    """
+    stmts, reliable = _sql_statements(content)
+    if not reliable:
+        return [], "UNKNOWN"
     tables = set()
-    for rx in (CREATE_TABLE_RE, CREATE_VIEW_RE, ALTER_TABLE_RE):
-        for m in rx.finditer(content):
-            tables.add(_norm_table(m.group(1)))
-    return sorted(tables)
+    unknown = False
+    for st in stmts:
+        skel, text = st["skeleton"], st["text"]
+        for kw_re, name_re in ((CREATE_TABLE_STMT_RE, CREATE_TABLE_RE),
+                               (CREATE_VIEW_STMT_RE, CREATE_VIEW_RE),
+                               (ALTER_TABLE_STMT_RE, ALTER_TABLE_RE)):
+            for km in kw_re.finditer(skel):
+                nm = name_re.match(text, km.start())
+                if nm and nm.group(1):
+                    tables.add(_norm_table(nm.group(1)))
+                else:
+                    unknown = True   # real DDL keyword but unrecognizable name syntax
+    return sorted(tables), ("UNKNOWN" if unknown else "OK")
 
 
 def scan_sql_tables(abspath):
     try:
         content = Path(abspath).read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return [], ""
-    return _tables_from_content(content), content
+        return [], "", "UNKNOWN"
+    tables, status = _tables_from_content(content)
+    return tables, content, status
 
 
 def build_ddl_ownership(assets, cfg):
@@ -526,7 +573,7 @@ def build_ddl_ownership(assets, cfg):
                   if os.path.splitext(rp)[1].lower() in (".sql", ".ddl")}
     contents = {}
     for rp, ap in sorted(sql_assets.items()):
-        tables, content = scan_sql_tables(ap)
+        tables, content, _status = scan_sql_tables(ap)
         contents[rp] = content
         for tbl in tables:
             entry = ownership.setdefault(tbl, {"files": [], "owners": [],
@@ -681,11 +728,16 @@ def _git_show_file(project_root, relpath, source=None):
 
 
 def build_deletion_impacts(deleted, reverse_index, missing_fixtures, ownership,
-                           assets, project_root):
-    """F-43: recover consumers from reverse_index AND missing_fixtures (a ref that
-    broke because its asset was deleted lands in missing, not reverse_index).
-    Full project-root-relative path matching only — never basename guessing.
+                           assets, project_root, owners_by_table=None):
+    """F-43/F-47: recover consumers from reverse_index AND missing_fixtures (a ref
+    that broke because its asset was deleted lands in missing, not reverse_index).
+    Matching uses the normalized candidate keys plus the raw reference, by exact
+    full project-root-relative path — never basename guessing. F-48: historical DDL
+    is parsed precisely; an unreliable parse yields tables_status UNKNOWN (distinct
+    from a legitimately empty table set). Recovered tables are linked to their
+    module owners via owners_by_table when provided.
     """
+    owners_by_table = owners_by_table or {}
     impacts = []
     broken = []
     for dpath, source in deleted:
@@ -694,8 +746,11 @@ def build_deletion_impacts(deleted, reverse_index, missing_fixtures, ownership,
             if _path_match(resolved, dpath):
                 consumers.update(refs)
         for mf in missing_fixtures:
+            keys = set(mf.get("candidates") or [])
             ref = mf.get("reference", "")
-            if ref == dpath or _path_match(ref, dpath):
+            if ref:
+                keys.add(ref)
+            if any(_path_match(k, dpath) for k in keys):
                 if mf.get("test"):
                     consumers.add(mf["test"])
         consumers = sorted(consumers)
@@ -715,8 +770,12 @@ def build_deletion_impacts(deleted, reverse_index, missing_fixtures, ownership,
             hist, prov = _git_show_file(project_root, dpath, source)
             provenance = prov
             if hist is not None:
-                tables = _tables_from_content(hist)
-                tables_status = "RECOVERED"
+                tables, ddl_status = _tables_from_content(hist)
+                if ddl_status == "UNKNOWN":
+                    tables_status = "UNKNOWN"
+                    recovery_reason = "historical DDL not reliably parseable"
+                else:
+                    tables_status = "RECOVERED"
             else:
                 tables_status = "UNKNOWN"
                 recovery_reason = prov.get("reason", "historical content not recoverable")
@@ -724,7 +783,9 @@ def build_deletion_impacts(deleted, reverse_index, missing_fixtures, ownership,
         impact = {"deleted_path": dpath, "source": source,
                   "consumers": consumers, "consumer_count": len(consumers),
                   "tables": tables, "tables_status": tables_status,
-                  "provenance": provenance, "is_asset": is_asset}
+                  "provenance": provenance, "is_asset": is_asset,
+                  "table_owners": {t: sorted(set(owners_by_table.get(t, [])))
+                                   for t in tables}}
         if recovery_reason:
             impact["recovery_reason"] = recovery_reason
         impacts.append(impact)
@@ -778,17 +839,29 @@ def scan_project(config_path):
         seed_issues = check_seed_idempotency(contents)
         ddl_issues = check_ddl_idempotency(contents)
         deleted, git_ok = git_deletions(project_root)
+        owners_by_table = defaultdict(list)
+        for m in cfg.modules:
+            for tbl in m.owned_tables:
+                owners_by_table[_norm_table(tbl)].append(m.module_id)
         impacts, broken = build_deletion_impacts(deleted, refs["reverse_index"],
                                                  refs["missing_fixtures"], ownership,
-                                                 assets, project_root)
+                                                 assets, project_root, owners_by_table)
     except Exception as exc:                       # Tier-1: never crash silently
         return _report(STATUS_UNKNOWN, project_root,
                        reasons=[f"asset scan failed: {type(exc).__name__}: {exc}"])
 
     deleted_paths = {d for d, _ in deleted}
-    missing = [m for m in refs["missing_fixtures"]
-               if not any(_path_match(m.get("reference", ""), d)
-                          for d in deleted_paths)] + broken
+
+    def _deleted_ref(m):
+        # F-47: a broken ref whose normalized candidate (or raw reference) equals a
+        # deleted path is a deletion impact, not a plain missing fixture.
+        keys = set(m.get("candidates") or [])
+        ref = m.get("reference", "")
+        if ref:
+            keys.add(ref)
+        return any(_path_match(k, d) for k in keys for d in deleted_paths)
+
+    missing = [m for m in refs["missing_fixtures"] if not _deleted_ref(m)] + broken
     reasons = []
     dialect_reason = "dialect not configured; dialect-specific checks SKIPPED (route B)"
     reasons.append(dialect_reason)
