@@ -1,0 +1,823 @@
+#!/usr/bin/env python3
+"""AEGIS v1.1 P2-D — project-aware Asset Checker tests (EQ-09).
+
+All fixtures are temporary projects under tempfile; NOTHING depends on a real
+business database (zichan) or project tree. Four project shapes (task §9):
+  A. Java + MyBatis
+  B. JavaScript / TypeScript
+  C. Python
+  D. multi-module mixed
+
+Behavioural tests run the REAL checker as a subprocess and read back the artifacts
+it writes (phase3-asset-gate.json + legacy p3a-scan.json), then feed the real
+stdout/exit-code to the FROZEN gate.classify_gate("asset", ...) — the frozen
+consumer contract is what is asserted, not an in-process shortcut.
+
+Covers task §9 items 1-20, task §10 gate linkage, baseline compatibility and the
+production-purity guarantee (no self-fabricated MISSING).
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE.parent / "scripts" / "asset-check.py"
+
+_spec = importlib.util.spec_from_file_location("asset_check_under_test", SCRIPT)
+ac = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ac)
+
+# Frozen consumer (read-only): verify the real gate contract is honoured.
+_gate_spec = importlib.util.spec_from_file_location(
+    "gate_check_frozen_asset", HERE.parent / "scripts" / "gate-check.py")
+gate = importlib.util.module_from_spec(_gate_spec)
+_gate_spec.loader.exec_module(gate)
+
+ART_REL = ".aegis/assessments/architecture/phase3-asset-gate.json"
+LEG_REL = ".aegis/assessments/architecture/p3a-scan.json"
+
+
+def module_yaml(mid, path, kind="java", test_roots=("src/test/java",),
+                source_roots=("src/main/java",), owned_tables=(), mapper_roots=()):
+    lines = [f"  - module_id: {mid}", f'    module_path: "{path}"', f"    kind: {kind}"]
+    if source_roots:
+        lines.append("    source_roots: [" + ", ".join(f'"{s}"' for s in source_roots) + "]")
+    if test_roots:
+        lines.append("    test_roots: [" + ", ".join(f'"{s}"' for s in test_roots) + "]")
+    if mapper_roots:
+        lines.append("    mapper_roots: [" + ", ".join(f'"{s}"' for s in mapper_roots) + "]")
+    if owned_tables:
+        lines.append("    owned_tables: [" + ", ".join(f'"{t}"' for t in owned_tables) + "]")
+    return "\n".join(lines) + "\n"
+
+
+class Project:
+    """Temporary fixture project builder (no real project tree)."""
+
+    def __init__(self, pid="fixture"):
+        self.tmp = Path(tempfile.mkdtemp(prefix="p2d_" + pid + "_"))
+        self.pid = pid
+        self.modules = []
+
+    def put(self, rel, content):
+        f = self.tmp / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(content, encoding="utf-8")
+        return f
+
+    def add_module(self, mid, path, **kw):
+        self.modules.append(module_yaml(mid, path, **kw))
+        return self
+
+    def write_config(self):
+        cfg = (f"schema_version: 1\nproject:\n  project_id: \"{self.pid}\"\n"
+               f"  project_name: \"{self.pid}\"\n  root: \"..\"\n"
+               "technology:\n  java: {enabled: true, build_tool: maven}\nmodules:\n")
+        cfg += "".join(self.modules)
+        return self.put(".aegis/aegis-project.yaml", cfg)
+
+    def scan(self, cwd=None, json_out=False, config=None):
+        cfg = config or self.write_config()
+        cmd = [sys.executable, str(SCRIPT), "scan", "--config", str(cfg)]
+        if json_out:
+            cmd.append("--json")
+        r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+        return self._collect(r)
+
+    def scan_default(self, cwd=None):
+        """Mirror gate.run_asset_check(): NO args, NO --config, cwd = project root."""
+        self.write_config()
+        r = subprocess.run([sys.executable, str(SCRIPT)],
+                           capture_output=True, text=True, cwd=cwd or str(self.tmp))
+        return self._collect(r)
+
+    def _collect(self, r):
+        art = self.tmp / ART_REL
+        leg = self.tmp / LEG_REL
+        return {
+            "rc": r.returncode, "stdout": r.stdout, "stderr": r.stderr,
+            "art": json.loads(art.read_text()) if art.is_file() else None,
+            "legacy": json.loads(leg.read_text()) if leg.is_file() else None,
+        }
+
+    def classify(self, res):
+        cr = {"status": "PASS" if res["rc"] == 0 else "FAIL",
+              "output": res["stdout"][:5000], "exit_code": res["rc"]}
+        return gate.classify_gate("asset", cr, "ci")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.tmp), *args],
+                              capture_output=True, text=True)
+
+
+def java_test(body, name="DemoTest"):
+    return f"class {name} {{\n{body}\n}}\n"
+
+
+# ---- Fixture A: Java + MyBatis ---------------------------------------------
+
+class TestJavaMyBatis(unittest.TestCase):
+    def make(self, pid="java"):
+        p = Project(pid)
+        p.add_module("system", "ruoyi-system", kind="java",
+                     test_roots=("src/test/java",), mapper_roots=("src/main/resources/mapper",),
+                     owned_tables=("t_demo",))
+        return p
+
+    def test_01_reference_existing_sql_pass(self):
+        p = self.make()
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n"
+                              "INSERT IGNORE INTO t_demo VALUES (1);\n")
+        p.put("ruoyi-system/src/test/java/DemoTest.java",
+              java_test('  String f = "sql/seed.sql";'))
+        res = p.scan()
+        self.assertEqual(res["art"]["execution_status"], "PASS")
+        self.assertEqual(res["art"]["references_found"], 1)
+        self.assertEqual(res["art"]["missing_fixtures"], [])
+        self.assertIn("sql/seed.sql", res["art"]["reverse_index"])
+        self.assertEqual(p.classify(res), "PASS")
+
+    def test_02_reference_missing_sql_review(self):
+        p = self.make()
+        p.put("ruoyi-system/src/test/java/DemoTest.java",
+              java_test('  String f = "sql/absent.sql";'))
+        res = p.scan()
+        self.assertEqual(res["art"]["execution_status"], "COMPLETED_WITH_FINDINGS")
+        self.assertTrue(res["art"]["missing_fixtures"])
+        self.assertIn("NEW missing", res["stdout"][:5000])
+        self.assertEqual(p.classify(res), "REVIEW")
+
+    def test_03_multiple_tests_same_resource(self):
+        p = self.make()
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        p.put("ruoyi-system/src/test/java/ATest.java", java_test('  String f="sql/seed.sql";', "ATest"))
+        p.put("ruoyi-system/src/test/java/BTest.java", java_test('  String f="sql/seed.sql";', "BTest"))
+        res = p.scan()
+        consumers = res["art"]["reverse_index"]["sql/seed.sql"]
+        self.assertEqual(len(consumers), 2)
+
+    def test_04_same_name_different_dirs(self):
+        p = self.make()
+        p.put("sql/a/seed.sql", "CREATE TABLE IF NOT EXISTS t_a (id INT);\n")
+        p.put("sql/b/seed.sql", "CREATE TABLE IF NOT EXISTS t_b (id INT);\n")
+        p.put("ruoyi-system/src/test/java/FullTest.java",
+              java_test('  String x="sql/a/seed.sql"; String y="sql/b/seed.sql";', "FullTest"))
+        p.put("ruoyi-system/src/test/java/BareTest.java",
+              java_test('  String z="seed.sql";', "BareTest"))
+        res = p.scan()
+        ri = res["art"]["reverse_index"]
+        self.assertIn("sql/a/seed.sql", ri)
+        self.assertIn("sql/b/seed.sql", ri)
+        # bare basename must NOT silently resolve to one dir -> flagged ambiguous
+        self.assertTrue(res["art"]["ambiguous_references"])
+        self.assertEqual(res["art"]["summary"]["ambiguous_references"], 1)
+
+    def test_05_wildcard_reference(self):
+        p = self.make()
+        p.put("sql/one.sql", "CREATE TABLE IF NOT EXISTS t_one (id INT);\n")
+        p.put("sql/two.sql", "CREATE TABLE IF NOT EXISTS t_two (id INT);\n")
+        p.put("ruoyi-system/src/test/java/WTest.java",
+              java_test('  void m() throws Exception { Files.newDirectoryStream(sqlDir(), "*.sql"); }', "WTest"))
+        res = p.scan()
+        self.assertTrue(res["art"]["wildcard_consumers"])
+        matches = res["art"]["wildcard_consumers"][0]["matches"]
+        self.assertIn("sql/one.sql", matches)
+        self.assertIn("sql/two.sql", matches)
+
+    def test_06_ddl_table_identification(self):
+        p = self.make()
+        p.put("sql/schema.sql", "CREATE TABLE t_demo (id INT);\nALTER TABLE t_demo ADD c INT;\n"
+                                "CREATE VIEW v_demo AS SELECT 1;\n")
+        p.put("ruoyi-system/src/test/java/T.java", java_test('  String f="sql/schema.sql";', "T"))
+        res = p.scan()
+        own = res["art"]["ddl_ownership"]
+        self.assertIn("t_demo", own)
+        self.assertIn("v_demo", own)
+
+    def test_07_owned_tables_correspondence(self):
+        p = self.make()
+        p.put("sql/schema.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        p.put("ruoyi-system/src/test/java/T.java", java_test('  String f="sql/schema.sql";', "T"))
+        res = p.scan()
+        entry = res["art"]["ddl_ownership"]["t_demo"]
+        self.assertEqual(entry["owners"], ["system"])
+        self.assertFalse(entry["unknown_owner"])
+
+    def test_08_unknown_table_owner(self):
+        p = self.make()
+        p.put("sql/schema.sql", "CREATE TABLE IF NOT EXISTS t_orphan (id INT);\n")
+        p.put("ruoyi-system/src/test/java/T.java", java_test('  String f="sql/schema.sql";', "T"))
+        res = p.scan()
+        self.assertTrue(res["art"]["ddl_ownership"]["t_orphan"]["unknown_owner"])
+        self.assertEqual(res["art"]["summary"]["unknown_owner_tables"], 1)
+
+    def test_09_seed_idempotency(self):
+        p = self.make()
+        p.put("sql/bad.sql", "INSERT INTO t_demo VALUES (1);\n")
+        p.put("sql/good.sql", "INSERT IGNORE INTO t_demo VALUES (1);\n")
+        p.put("ruoyi-system/src/test/java/T.java",
+              java_test('  String a="sql/bad.sql"; String b="sql/good.sql";', "T"))
+        res = p.scan()
+        files = {i["file"] for i in res["art"]["seed_issues"]}
+        self.assertIn("sql/bad.sql", files)
+        self.assertNotIn("sql/good.sql", files)
+
+    def test_10_ddl_idempotency(self):
+        p = self.make()
+        p.put("sql/bad.sql", "CREATE TABLE t_demo (id INT);\n")
+        p.put("sql/good.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        p.put("ruoyi-system/src/test/java/T.java",
+              java_test('  String a="sql/bad.sql"; String b="sql/good.sql";', "T"))
+        res = p.scan()
+        files = {i["file"] for i in res["art"]["ddl_issues"] if i["issue"] == "NO_IF_NOT_EXISTS_GENERIC"}
+        self.assertIn("sql/bad.sql", files)
+        self.assertNotIn("sql/good.sql", files)
+
+    def test_14_resource_dir_missing_no_crash(self):
+        p = self.make()  # no sql/ dir at all
+        p.put("ruoyi-system/src/test/java/T.java", java_test('  String f="sql/seed.sql";', "T"))
+        res = p.scan()
+        self.assertEqual(res["rc"], 0)  # no FileNotFoundError crash
+        self.assertTrue(res["art"]["missing_fixtures"])
+        self.assertEqual(p.classify(res), "REVIEW")
+
+    def test_18_production_no_self_fabricated_missing(self):
+        p = self.make()
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n"
+                              "INSERT IGNORE INTO t_demo VALUES (1);\n")
+        p.put("ruoyi-system/src/test/java/T.java", java_test('  String f="sql/seed.sql";', "T"))
+        res = p.scan()
+        self.assertNotIn("nonexistent_new_feature", res["stdout"])
+        self.assertEqual(res["art"]["missing_fixtures"], [])
+        # second run identical (no index mutation / injection)
+        res2 = p.scan()
+        self.assertEqual(res["art"]["reverse_index"], res2["art"]["reverse_index"])
+        self.assertEqual(res2["art"]["missing_fixtures"], [])
+
+
+# ---- Fixture B: JavaScript / TypeScript ------------------------------------
+
+class TestJsTs(unittest.TestCase):
+    def make(self, pid="js"):
+        p = Project(pid)
+        p.add_module("web", "web", kind="frontend", test_roots=("test",),
+                     source_roots=("src",), owned_tables=())
+        return p
+
+    def test_js_reference_existing_json(self):
+        p = self.make()
+        p.put("web/test/fixtures/data.json", '{"a":1}')
+        p.put("web/test/data.test.js", "const d = require('./fixtures/data.json');\n")
+        res = p.scan()
+        self.assertEqual(res["art"]["execution_status"], "PASS")
+        self.assertIn("web/test/fixtures/data.json", res["art"]["reverse_index"])
+
+    def test_ts_readfile_sql_missing(self):
+        p = self.make()
+        p.put("web/test/db.test.ts", "import fs from 'fs';\nfs.readFileSync('sql/missing.sql');\n")
+        res = p.scan()
+        self.assertTrue(res["art"]["missing_fixtures"])
+        self.assertEqual(p.classify(res), "REVIEW")
+
+    def test_tsx_wildcard_csv(self):
+        p = self.make()
+        p.put("web/test/fixtures/a.csv", "x,y\n1,2\n")
+        p.put("web/test/fixtures/b.csv", "x,y\n3,4\n")
+        p.put("web/test/glob.test.tsx", "const g = glob('web/test/fixtures/*.csv');\n")
+        res = p.scan()
+        self.assertTrue(res["art"]["wildcard_consumers"])
+        self.assertEqual(len(res["art"]["wildcard_consumers"][0]["matches"]), 2)
+
+
+# ---- Fixture C: Python ------------------------------------------------------
+
+class TestPython(unittest.TestCase):
+    def make(self, pid="py"):
+        p = Project(pid)
+        p.add_module("svc", "svc", kind="python", test_roots=("tests",),
+                     source_roots=("svc",), owned_tables=("t_py",))
+        return p
+
+    def test_py_open_existing_sql(self):
+        p = self.make()
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_py (id INT);\n"
+                              "INSERT INTO t_py VALUES (1) ON CONFLICT DO NOTHING;\n")
+        p.put("svc/tests/test_seed.py", "open('sql/seed.sql').read()\n")
+        res = p.scan()
+        self.assertEqual(res["art"]["execution_status"], "PASS")
+        self.assertIn("sql/seed.sql", res["art"]["reverse_index"])
+
+    def test_py_path_missing_fixture(self):
+        p = self.make()
+        p.put("svc/tests/test_x.py", "from pathlib import Path\nPath('fixtures/absent.json').read_text()\n")
+        res = p.scan()
+        self.assertTrue(res["art"]["missing_fixtures"])
+        self.assertEqual(p.classify(res), "REVIEW")
+
+    def test_py_read_csv_guard_sqlite(self):
+        p = self.make()
+        p.put("sql/sqlite.sql", "INSERT OR IGNORE INTO t_py VALUES (1);\n")
+        p.put("svc/tests/test_s.py", "import pandas as pd\npd.read_sql('sql/sqlite.sql', con)\n")
+        res = p.scan()
+        # SQLite INSERT OR IGNORE recognised by generic guard -> no seed issue
+        self.assertEqual(res["art"]["seed_issues"], [])
+        self.assertEqual(res["art"]["dialect_check_status"], "SKIPPED")
+
+
+# ---- Fixture D: multi-module mixed + dedup ---------------------------------
+
+class TestMultiModule(unittest.TestCase):
+    def test_19_multi_module_path_dedup(self):
+        p = Project("multi")
+        p.add_module("m1", "m1", kind="java", test_roots=("src/test", "src/test/java"))
+        p.put("m1/src/test/java/OnlyTest.java", java_test('  String f="sql/seed.sql";', "OnlyTest"))
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_x (id INT);\n")
+        res = p.scan()
+        self.assertEqual(res["art"]["test_files_scanned"], 1)  # nested roots deduped
+
+    def test_mixed_java_js_python(self):
+        p = Project("mixed")
+        p.add_module("backend", "backend", kind="java", test_roots=("src/test/java",),
+                     owned_tables=("t_b",))
+        p.add_module("web", "web", kind="frontend", test_roots=("test",), source_roots=("src",))
+        p.add_module("svc", "svc", kind="python", test_roots=("tests",), source_roots=("svc",))
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_b (id INT);\nINSERT IGNORE INTO t_b VALUES(1);\n")
+        p.put("backend/src/test/java/BTest.java", java_test('  String f="sql/seed.sql";', "BTest"))
+        p.put("web/test/fixtures/data.json", "{}")
+        p.put("web/test/w.test.js", "require('./fixtures/data.json');\n")
+        p.put("svc/tests/test_s.py", "open('sql/seed.sql')\n")
+        res = p.scan()
+        self.assertEqual(res["art"]["test_files_scanned"], 3)
+        self.assertEqual(sorted(res["art"]["scanned_modules"]), ["backend", "svc", "web"])
+        self.assertEqual(res["art"]["execution_status"], "PASS")
+        self.assertEqual(len(res["art"]["reverse_index"]["sql/seed.sql"]), 2)
+
+
+# ---- dialects, coverage gaps, zero scan, cwd, deletion ---------------------
+
+class TestDialectAndCoverage(unittest.TestCase):
+    def test_11_dialect_specific_skipped_generic_runs(self):
+        p = Project("dialect")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",))
+        # MySQL SP guard present -> dialect-specific verdict SKIPPED, not PASS
+        p.put("sql/mysql_sp.sql", "DELIMITER //\nCREATE PROCEDURE p() BEGIN SIGNAL SQLSTATE '45000'; END//\n")
+        p.put("sql/pg.sql", "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING;\n")
+        p.put("m/src/test/java/T.java",
+              java_test('  String a="sql/mysql_sp.sql"; String b="sql/pg.sql";', "T"))
+        res = p.scan()
+        self.assertEqual(res["art"]["dialect_check_status"], "SKIPPED")
+        sp = [i for i in res["art"]["ddl_issues"] if i["issue"] == "MYSQL_SP_GUARD_PRESENT"]
+        self.assertTrue(sp)
+        self.assertEqual(sp[0]["dialect_check"], "SKIPPED")
+        # PostgreSQL ON CONFLICT recognised generically -> no seed issue for pg.sql
+        self.assertNotIn("sql/pg.sql", {i["file"] for i in res["art"]["seed_issues"]})
+
+    def test_12_missing_test_root_non_pass(self):
+        p = Project("notroot")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",))  # dir not created
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        res = p.scan()
+        self.assertTrue(res["art"]["missing_test_roots"])
+        self.assertFalse(res["art"]["summary"]["coverage_complete"])
+        self.assertIn("MISSING test_root", res["stdout"][:5000])
+        self.assertNotEqual(p.classify(res), "PASS")
+
+    def test_13_zero_scan_blocked(self):
+        p = Project("zero")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",))
+        (p.tmp / "m/src/test/java").mkdir(parents=True)  # empty test root, no tests
+        res = p.scan()
+        self.assertEqual(res["art"]["execution_status"], "BLOCKED")
+        self.assertNotEqual(res["rc"], 0)
+        self.assertNotEqual(p.classify(res), "PASS")
+
+    def test_16_unsupported_test_language_gap(self):
+        p = Project("ruby")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",))
+        p.put("m/src/test/java/legacy_spec.rb", "puts 'hi'\n")
+        p.put("m/src/test/java/OkTest.java", java_test('  int x=1;', "OkTest"))
+        res = p.scan()
+        self.assertTrue(res["art"]["unsupported_details"])
+        self.assertEqual(res["art"]["unsupported_details"][0]["extension"], ".rb")
+        self.assertIn("MISSING test-language coverage", res["stdout"][:5000])
+        self.assertNotEqual(p.classify(res), "PASS")
+
+    def test_17_different_cwd_execution(self):
+        p = Project("cwd")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",))
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\nINSERT IGNORE INTO t VALUES(1);\n")
+        p.put("m/src/test/java/T.java", java_test('  String f="sql/seed.sql";', "T"))
+        cfg = p.write_config()
+        other = tempfile.mkdtemp(prefix="p2d_elsewhere_")
+        res_here = p.scan(cwd=str(p.tmp))
+        res_else = p.scan(cwd=other, config=cfg)
+        self.assertEqual(res_here["art"]["execution_status"], res_else["art"]["execution_status"])
+        self.assertEqual(res_here["art"]["reverse_index"], res_else["art"]["reverse_index"])
+        self.assertEqual(res_else["art"]["project_root"], str(p.tmp.resolve()))
+
+    def test_15_deletion_impact_real_git(self):
+        p = Project("del")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",), owned_tables=("t_demo",))
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        p.put("m/src/test/java/T.java", java_test('  String f="sql/seed.sql";', "T"))
+        p.git("init", "-q")
+        p.git("config", "user.email", "t@t")
+        p.git("config", "user.name", "t")
+        p.git("add", "-A")
+        p.git("commit", "-qm", "init")
+        # stage a real deletion of the referenced asset
+        os.remove(p.tmp / "sql/seed.sql")
+        p.git("add", "-A")
+        res = p.scan()
+        impacts = res["art"]["deletion_impacts"]
+        self.assertTrue(any(i["deleted_path"] == "sql/seed.sql" for i in impacts))
+        # the broken reference is surfaced (gate safety holds) ...
+        self.assertTrue(any(m.get("resolved_path") == "sql/seed.sql"
+                            or m.get("reference") == "sql/seed.sql"
+                            for m in res["art"]["missing_fixtures"]))
+        self.assertIn("NEW missing", res["stdout"][:5000])
+        self.assertEqual(p.classify(res), "REVIEW")
+        # NOTE: deletion_impacts[].consumers link is a known gap in the concurrent
+        # implementation (build_deletion_impacts only reads reverse_index, so a ref
+        # that broke because its asset was deleted loses its consumer list). Tracked
+        # as an unresolved issue in docs/aegis-v1.1-p2d-asset-checker-report.md; the
+        # implementation file is owned by another session and is NOT modified here.
+
+
+# ---- gate linkage (§10) + output protocol (§8) + baseline ------------------
+
+class TestGateAndProtocol(unittest.TestCase):
+    def test_20_artifact_completeness_and_baseline_keys(self):
+        p = Project("proto")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",), owned_tables=("t_demo",))
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\nINSERT IGNORE INTO t_demo VALUES(1);\n")
+        p.put("m/src/test/java/T.java", java_test('  String f="sql/seed.sql";', "T"))
+        res = p.scan()
+        art = res["art"]
+        required = ["checker", "version", "execution_status", "summary", "scanned_modules",
+                    "test_files_scanned", "assets_scanned", "references_found", "missing_fixtures",
+                    "deletion_impacts", "ddl_ownership", "seed_issues", "ddl_issues",
+                    "unsupported_details", "reasons"]
+        for k in required:
+            self.assertIn(k, art)
+        self.assertEqual(art["checker"], "asset")
+        # legacy artifact independently readable + the five baseline keys present
+        leg = res["legacy"]
+        for k in ["reverse_index", "wildcard_consumers", "missing_fixtures",
+                  "seed_uniqueness_issues", "ddl_idempotency_issues"]:
+            self.assertIn(k, leg)
+        self.assertIsInstance(leg["reverse_index"], dict)
+
+    def test_gate_default_no_arg_invocation(self):
+        p = Project("dflt")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",), owned_tables=("t",))
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\nINSERT IGNORE INTO t VALUES(1);\n")
+        p.put("m/src/test/java/T.java", java_test('  String f="sql/seed.sql";', "T"))
+        res = p.scan_default()  # exactly how gate calls it
+        self.assertIsNotNone(res["art"])
+        self.assertEqual(res["art"]["execution_status"], "PASS")
+        self.assertEqual(p.classify(res), "PASS")
+
+    def test_gate_config_missing_non_pass(self):
+        p = Project("nocfg")
+        r = subprocess.run([sys.executable, str(SCRIPT), "scan", "--config",
+                            str(p.tmp / "nope.yaml")], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        cr = {"status": "FAIL", "output": r.stdout[:5000], "exit_code": r.returncode}
+        self.assertNotEqual(gate.classify_gate("asset", cr, "ci"), "PASS")
+
+    def test_gate_stdout_truncation_keeps_markers(self):
+        p = Project("many")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",))
+        body = "\n".join(f'  String f{i}="sql/absent_{i}.sql";' for i in range(60))
+        p.put("m/src/test/java/ManyTest.java", java_test(body, "ManyTest"))
+        res = p.scan()
+        self.assertIn("NEW missing", res["stdout"][:5000])
+        self.assertEqual(p.classify(res), "REVIEW")
+        self.assertEqual(len(res["art"]["missing_fixtures"]), 60)  # full list in artifact
+
+    def test_self_test_mode_no_real_asset_mutation(self):
+        r = subprocess.run([sys.executable, str(SCRIPT), "test"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("self_test (temp project): PASS", r.stdout)
+        self.assertNotIn("nonexistent_new_feature", r.stdout)
+
+    def test_disabled_checker_skipped(self):
+        p = Project("off")
+        p.add_module("m", "m", kind="java", test_roots=("src/test/java",))
+        cfg = p.write_config()
+        cfg.write_text(cfg.read_text() + "governance:\n  checker_settings:\n    asset: {enabled: false}\n")
+        res = p.scan(config=cfg)
+        self.assertEqual(res["art"]["execution_status"], "SKIPPED")
+
+
+# ---- P2-D.1: asset integrity & deletion impact (F-40/41/42/43) -------------
+import shutil
+
+
+class TestP2D1Integrity(unittest.TestCase):
+    """Hardening tests: path boundary, per-statement SQL idempotency, deletion
+    consumer recovery. All fixtures temporary; no real business database."""
+
+    def make(self, pid="p2d1", owned=("t",)):
+        p = Project(pid)
+        p.add_module("system", "ruoyi-system", kind="java",
+                     test_roots=("src/test/java",), owned_tables=owned)
+        return p
+
+    def _java(self, p, ref, name="DemoTest"):
+        p.put("ruoyi-system/src/test/java/%s.java" % name,
+              java_test('  String f = "%s";' % ref, name))
+
+    def _git_init(self, p):
+        p.git("init", "-q")
+        p.git("config", "user.email", "t@t.local")
+        p.git("config", "user.name", "tester")
+        p.git("add", "-A")
+        p.git("commit", "-q", "-m", "init")
+
+    # -- F-40: path boundary -------------------------------------------------
+    def test_f40_external_absolute_path_non_pass(self):
+        ext = Path(tempfile.mkdtemp(prefix="p2d1_ext_"))
+        try:
+            (ext / "x.sql").write_text("CREATE TABLE IF NOT EXISTS t (id INT);\n")
+            p = self.make("abs")
+            self._java(p, str(ext / "x.sql"))
+            res = p.scan()
+            self.assertNotEqual(res["art"]["execution_status"], "PASS")
+            self.assertTrue(res["art"]["out_of_bounds"])
+            self.assertNotIn(str(ext / "x.sql"), res["art"]["reverse_index"])
+            self.assertIn("out-of-bounds", res["stdout"][:5000])
+            self.assertNotEqual(p.classify(res), "PASS")
+        finally:
+            shutil.rmtree(ext, ignore_errors=True)
+
+    def test_f40_dotdot_escape_non_pass(self):
+        p = self.make("dotdot")
+        ext = p.tmp.parent / (p.pid + "_sibling")
+        ext.mkdir(exist_ok=True)
+        try:
+            (ext / "x.sql").write_text("CREATE TABLE IF NOT EXISTS t (id INT);\n")
+            self._java(p, "../%s/x.sql" % ext.name)
+            res = p.scan()
+            self.assertTrue(res["art"]["out_of_bounds"])
+            self.assertNotEqual(res["art"]["execution_status"], "PASS")
+            self.assertNotEqual(p.classify(res), "PASS")
+        finally:
+            shutil.rmtree(ext, ignore_errors=True)
+
+    def test_f40_external_symlink_non_pass(self):
+        ext = Path(tempfile.mkdtemp(prefix="p2d1_ext_"))
+        try:
+            target = ext / "real.sql"
+            target.write_text("CREATE TABLE IF NOT EXISTS t (id INT);\n")
+            p = self.make("extlink")
+            link = p.put("sql/link.sql", "")
+            link.unlink()
+            os.symlink(str(target), str(link))
+            self._java(p, "sql/link.sql")
+            res = p.scan()
+            self.assertTrue(res["art"]["out_of_bounds"])
+            self.assertNotEqual(res["art"]["execution_status"], "PASS")
+            self.assertNotEqual(p.classify(res), "PASS")
+        finally:
+            shutil.rmtree(ext, ignore_errors=True)
+
+    def test_f40_internal_symlink_resolved_pass(self):
+        p = self.make("intlink")
+        p.put("sql/real.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n"
+                              "INSERT IGNORE INTO t VALUES (1);\n")
+        link = p.put("sql/link.sql", "")
+        link.unlink()
+        os.symlink(str(p.tmp / "sql" / "real.sql"), str(link))
+        self._java(p, "sql/link.sql")
+        res = p.scan()
+        self.assertEqual(res["art"]["execution_status"], "PASS")
+        self.assertTrue(res["art"]["reverse_index"])    # resolved to internal target
+        self.assertEqual(res["art"]["out_of_bounds"], [])
+        self.assertEqual(p.classify(res), "PASS")
+
+    def test_f40_nested_symlinks(self):
+        ext = Path(tempfile.mkdtemp(prefix="p2d1_ext_"))
+        try:
+            (ext / "real.sql").write_text("CREATE TABLE IF NOT EXISTS t (id INT);\n")
+            p = self.make("nest")
+            p.put("sql/a.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n"
+                               "INSERT IGNORE INTO t VALUES (1);\n")
+            l1 = p.put("sql/l1.sql", ""); l1.unlink()
+            os.symlink(str(p.tmp / "sql" / "a.sql"), str(l1))
+            l2 = p.put("sql/l2.sql", ""); l2.unlink()
+            os.symlink(str(l1), str(l2))                 # nested internal
+            le = p.put("sql/le.sql", ""); le.unlink()
+            os.symlink(str(ext / "real.sql"), str(le))   # external
+            ln = p.put("sql/ln.sql", ""); ln.unlink()
+            os.symlink(str(le), str(ln))                 # nested external
+            self._java(p, "sql/l2.sql", "Inner")
+            self._java(p, "sql/ln.sql", "Outer")
+            res = p.scan()
+            self.assertTrue(res["art"]["reverse_index"])  # nested internal resolved
+            ob_refs = {o["reference"] for o in res["art"]["out_of_bounds"]}
+            self.assertIn("sql/ln.sql", ob_refs)
+            self.assertNotEqual(p.classify(res), "PASS")
+        finally:
+            shutil.rmtree(ext, ignore_errors=True)
+
+    def test_f40_nonexistent_lexical_path_missing_not_resolved(self):
+        p = self.make("ghost")
+        self._java(p, "sql/does_not_exist.sql", "G1")
+        self._java(p, "../ghost_dir/none.sql", "G2")
+        res = p.scan()
+        refs = {m["reference"] for m in res["art"]["missing_fixtures"]}
+        self.assertIn("sql/does_not_exist.sql", refs)
+        self.assertEqual(res["art"]["out_of_bounds"], [])  # absent != out-of-bounds
+        self.assertNotEqual(res["art"]["execution_status"], "PASS")
+        self.assertEqual(p.classify(res), "REVIEW")
+
+    # -- F-41: per-statement INSERT idempotency ------------------------------
+    def test_f41_mixed_insert_flags_only_unsafe_with_line(self):
+        p = self.make("ins", owned=("t_a", "t_b"))
+        p.put("sql/seed.sql", "INSERT IGNORE INTO t_a VALUES (1);\n"
+                              "INSERT INTO t_b VALUES (2);\n")
+        self._java(p, "sql/seed.sql")
+        res = p.scan()
+        issues = res["art"]["seed_uniqueness_issues"]
+        generic = [i for i in issues if i["issue"] == "NO_IDEMPOTENCY_GENERIC"]
+        self.assertEqual(len(generic), 1)               # safe stmt not flagged
+        self.assertEqual(generic[0]["line"], 2)         # line preserved
+        self.assertEqual(generic[0]["file"], "sql/seed.sql")
+        self.assertNotEqual(res["art"]["execution_status"], "PASS")
+        self.assertNotEqual(p.classify(res), "PASS")
+
+    def test_f41_all_guarded_insert_no_issue(self):
+        p = self.make("insok", owned=("t_a", "t_b"))
+        p.put("sql/seed.sql", "INSERT IGNORE INTO t_a VALUES (1);\n"
+                              "INSERT INTO t_b VALUES (2) ON CONFLICT DO NOTHING;\n")
+        self._java(p, "sql/seed.sql")
+        res = p.scan()
+        self.assertEqual(res["art"]["seed_uniqueness_issues"], [])
+        self.assertEqual(res["art"]["execution_status"], "PASS")
+
+    # -- F-42: per-statement CREATE TABLE idempotency ------------------------
+    def test_f42_mixed_create_flags_only_plain_with_line(self):
+        p = self.make("ddl", owned=("t_a", "t_b"))
+        p.put("sql/schema.sql", "CREATE TABLE IF NOT EXISTS t_a (id INT);\n"
+                                "CREATE TABLE t_b (id INT);\n")
+        self._java(p, "sql/schema.sql")
+        res = p.scan()
+        issues = [i for i in res["art"]["ddl_idempotency_issues"]
+                  if i["issue"] == "NO_IF_NOT_EXISTS_GENERIC"]
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["table"], "t_b")
+        self.assertEqual(issues[0]["line"], 2)
+        self.assertNotEqual(p.classify(res), "PASS")
+
+    def test_f42_comment_and_string_if_not_exists_no_mask(self):
+        p = self.make("ddlmask", owned=("t_b", "t_c"))
+        p.put("sql/schema.sql",
+              "-- IF NOT EXISTS\n"
+              "CREATE TABLE t_b (id INT);\n"
+              "INSERT IGNORE INTO t_c VALUES ('IF NOT EXISTS');\n")
+        self._java(p, "sql/schema.sql")
+        res = p.scan()
+        tables = {i["table"] for i in res["art"]["ddl_idempotency_issues"]
+                  if i["issue"] == "NO_IF_NOT_EXISTS_GENERIC"}
+        self.assertIn("t_b", tables)                    # comment did not mask
+        self.assertNotEqual(p.classify(res), "PASS")
+
+    def test_f42_later_safe_create_does_not_mask_earlier(self):
+        p = self.make("ddlorder", owned=("t_a", "t_b"))
+        p.put("sql/schema.sql", "CREATE TABLE t_a (id INT);\n"
+                                "CREATE TABLE IF NOT EXISTS t_b (id INT);\n")
+        self._java(p, "sql/schema.sql")
+        res = p.scan()
+        tables = {i["table"] for i in res["art"]["ddl_idempotency_issues"]
+                  if i["issue"] == "NO_IF_NOT_EXISTS_GENERIC"}
+        self.assertEqual(tables, {"t_a"})
+
+    def test_f42_multiline_create_detected(self):
+        p = self.make("ddlml", owned=("t_b",))
+        p.put("sql/schema.sql", "CREATE TABLE\n  t_b\n  (id INT);\n")
+        self._java(p, "sql/schema.sql")
+        res = p.scan()
+        tables = {i["table"] for i in res["art"]["ddl_idempotency_issues"]
+                  if i["issue"] == "NO_IF_NOT_EXISTS_GENERIC"}
+        self.assertIn("t_b", tables)
+
+    # -- F-41/F-42: UNKNOWN complex SQL must not fake PASS -------------------
+    def test_unknown_complex_sql_non_pass(self):
+        p = self.make("unk", owned=("t",))
+        p.put("sql/proc.sql", "DELIMITER //\nCREATE PROCEDURE p() BEGIN\n"
+                              "INSERT INTO t VALUES (1); END//\n")
+        self._java(p, "sql/proc.sql")
+        res = p.scan()
+        self.assertNotEqual(res["art"]["execution_status"], "PASS")
+        seed_unknown = [i for i in res["art"]["seed_uniqueness_issues"]
+                        if i.get("dialect_check") == "UNKNOWN"]
+        self.assertTrue(seed_unknown)
+        self.assertIn("UNKNOWN", res["stdout"][:5000])
+        self.assertNotEqual(p.classify(res), "PASS")
+
+    # -- F-43: deletion consumer recovery ------------------------------------
+    def test_f43_deleted_consumer_recovery(self):
+        p = self.make("del")
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n"
+                              "INSERT IGNORE INTO t VALUES (1);\n")
+        self._java(p, "sql/seed.sql")
+        self._git_init(p)
+        p.git("rm", "-q", "sql/seed.sql")               # staged deletion
+        res = p.scan()
+        impacts = res["art"]["deletion_impacts"]
+        hit = [i for i in impacts if i["deleted_path"] == "sql/seed.sql"]
+        self.assertTrue(hit)
+        self.assertTrue(hit[0]["consumers"])            # gap fixed: non-empty
+        self.assertEqual(hit[0]["consumer_count"], len(hit[0]["consumers"]))
+        self.assertEqual(hit[0]["source"], "staged")
+        self.assertIn("NEW missing (deleted)", res["stdout"][:5000])
+        self.assertEqual(p.classify(res), "REVIEW")
+
+    def test_f43_deleted_asset_type_and_historical_tables(self):
+        p = self.make("deltype", owned=("t_hist",))
+        p.put("sql/schema.sql", "CREATE TABLE t_hist (id INT);\n")
+        self._java(p, "sql/schema.sql")
+        self._git_init(p)
+        p.git("rm", "-q", "sql/schema.sql")
+        res = p.scan()
+        hit = [i for i in res["art"]["deletion_impacts"]
+               if i["deleted_path"] == "sql/schema.sql"][0]
+        self.assertTrue(hit["is_asset"])                # .sql => asset
+        self.assertIn("t_hist", hit["tables"])          # recovered from git HEAD
+        self.assertTrue(hit["consumers"])
+
+    def test_f43_same_name_different_dirs_no_basename_guess(self):
+        p = self.make("delname")
+        p.put("sql/a/data.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        p.put("sql/b/data.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self._java(p, "sql/a/data.sql")
+        self._git_init(p)
+        p.git("rm", "-q", "sql/a/data.sql")
+        res = p.scan()
+        paths = {i["deleted_path"] for i in res["art"]["deletion_impacts"]}
+        self.assertIn("sql/a/data.sql", paths)
+        self.assertNotIn("sql/b/data.sql", paths)       # sibling not deleted
+        hit = [i for i in res["art"]["deletion_impacts"]
+               if i["deleted_path"] == "sql/a/data.sql"][0]
+        self.assertIn("ruoyi-system/src/test/java/DemoTest.java", hit["consumers"])
+        self.assertTrue((p.tmp / "sql" / "b" / "data.sql").is_file())  # sibling intact
+
+    def test_f43_staged_vs_unstaged_distinction(self):
+        p = self.make("delstate")
+        p.put("sql/staged.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        p.put("sql/unstaged.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self._java(p, "sql/staged.sql", "S")
+        self._java(p, "sql/unstaged.sql", "U")
+        self._git_init(p)
+        p.git("rm", "-q", "sql/staged.sql")             # staged
+        (p.tmp / "sql" / "unstaged.sql").unlink()       # unstaged (worktree only)
+        res = p.scan()
+        src = {i["deleted_path"]: i["source"] for i in res["art"]["deletion_impacts"]}
+        self.assertEqual(src.get("sql/staged.sql"), "staged")
+        self.assertEqual(src.get("sql/unstaged.sql"), "unstaged")
+
+    def test_f43_committed_deletion_distinct(self):
+        p = self.make("delcommit")
+        p.put("sql/gone.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        self._java(p, "sql/gone.sql")
+        self._git_init(p)
+        p.git("rm", "-q", "sql/gone.sql")
+        p.git("commit", "-q", "-m", "delete gone")      # committed deletion
+        res = p.scan()
+        hit = [i for i in res["art"]["deletion_impacts"]
+               if i["deleted_path"] == "sql/gone.sql"]
+        self.assertTrue(hit)
+        self.assertEqual(hit[0]["source"], "committed")
+        self.assertTrue(hit[0]["consumers"])
+
+    # -- §7 Gate: JSON artifact statistical consistency ----------------------
+    def test_gate_json_artifact_consistency(self):
+        p = self.make("cons", owned=("t_a", "t_b"))
+        p.put("sql/seed.sql", "INSERT IGNORE INTO t_a VALUES (1);\n"
+                              "INSERT INTO t_b VALUES (2);\n")
+        self._java(p, "sql/seed.sql")
+        res = p.scan()
+        art, leg = res["art"], res["legacy"]
+        self.assertEqual(art["summary"]["seed_issues"],
+                         len(art["seed_uniqueness_issues"]))
+        self.assertEqual(art["summary"]["missing_fixtures"],
+                         len(art["missing_fixtures"]))
+        for k in ("version", "checker", "execution_status", "reverse_index",
+                  "wildcard_consumers", "missing_fixtures",
+                  "seed_uniqueness_issues", "ddl_idempotency_issues", "ddl_ownership"):
+            self.assertIn(k, leg)
+        self.assertEqual(leg["execution_status"], art["execution_status"])
+        self.assertEqual(leg["seed_uniqueness_issues"], art["seed_uniqueness_issues"])
+        self.assertEqual(leg["missing_fixtures"], art["missing_fixtures"])
+
+
+if __name__ == "__main__":
+    unittest.main()

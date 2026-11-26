@@ -1,370 +1,847 @@
 #!/usr/bin/env python3
-"""
-AEGIS v0.2 Phase 3-A — Test Asset Governance Checker
-Observe mode. Builds reverse index of tests → assets, detects deletions, missing fixtures.
+"""AEGIS v1.1 P2-D — Project-aware Asset Checker.
 
-Capabilities:
-- File reference reverse index (test → SQL → DDL → seed data)
-- Deletion impact analysis (which tests break if file is deleted)
-- Missing fixture detection (referenced files that don't exist)
-- DDL ↔ table ownership mapping
-- Seed data uniqueness check (idempotent INSERT patterns)
+Replaces the v0.2 P3-A hardcoded scanner. Project root and module roots ALWAYS
+come from core.loader.load_config(); never os.getcwd() root inference, never a
+second config parser, never hardcoded RuoYi-Vue / ruoyi-system / sql paths.
+
+Frozen consumer contracts (verified, NOT modified by P2-D):
+  * gate-check.run_asset_check() = run_checker("asset-check.py", timeout=30)
+    -> NO args, NO --json, cwd = project root. Default mode MUST be production
+       "scan". run_checker maps exit 0 -> status PASS, exit != 0 -> FAIL.
+       classify_gate("asset") then text-matches stdout[:5000]:
+           "NEW missing" or "MISSING" -> REVIEW; else PASS.
+    => production scan keeps those exact markers; key markers are emitted within
+       the first 5000 stdout chars. BLOCKED / zero-scan use a non-zero exit so the
+       frozen gate yields a non-PASS (FAIL). Structured BLOCKED consumption is P2-F.
+  * baseline-check.build_baseline_snapshot() reads p3a-scan.json and consumes
+    reverse_index / wildcard_consumers / missing_fixtures / seed_uniqueness_issues
+    / ddl_idempotency_issues. => the legacy artifact keeps exactly those keys.
+
+Dialect policy (task §5, route B / zero schema extension): no dialect field exists
+in the schema, so dialect-specific verdicts (MySQL SP guard, INSERT IGNORE strict
+rules, ...) are reported SKIPPED / UNKNOWN with a reason; generic checks still run.
+A skipped dialect check is never disguised as a PASS.
+
+Production purity (task §7): scan never injects synthetic references, never mutates
+the index, never fabricates MISSING. All simulated scenarios live in the unittest
+fixtures (test_asset_check.py) on temporary projects.
 """
 
-import os, re, sys, json
-from collections import defaultdict
+import os
+import re
+import sys
+import json
+import fnmatch
+import argparse
+import subprocess
 from pathlib import Path
+from datetime import datetime
+from collections import defaultdict
 
-ROOT = os.getcwd()
-TEST_ROOT = f"{ROOT}/RuoYi-Vue/ruoyi-system/src/test"
-SQL_ROOT = f"{ROOT}/RuoYi-Vue/sql"
-MAPPER_ROOT = f"{ROOT}/RuoYi-Vue/ruoyi-system/src/main/resources/mapper"
+AEGIS_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(AEGIS_DIR))
+from core.loader import load_config            # noqa: E402
 
-# ---- 1. Scan test files for SQL/asset references ----
+VERSION = "1.1.0-p2d1"
+DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
+ARTIFACT_RELPATH = ".aegis/assessments/architecture/phase3-asset-gate.json"
+LEGACY_ARTIFACT_RELPATH = ".aegis/assessments/architecture/p3a-scan.json"
 
-def scan_test_file(filepath):
-    """Extract file path references from a test Java file."""
-    refs = []
-    with open(filepath) as f:
-        content = f.read()
+STATUS_PASS = "PASS"
+STATUS_FINDINGS = "COMPLETED_WITH_FINDINGS"
+STATUS_BLOCKED = "BLOCKED"
+STATUS_UNKNOWN = "UNKNOWN"
+STATUS_SKIPPED = "SKIPPED"
 
-    # Pattern: literal file paths in strings
-    # "sql/xxx.sql", "resources/xxx.json", "RuoYi-Vue/sql/xxx"
-    for m in re.finditer(r'["\'](?:sql/[\w./_-]+\.sql|[\w/_-]*\.sql|[\w/_-]*\.json|[\w/_-]*\.csv|[\w/_-]*\.yaml)["\']', content):
-        refs.append(("LITERAL", m.group(0).strip("'\"")))
+ASSET_EXTS = {".sql", ".ddl", ".json", ".csv", ".yaml", ".yml"}
+TEST_LANG = {
+    ".java": "java",
+    ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "typescript", ".mts": "typescript", ".cts": "typescript",
+    ".py": "python",
+}
+# Non-code files that may sit under test_roots but are fixtures/resources, not test
+# code: they must NOT be reported as an unsupported test language.
+RESOURCE_EXTS = ASSET_EXTS | {
+    ".xml", ".properties", ".txt", ".md", ".html", ".css", ".png", ".jpg", ".jpeg",
+    ".svg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".lock", ".gitkeep", ".bmp",
+}
+EXCLUDE_DIRS = {
+    ".git", ".aegis", "node_modules", "target", "dist", "build", "out", ".venv",
+    "venv", "env", "__pycache__", ".idea", ".gradle", ".mvn", "coverage", ".next",
+    ".nuxt", ".pytest_cache", ".mypy_cache", ".tox", "bower_components",
+}
 
-    # Pattern: Files.newDirectoryStream(sqlDir(), "*.sql")
-    if re.search(r'sqlDir\(\)|Files\.list\(sqlDir\(\)|newDirectoryStream\(sqlDir', content):
-        refs.append(("WILDCARD", "sql/*.sql"))
-
-    # Pattern: readModuleFile("sql/xxx.sql")
-    for m in re.finditer(r'readModuleFile\s*\(\s*"([^"]+)"', content):
-        refs.append(("MODULE_FILE", m.group(1)))
-
-    return refs
-
-
-def scan_sql_file(filepath):
-    """Extract table names and DDL statements from a SQL file."""
-    with open(filepath) as f:
-        content = f.read()
-
-    tables = set()
-    # CREATE TABLE / ALTER TABLE
-    for m in re.finditer(r'(?:CREATE|ALTER)\s+(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)', content, re.IGNORECASE):
-        tables.add(m.group(1).lower())
-
-    # Procedural checks
-    has_sp_guard = 'CREATE PROCEDURE' in content or 'DELIMITER' in content
-    has_insert_ignore = 'INSERT IGNORE' in content
-    has_on_duplicate = 'ON DUPLICATE KEY' in content
-    has_replace = 'REPLACE INTO' in content
-    has_signal = 'SIGNAL' in content
-
-    return {
-        "file": filepath,
-        "tables": list(tables),
-        "has_sp_guard": has_sp_guard,
-        "has_insert_ignore": has_insert_ignore,
-        "has_on_duplicate": has_on_duplicate,
-        "has_replace": has_replace,
-        "has_signal": has_signal,
-    }
+# Generic idempotency clauses recognised across dialects (heuristic only; the
+# dialect-specific strict verdict is SKIPPED when no dialect is configured).
+SEED_GUARD_RE = re.compile(
+    r"INSERT\s+IGNORE|ON\s+DUPLICATE\s+KEY|REPLACE\s+INTO|ON\s+CONFLICT|"
+    r"INSERT\s+OR\s+IGNORE|INSERT\s+OR\s+REPLACE|MERGE\s+INTO", re.IGNORECASE)
+INSERT_RE = re.compile(r"\bINSERT\s+INTO\b", re.IGNORECASE)
+CREATE_TABLE_RE = re.compile(
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([`\"]?[\w.]+[`\"]?)", re.IGNORECASE)
+CREATE_VIEW_RE = re.compile(
+    r"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?([`\"]?[\w.]+[`\"]?)",
+    re.IGNORECASE)
+ALTER_TABLE_RE = re.compile(r"ALTER\s+TABLE\s+([`\"]?[\w.]+[`\"]?)", re.IGNORECASE)
+IF_NOT_EXISTS_RE = re.compile(r"IF\s+NOT\s+EXISTS", re.IGNORECASE)
+OR_REPLACE_RE = re.compile(r"OR\s+REPLACE", re.IGNORECASE)
+SP_GUARD_RE = re.compile(r"CREATE\s+PROCEDURE|DELIMITER|\bSIGNAL\b", re.IGNORECASE)
+# Per-statement detectors (F-41/F-42): matched against the comment/string-blanked
+# skeleton of EACH statement, never a file-level search or fixed char window.
+SEED_STMT_RE = re.compile(r"\bINSERT\b|\bREPLACE\s+INTO\b|\bMERGE\s+INTO\b", re.IGNORECASE)
+CREATE_TABLE_STMT_RE = re.compile(r"\bCREATE\s+(?:TEMPORARY\s+)?TABLE\b", re.IGNORECASE)
+QUOTED_RE = re.compile(r"""["'`]([^"'`\n]+)["'`]""")
+READ_CALL_RE = re.compile(
+    r"(readModuleFile|getResourceAsStream|newDirectoryStream|Files\.list|readFileSync|"
+    r"readFile|createReadStream|open|Path|read_csv|read_sql|glob|loadFixture|fixture)"
+    r"\s*\(\s*[\"'`]([^\"'`]+)[\"'`]", re.IGNORECASE)
 
 
-# ---- 2. Build reverse index ----
+def _rel(p, root):
+    try:
+        return Path(p).resolve().relative_to(Path(root).resolve()).as_posix()
+    except ValueError:
+        return Path(p).as_posix()
 
-def build_reverse_index():
-    """Build {asset_path: [consuming_test_files]} index."""
-    index = defaultdict(list)
 
-    # Scan test files
-    for root_dir, dirs, files in os.walk(TEST_ROOT):
-        for fname in files:
-            if not fname.endswith(".java"):
+def _norm_table(name):
+    n = name.strip().strip("`\"").lower()
+    return n.split(".")[-1]
+
+
+def _path_match(a, b):
+    """Full-path equality or directory-boundary suffix; never bare basename."""
+    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+
+
+# ---- discovery -------------------------------------------------------------
+
+def _within_root(path, root_real):
+    """F-40: True iff the normalized REAL path (symlinks resolved) stays inside
+    the project root. Lexical '..' escapes and symlinks pointing outside fail."""
+    try:
+        rp = Path(path).resolve()
+        rp.relative_to(root_real)
+        return True
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def _sql_statements(text):
+    """Split SQL into top-level statements respecting strings / comments /
+    dollar-quoted blocks. NEVER a naive split(';').
+
+    Returns (statements, reliable). Each statement = {text, skeleton, line};
+    skeleton blanks string literals and comments so keywords inside them cannot
+    masquerade as guards. reliable=False for DELIMITER directives, stored
+    procedure/function/trigger bodies, or unterminated constructs — callers MUST
+    report UNKNOWN and never guess PASS (F-41/F-42).
+    """
+    if re.search(r"(?im)^\s*DELIMITER\b", text) or \
+       re.search(r"(?i)\bCREATE\s+(PROCEDURE|FUNCTION|TRIGGER)\b", text):
+        return [], False
+    stmts = []
+    n = len(text)
+    i = 0
+    line = 1
+    buf, skel = [], []
+    start_line = None
+    state = None          # None | ' | " | ` | -- | # | /* | $
+    dollar_tag = ""
+    reliable = True
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state is None:
+            if ch == "\n":
+                line += 1
+                buf.append(ch); skel.append(ch); i += 1; continue
+            if ch in ("'", '"', '`'):
+                state = ch
+                if start_line is None:
+                    start_line = line
+                buf.append(ch); skel.append(" "); i += 1; continue
+            if ch == "-" and nxt == "-":
+                state = "--"; i += 2; continue
+            if ch == "#":
+                state = "#"; i += 1; continue
+            if ch == "/" and nxt == "*":
+                state = "/*"; i += 2; continue
+            if ch == "$":
+                m = re.match(r"\$([A-Za-z_0-9]*)\$", text[i:])
+                if m:
+                    state = "$"; dollar_tag = m.group(0)
+                    if start_line is None:
+                        start_line = line
+                    buf.append(dollar_tag); skel.append(" ")
+                    i += len(dollar_tag); continue
+            if ch == ";":
+                sk = "".join(skel)
+                if sk.strip():
+                    stmts.append({"text": "".join(buf), "skeleton": sk,
+                                  "line": start_line or line})
+                buf, skel, start_line = [], [], None
+                i += 1; continue
+            if start_line is None and not ch.isspace():
+                start_line = line
+            buf.append(ch); skel.append(ch); i += 1; continue
+        if state in ("'", '"', '`'):
+            buf.append(ch)
+            if ch == "\\" and state in ("'", '"') and i + 1 < n:
+                buf.append(text[i + 1]); i += 2; continue
+            if ch == state:
+                if state == "'" and nxt == "'":
+                    buf.append(nxt); i += 2; continue
+                state = None
+            if ch == "\n":
+                line += 1
+            i += 1; continue
+        if state in ("--", "#"):
+            if ch == "\n":
+                line += 1; state = None; buf.append(ch); skel.append(ch)
+            i += 1; continue
+        if state == "/*":
+            if ch == "*" and nxt == "/":
+                state = None; i += 2; continue
+            if ch == "\n":
+                line += 1
+            i += 1; continue
+        if state == "$":
+            if text[i:i + len(dollar_tag)] == dollar_tag:
+                buf.append(dollar_tag); state = None; i += len(dollar_tag); continue
+            if ch == "\n":
+                line += 1
+            buf.append(ch); i += 1; continue
+    if state is not None:
+        reliable = False
+    sk = "".join(skel)
+    if sk.strip():
+        stmts.append({"text": "".join(buf), "skeleton": sk, "line": start_line or line})
+    return stmts, reliable
+
+
+def discover_assets(project_root):
+    """Walk the configured project root for asset files; dedup by realpath."""
+    assets = {}
+    root = Path(project_root).resolve()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDE_DIRS)
+        for fn in sorted(filenames):
+            ext = os.path.splitext(fn)[1].lower()
+            if ext not in ASSET_EXTS:
                 continue
-            fpath = os.path.join(root_dir, fname)
-            refs = scan_test_file(fpath)
-            test_rel = fpath.replace(TEST_ROOT + "/", "")
-            for ref_type, ref_path in refs:
-                if ref_type == "WILDCARD":
-                    # Track which tests scan the entire sql/ directory
-                    index["WILDCARD:sql/*.sql"].append(test_rel)
-                else:
-                    # Resolve relative path to absolute
-                    if ref_path.startswith("sql/"):
-                        abs_ref = os.path.join(SQL_ROOT, os.path.basename(ref_path))
-                        resolved = ref_path  # keep as relative
-                    elif ref_path.startswith("RuoYi-Vue/sql/"):
-                        resolved = ref_path.replace("RuoYi-Vue/sql/", "sql/")
+            ap = Path(dirpath) / fn
+            rp = _rel(ap, root)
+            assets.setdefault(rp, str(ap.resolve()))
+    return assets
+
+
+def discover_tests(cfg, project_root):
+    """Per-module test_roots, multi-language. Returns (tests, gaps, missing_roots).
+
+    tests: list of {relpath, abspath, language, module_id}
+    gaps:  unsupported test-language capability gaps (never silently ignored)
+    missing_roots: configured test_roots that do not exist
+    """
+    tests, gaps, missing_roots = [], [], []
+    seen = set()
+    root = Path(project_root).resolve()
+    for m in sorted(cfg.modules, key=lambda x: x.module_id):
+        if not m.test_roots:
+            missing_roots.append({"module_id": m.module_id, "test_root": None,
+                                  "reason": "no test_roots declared"})
+            continue
+        for tr in m.test_roots:
+            trp = Path(tr)
+            if not trp.is_dir():
+                missing_roots.append({"module_id": m.module_id,
+                                      "test_root": _rel(tr, root),
+                                      "reason": "configured test_root missing"})
+                continue
+            for dirpath, dirnames, filenames in os.walk(trp):
+                dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDE_DIRS)
+                for fn in sorted(filenames):
+                    ext = os.path.splitext(fn)[1].lower()
+                    ap = (Path(dirpath) / fn).resolve()
+                    if str(ap) in seen:
+                        continue
+                    seen.add(str(ap))
+                    rp = _rel(ap, root)
+                    if ext in TEST_LANG:
+                        tests.append({"relpath": rp, "abspath": str(ap),
+                                      "language": TEST_LANG[ext], "module_id": m.module_id})
+                    elif ext in RESOURCE_EXTS or ext == "":
+                        continue  # fixture/resource, not test code
                     else:
-                        resolved = ref_path
-                    index[resolved].append(test_rel)
+                        gaps.append({"file": rp, "module_id": m.module_id,
+                                     "extension": ext,
+                                     "reason": "unsupported test language"})
+    return tests, gaps, missing_roots
 
-    return index
 
+# ---- reference extraction & resolution -------------------------------------
 
-def build_ddl_ownership():
-    """Build {table_name: [creating_sql_files]} ownership index."""
-    ownership = defaultdict(list)
-    for fname in sorted(os.listdir(SQL_ROOT)):
-        if not fname.endswith(".sql"):
+def extract_references(text):
+    """Generic multi-language resource reference extraction.
+
+    Returns list of (ref, ref_type). Captures quoted asset literals, wildcard
+    globs and file-read / helper-call path arguments (Java / JS / TS / Python).
+    """
+    refs = {}
+    for m in READ_CALL_RE.finditer(text):
+        path = m.group(2).strip()
+        if path:
+            refs[path] = "WILDCARD" if ("*" in path or "?" in path) else "READ_CALL"
+    for m in QUOTED_RE.finditer(text):
+        lit = m.group(1).strip()
+        if not lit or lit in refs:
             continue
-        fpath = os.path.join(SQL_ROOT, fname)
-        info = scan_sql_file(fpath)
-        for table in info["tables"]:
-            ownership[table].append({
-                "file": f"sql/{fname}",
-                "has_sp_guard": info["has_sp_guard"],
-                "has_insert_ignore": info["has_insert_ignore"],
-                "has_signal": info["has_signal"],
-            })
-    return ownership
+        low = lit.lower()
+        is_glob = "*" in lit or "?" in lit
+        ends_asset = any(low.endswith(e) for e in ASSET_EXTS)
+        glob_asset = is_glob and any(fnmatch.fnmatch(low, "*" + e) for e in ASSET_EXTS)
+        if ends_asset or glob_asset:
+            refs[lit] = "WILDCARD" if is_glob else "LITERAL"
+    return [(r, t) for r, t in sorted(refs.items())]
 
 
-# ---- 3. Detection functions ----
+def _resolve_literal(ref, test, assets, project_root):
+    """Resolve a literal reference to a project-root-relative asset path.
 
-def check_deletion_impact(index, deleted_path):
-    """Which tests would break if this file is deleted?"""
-    key = deleted_path
-    # Also try sql/ prefix
-    if not deleted_path.startswith("sql/") and deleted_path.endswith(".sql"):
-        key = f"sql/{os.path.basename(deleted_path)}"
+    Never bare-basename: exact relpath, directory-boundary suffix, or base/ref
+    existence. Same-name assets in different dirs are disambiguated by the test's
+    module context; if still ambiguous, flag AMBIGUOUS rather than guess.
 
-    consumers = index.get(key, [])
-    if not consumers:
-        # Try matching by basename
-        basename = os.path.basename(deleted_path)
-        for k, v in index.items():
-            if k.endswith(basename):
-                consumers.extend(v)
+    F-40: every accepted target's REAL path (symlinks resolved, '..' collapsed)
+    must stay inside project_root. An existing target outside the root yields
+    OUT_OF_BOUNDS (an explicit finding) — never RESOLVED / fake PASS.
+    """
+    root = Path(project_root).resolve()
+    r = ref.replace("\\", "/")
+    while r.startswith("./"):
+        r = r[2:]
+    # absolute path: boundary-checked on the real path
+    if os.path.isabs(ref):
+        if Path(ref).exists():
+            if _within_root(ref, root):
+                rp = _rel(ref, root)
+                return "RESOLVED", rp, [rp]
+            return "OUT_OF_BOUNDS", None, [str(Path(ref).resolve())]
+        return "MISSING", None, []
+    # exact project-relative (assets values are resolved real paths)
+    if r in assets:
+        if _within_root(assets[r], root):
+            return "RESOLVED", r, [r]
+        return "OUT_OF_BOUNDS", None, [str(Path(assets[r]).resolve())]
+    # base/ref existence (relative to project root, test dir); '..' preserved
+    bases = [root, Path(test["abspath"]).parent]
+    outside = []
+    for cand in bases:
+        fp = cand / ref
+        if fp.is_file():
+            if _within_root(fp, root):
+                rp = _rel(fp, root)
+                return "RESOLVED", rp, [rp]
+            outside.append(str(fp.resolve()))
+    if outside:
+        return "OUT_OF_BOUNDS", None, sorted(set(outside))
+    # directory-boundary suffix match against discovered assets (within root only)
+    matches = sorted(a for a in assets
+                     if (a == r or a.endswith("/" + r)) and _within_root(assets[a], root))
+    if len(matches) == 1:
+        return "RESOLVED", matches[0], matches
+    if len(matches) > 1:
+        # disambiguate by the referencing test's module path context
+        mod_ctx = [a for a in matches if a.startswith(test.get("module_path", "") + "/")] \
+            if test.get("module_path") else []
+        if len(mod_ctx) == 1:
+            return "RESOLVED", mod_ctx[0], matches
+        return "AMBIGUOUS", None, matches
+    return "MISSING", None, []
 
-    return list(set(consumers))
+
+def _resolve_wildcard(ref, assets, project_root):
+    r = ref.replace("\\", "/")
+    while r.startswith("./"):
+        r = r[2:]
+    root = Path(project_root).resolve()
+    # Full-path glob or directory-boundary suffix glob; never bare-basename matching.
+    # F-40: every match must stay inside the project root on its real path.
+    return sorted(a for a in assets
+                  if (fnmatch.fnmatch(a, r) or fnmatch.fnmatch(a, "*/" + r))
+                  and _within_root(assets[a], root))
 
 
-def check_missing_fixtures(index):
-    """Find test references to files that don't exist."""
-    missing = []
-    for ref_path, consumers in index.items():
-        if ref_path.startswith("WILDCARD:"):
+def build_references(tests, assets, cfg, project_root):
+    """Scan every test file; build reverse index, missing, ambiguous, wildcards."""
+    root = Path(project_root).resolve()
+    mod_path = {m.module_id: _rel(m.module_path, root) for m in cfg.modules}
+    reverse_index = defaultdict(set)
+    wildcard_consumers = []
+    missing, ambiguous, references, out_of_bounds = [], [], [], []
+    for t in tests:
+        try:
+            text = Path(t["abspath"]).read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            missing.append({"reference": t["relpath"], "test": t["relpath"],
+                            "status": "UNREADABLE", "reason": str(exc)})
             continue
-        # Resolve to absolute
-        if ref_path.startswith("sql/"):
-            abs_path = os.path.join(SQL_ROOT, os.path.basename(ref_path))
-        else:
-            abs_path = os.path.join(ROOT, ref_path)
-        if not os.path.exists(abs_path):
-            missing.append({
-                "referenced_path": ref_path,
-                "consumers": consumers,
-                "status": "MISSING",
-            })
-    return missing
-
-
-def check_seed_uniqueness(ddl_ownership):
-    """Check seed data (INSERT statements) for idempotency protections."""
-    findings = []
-    for fname in sorted(os.listdir(SQL_ROOT)):
-        if not fname.endswith(".sql"):
-            continue
-        fpath = os.path.join(SQL_ROOT, fname)
-        with open(fpath) as f:
-            content = f.read()
-
-        # Count INSERT vs INSERT IGNORE / REPLACE INTO / ON DUPLICATE KEY
-        raw_inserts = len(re.findall(r'INSERT\s+INTO\s+(\w+)', content))
-        safe_inserts = len(re.findall(r'INSERT\s+IGNORE\s+INTO\s+(\w+)', content))
-        dup_inserts = len(re.findall(r'ON\s+DUPLICATE\s+KEY', content))
-
-        if raw_inserts > 0 and safe_inserts == 0 and dup_inserts == 0:
-            raw_tables = re.findall(r'INSERT\s+INTO\s+(\w+)', content)
-            findings.append({
-                "file": f"sql/{fname}",
-                "issue": "NO_IDEMPOTENCY",
-                "tables": list(set(raw_tables)),
-                "insert_count": raw_inserts,
-                "detail": "Raw INSERT found without INSERT IGNORE or ON DUPLICATE KEY. Re-execution may fail on unique constraint.",
-            })
-
-    return findings
-
-
-def check_ddl_idempotency(ddl_ownership):
-    """Check DDL scripts for idempotency protection (SP + type guard + SIGNAL)."""
-    findings = []
-    for fname in sorted(os.listdir(SQL_ROOT)):
-        if not fname.endswith(".sql"):
-            continue
-        fpath = os.path.join(SQL_ROOT, fname)
-        info = scan_sql_file(fpath)
-        if info["tables"] and not info["has_sp_guard"]:
-            findings.append({
-                "file": f"sql/{fname}",
-                "issue": "NO_SP_GUARD",
-                "tables": info["tables"],
-                "detail": "DDL has CREATE/ALTER but no SP guard (CREATE PROCEDURE/DELIMITER) for idempotency.",
-            })
-
-    return findings
-
-
-# ---- 4. Test Matrix ----
-
-def print_section(title):
-    print(f"\n{'='*60}")
-    print(f"  {title}")
-    print(f"{'='*60}")
-
-
-def test_matrix():
-    """Run all 7 test scenarios."""
-    print_section("AEGIS P3-A — Test Asset Governance Scan")
-    print(f"  Code root: {ROOT}")
-    print(f"  Test files: {sum(1 for _ in Path(TEST_ROOT).rglob('*.java'))}")
-    print(f"  SQL files:  {len(os.listdir(SQL_ROOT))}")
-
-    # Build data
-    index = build_reverse_index()
-    ddl_ownership = build_ddl_ownership()
-
-    # Test 1: Delete a SQL file referenced by tests
-    print_section("Test 1: Delete referenced SQL → detect consumers")
-    # Find a SQL file that's referenced
-    referenced = {k: v for k, v in index.items() if not k.startswith("WILDCARD:")}
-    if referenced:
-        example_key = list(referenced.keys())[0]
-        consumers = check_deletion_impact(index, example_key)
-        status = "PASS" if consumers else "FAIL"
-        print(f"  [{status}] Deleting {example_key}")
-        print(f"         Consumers ({len(consumers)}): {', '.join(consumers[:3])}")
-        if len(consumers) > 3:
-            print(f"         ...and {len(consumers)-3} more")
-    else:
-        print(f"  [SKIP] No direct SQL references found in test files")
-
-    # Test 2: Delete a file with no references → no false positive
-    print_section("Test 2: Delete unreferenced file → no false positive")
-    # Find a SQL file that's NOT referenced
-    all_sql = set(os.listdir(SQL_ROOT))
-    ref_basenames = set()
-    for k in index:
-        if k.endswith(".sql"): 
-            ref_basenames.add(os.path.basename(k))
-    unreferenced = all_sql - ref_basenames
-    if unreferenced:
-        example = f"sql/{list(unreferenced)[0]}"
-        consumers = check_deletion_impact(index, example)
-        status = "PASS" if not consumers else "FAIL (false positive)"
-        print(f"  [{status}] Deleting {example}")
-        print(f"         Consumers: {len(consumers)} (expected 0)")
-    else:
-        print(f"  [SKIP] No unreferenced SQL files — all 36 are referenced by tests")
-
-    # Test 3: Delete fixture referenced by multiple tests
-    print_section("Test 3: Multi-consumer deletion → list all")
-    multi = {k: v for k, v in referenced.items() if len(v) >= 2}
-    if multi:
-        example_key = sorted(multi.keys(), key=lambda x: -len(multi[x]))[0]
-        consumers = check_deletion_impact(index, example_key)
-        print(f"  [PASS] {example_key} consumed by {len(consumers)} tests:")
-        for c in consumers[:5]:
-            print(f"         - {c}")
-    else:
-        print(f"  [INFO] No multi-consumer SQL references found")
-
-    # Test 4: Delete DDL authority file → show rebuild impact
-    print_section("Test 4: Delete DDL file → show table rebuild impact")
-    ddl_files = [f for f in os.listdir(SQL_ROOT) if f.endswith(".sql")]
-    # Pick a file that creates tables
-    for fname in ddl_files:
-        tables = scan_sql_file(os.path.join(SQL_ROOT, fname))["tables"]
-        if tables:
-            print(f"  sql/{fname} creates tables: {', '.join(tables[:5])}")
-            consumers = check_deletion_impact(index, f"sql/{fname}")
-            if consumers:
-                print(f"         Also consumed by {len(consumers)} tests")
-            break
-
-    # Test 5: Modify seed data → check uniqueness
-    print_section("Test 5: Seed data idempotency check")
-    seed_issues = check_seed_uniqueness(ddl_ownership)
-    if seed_issues:
-        for issue in seed_issues:
-            print(f"  [WARN] {issue['file']}: {issue['issue']} on {issue['tables']}")
-            print(f"         {issue['detail']}")
-    else:
-        print(f"  [PASS] All seed INSERTs use INSERT IGNORE or ON DUPLICATE KEY")
-
-    # Test 6: Historical missing assets → EXISTING
-    print_section("Test 6: Missing fixture detection (EXISTING)")
-    missing = check_missing_fixtures(index)
-    if missing:
-        for m in missing:
-            print(f"  [EXISTING] {m['referenced_path']} referenced by {len(m['consumers'])} tests but file missing")
-            for c in m['consumers'][:3]:
-                print(f"            - {c}")
-    else:
-        print(f"  [PASS] All referenced files exist")
-
-    # Test 7: New missing asset → NEW (simulated)
-    print_section("Test 7: Simulated new missing asset")
-    fake_ref = "sql/nonexistent_new_feature.sql"
-    fake_consumers = ["test/FakeTest.java"]
-    index[fake_ref] = fake_consumers
-    missing_new = check_missing_fixtures(index)
-    new_missing = [m for m in missing_new if m["referenced_path"] == fake_ref]
-    # Clean up
-    del index[fake_ref]
-    if new_missing:
-        print(f"  [PASS] Detected new missing: {new_missing[0]['referenced_path']}")
-        print(f"         Status: {new_missing[0]['status']}")
-    else:
-        print(f"  [FAIL] New missing not detected")
-
-    # DDL idempotency
-    print_section("DDL Idempotency Summary")
-    ddl_issues = check_ddl_idempotency(ddl_ownership)
-    if ddl_issues:
-        for issue in ddl_issues[:5]:
-            print(f"  [WARN] {issue['file']}: NO_SP_GUARD — {', '.join(issue['tables'][:3])}")
-    else:
-        print(f"  [PASS] All DDL scripts have SP guards")
-
-    # ---- Output JSON ----
-    output = {
-        "version": "0.3.0-draft",
-        "mode": "observe",
-        "summary": {
-            "test_files_scanned": sum(1 for _ in Path(TEST_ROOT).rglob('*.java')),
-            "sql_files_scanned": len(os.listdir(SQL_ROOT)),
-            "references_found": len(index),
-            "missing_fixtures": len(missing),
-            "seed_issues": len(seed_issues),
-            "ddl_no_guard": len(ddl_issues),
-        },
-        "reverse_index": {k: v for k, v in index.items() if not k.startswith("WILDCARD:")},
-        "wildcard_consumers": index.get("WILDCARD:sql/*.sql", []),
-        "ddl_ownership": {k: [entry["file"] for entry in v] for k, v in ddl_ownership.items()},
-        "seed_uniqueness_issues": seed_issues,
-        "ddl_idempotency_issues": ddl_issues,
+        tctx = dict(t, module_path=mod_path.get(t["module_id"], ""))
+        for ref, rtype in extract_references(text):
+            entry = {"reference": ref, "ref_type": rtype, "test": t["relpath"],
+                     "module_id": t["module_id"], "language": t["language"]}
+            if rtype == "WILDCARD":
+                matches = _resolve_wildcard(ref, assets, project_root)
+                entry.update(status="WILDCARD", resolved=matches)
+                wildcard_consumers.append({"test": t["relpath"], "pattern": ref,
+                                           "matches": matches})
+                for a in matches:
+                    reverse_index[a].add(t["relpath"])
+                if not matches:
+                    entry["status"] = "MISSING"
+                    missing.append({"reference": ref, "test": t["relpath"],
+                                    "status": "MISSING", "ref_type": "WILDCARD"})
+            else:
+                status, resolved, cands = _resolve_literal(ref, tctx, assets, project_root)
+                entry.update(status=status, resolved=resolved, candidates=cands)
+                if status == "RESOLVED":
+                    reverse_index[resolved].add(t["relpath"])
+                elif status == "AMBIGUOUS":
+                    ambiguous.append(entry)
+                elif status == "OUT_OF_BOUNDS":
+                    out_of_bounds.append({"reference": ref, "test": t["relpath"],
+                                          "module_id": t["module_id"], "targets": cands})
+                else:
+                    missing.append({"reference": ref, "test": t["relpath"],
+                                    "status": "MISSING", "ref_type": rtype})
+            references.append(entry)
+    return {
+        "reverse_index": {k: sorted(v) for k, v in sorted(reverse_index.items())},
+        "wildcard_consumers": wildcard_consumers,
         "missing_fixtures": missing,
+        "ambiguous_references": ambiguous,
+        "out_of_bounds": out_of_bounds,
+        "references": references,
     }
 
-    json_path = f"{ROOT}/.aegis/assessments/architecture/p3a-scan.json"
-    os.makedirs(os.path.dirname(json_path), exist_ok=True)
-    with open(json_path, "w") as f:
-        json.dump(output, f, indent=2, ensure_ascii=False)
 
-    print_section("Output")
-    print(f"  JSON: {json_path}")
-    print(f"  References: {len(referenced)} direct + {len(index.get('WILDCARD:sql/*.sql', []))} wildcard tests")
-    print(f"  Missing fixtures: {len(missing)}")
-    print(f"  Seed issues: {len(seed_issues)}")
-    print(f"  DDL without guard: {len(ddl_issues)}")
+# ---- SQL / DDL analysis ----------------------------------------------------
 
-    return output
+def _tables_from_content(content):
+    tables = set()
+    for rx in (CREATE_TABLE_RE, CREATE_VIEW_RE, ALTER_TABLE_RE):
+        for m in rx.finditer(content):
+            tables.add(_norm_table(m.group(1)))
+    return sorted(tables)
+
+
+def scan_sql_tables(abspath):
+    try:
+        content = Path(abspath).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return [], ""
+    return _tables_from_content(content), content
+
+
+def build_ddl_ownership(assets, cfg):
+    ownership = {}
+    owners_by_table = defaultdict(list)
+    for m in cfg.modules:
+        for tbl in m.owned_tables:
+            owners_by_table[_norm_table(tbl)].append(m.module_id)
+    sql_assets = {rp: ap for rp, ap in assets.items()
+                  if os.path.splitext(rp)[1].lower() in (".sql", ".ddl")}
+    contents = {}
+    for rp, ap in sorted(sql_assets.items()):
+        tables, content = scan_sql_tables(ap)
+        contents[rp] = content
+        for tbl in tables:
+            entry = ownership.setdefault(tbl, {"files": [], "owners": [],
+                                               "unknown_owner": False})
+            if rp not in entry["files"]:
+                entry["files"].append(rp)
+    for tbl, entry in ownership.items():
+        entry["owners"] = sorted(set(owners_by_table.get(tbl, [])))
+        entry["unknown_owner"] = not entry["owners"]
+    return ownership, contents, sql_assets
+
+
+def check_seed_idempotency(contents):
+    """F-41: per-statement INSERT idempotency. A safe statement never masks an
+    unsafe one; line numbers preserved. Dialect-specific verdict SKIPPED;
+    un-splittable complex SQL -> UNKNOWN (never a fake PASS)."""
+    issues = []
+    for rp, content in sorted(contents.items()):
+        stmts, reliable = _sql_statements(content)
+        if not reliable:
+            issues.append({"file": rp, "issue": "UNKNOWN_STATEMENT_SPLIT",
+                           "dialect_check": "UNKNOWN",
+                           "reason": "complex SQL cannot be reliably split into statements"})
+            continue
+        for st in stmts:
+            skel = st["skeleton"]
+            if SEED_STMT_RE.search(skel) and not SEED_GUARD_RE.search(skel):
+                issues.append({"file": rp, "line": st["line"],
+                               "issue": "NO_IDEMPOTENCY_GENERIC", "dialect_check": "SKIPPED",
+                               "statement": st["text"].strip()[:120],
+                               "reason": "dialect not configured; generic heuristic only"})
+    return issues
+
+
+def check_ddl_idempotency(contents):
+    """F-42: per-CREATE-TABLE idempotency (no fixed 120-char window). Each CREATE
+    is checked independently; IF NOT EXISTS inside comments/strings cannot mask a
+    plain CREATE, and a later statement cannot mask an earlier one. Un-splittable
+    SQL -> UNKNOWN. MySQL SP-guard presence still reported (verdict SKIPPED)."""
+    issues = []
+    for rp, content in sorted(contents.items()):
+        stmts, reliable = _sql_statements(content)
+        if not reliable:
+            issues.append({"file": rp, "issue": "UNKNOWN_STATEMENT_SPLIT",
+                           "dialect_check": "UNKNOWN",
+                           "reason": "complex SQL cannot be reliably split into statements"})
+        else:
+            for st in stmts:
+                skel = st["skeleton"]
+                if CREATE_TABLE_STMT_RE.search(skel) and not IF_NOT_EXISTS_RE.search(skel):
+                    m = CREATE_TABLE_RE.search(skel)
+                    table = _norm_table(m.group(1)) if m else "(unknown)"
+                    issues.append({"file": rp, "line": st["line"], "table": table,
+                                   "issue": "NO_IF_NOT_EXISTS_GENERIC", "dialect_check": "SKIPPED",
+                                   "reason": "dialect not configured; generic heuristic only"})
+        if SP_GUARD_RE.search(content):
+            issues.append({"file": rp, "issue": "MYSQL_SP_GUARD_PRESENT",
+                           "dialect_check": "SKIPPED",
+                           "reason": "MySQL-specific SP guard not adjudicated without dialect"})
+    return issues
+
+
+# ---- deletion impact (real git state, no basename guessing) ----------------
+
+def git_deletions(project_root):
+    """Staged / unstaged / current-commit deletions, project-root-relative.
+
+    F-43: the three deletion states are distinguished and never mixed across
+    commits (committed = HEAD commit only). UNKNOWN if git is unavailable.
+    """
+    root = str(Path(project_root).resolve())
+    deleted = {}
+    cmds = [("staged", ["git", "diff", "--cached", "--name-only", "--diff-filter=D"]),
+            ("unstaged", ["git", "diff", "--name-only", "--diff-filter=D"]),
+            ("committed", ["git", "show", "--pretty=format:", "--name-only",
+                           "--diff-filter=D", "HEAD"])]
+    available = False
+    for source, cmd in cmds:
+        try:
+            res = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode != 0:
+            continue
+        available = True
+        for line in res.stdout.splitlines():
+            p = line.strip().replace("\\", "/")
+            if p:
+                deleted.setdefault(p, source)
+    return sorted(deleted.items()), available
+
+
+def _git_show_file(project_root, relpath):
+    """F-43: historical content of a deleted file (HEAD, then index). None if absent."""
+    root = str(Path(project_root).resolve())
+    for spec in (f"HEAD:{relpath}", f":{relpath}"):
+        try:
+            res = subprocess.run(["git", "show", spec], cwd=root,
+                                 capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode == 0 and res.stdout:
+            return res.stdout
+    return None
+
+
+def build_deletion_impacts(deleted, reverse_index, missing_fixtures, ownership,
+                           assets, project_root):
+    """F-43: recover consumers from reverse_index AND missing_fixtures (a ref that
+    broke because its asset was deleted lands in missing, not reverse_index).
+    Full project-root-relative path matching only — never basename guessing.
+    """
+    impacts = []
+    broken = []
+    for dpath, source in deleted:
+        consumers = set()
+        for resolved, refs in reverse_index.items():
+            if _path_match(resolved, dpath):
+                consumers.update(refs)
+        for mf in missing_fixtures:
+            ref = mf.get("reference", "")
+            if ref == dpath or _path_match(ref, dpath):
+                if mf.get("test"):
+                    consumers.add(mf["test"])
+        consumers = sorted(consumers)
+        tables = sorted(t for t, e in ownership.items()
+                        if any(_path_match(f, dpath) for f in e["files"]))
+        if not tables and os.path.splitext(dpath)[1].lower() in (".sql", ".ddl"):
+            hist = _git_show_file(project_root, dpath)
+            if hist:
+                tables = _tables_from_content(hist)
+        is_asset = os.path.splitext(dpath)[1].lower() in ASSET_EXTS
+        impact = {"deleted_path": dpath, "source": source,
+                  "consumers": consumers, "consumer_count": len(consumers),
+                  "tables": tables, "is_asset": is_asset}
+        impacts.append(impact)
+        if consumers:
+            broken.append({"reference": dpath, "test": consumers[0],
+                           "status": "DELETED", "consumers": consumers,
+                           "source": source})
+    return impacts, broken
+
+
+# ---- report ----------------------------------------------------------------
+
+def _report(status, project_root, **kw):
+    base = {
+        "checker": "asset", "version": VERSION, "execution_status": status,
+        "project_root": str(project_root), "timestamp": datetime.now().isoformat(),
+        "summary": {}, "scanned_modules": [], "test_files_scanned": 0,
+        "assets_scanned": 0, "references_found": 0, "missing_fixtures": [],
+        "deletion_impacts": [], "ddl_ownership": {}, "seed_issues": [],
+        "ddl_issues": [], "unsupported_details": [], "reasons": [],
+        "dialect_check_status": "SKIPPED", "ambiguous_references": [],
+        "out_of_bounds": [], "reverse_index": {}, "wildcard_consumers": [],
+        "seed_uniqueness_issues": [], "ddl_idempotency_issues": [],
+    }
+    base.update(kw)
+    return base
+
+
+def scan_project(config_path):
+    cfg_result = load_config(str(config_path))
+    cfg = cfg_result.config
+    project_root = (Path(cfg.project_root).resolve() if cfg
+                    else Path(config_path).resolve().parent.parent)
+    if cfg is None:
+        reasons = ["config could not be loaded"]
+        for iss in cfg_result.issues:
+            reasons.append(f"{getattr(iss.code, 'value', iss.code)}: {iss.message}")
+        return _report(STATUS_BLOCKED, project_root, reasons=reasons)
+
+    settings = (cfg.governance.checker_settings or {}).get("asset") or {}
+    if not settings.get("enabled", True):
+        return _report(STATUS_SKIPPED, project_root,
+                       reasons=["asset checker disabled by checker_settings.asset.enabled"])
+
+    try:
+        assets = discover_assets(project_root)
+        tests, gaps, missing_roots = discover_tests(cfg, project_root)
+        refs = build_references(tests, assets, cfg, project_root)
+        ownership, contents, sql_assets = build_ddl_ownership(assets, cfg)
+        seed_issues = check_seed_idempotency(contents)
+        ddl_issues = check_ddl_idempotency(contents)
+        deleted, git_ok = git_deletions(project_root)
+        impacts, broken = build_deletion_impacts(deleted, refs["reverse_index"],
+                                                 refs["missing_fixtures"], ownership,
+                                                 assets, project_root)
+    except Exception as exc:                       # Tier-1: never crash silently
+        return _report(STATUS_UNKNOWN, project_root,
+                       reasons=[f"asset scan failed: {type(exc).__name__}: {exc}"])
+
+    deleted_paths = {d for d, _ in deleted}
+    missing = [m for m in refs["missing_fixtures"]
+               if not any(_path_match(m.get("reference", ""), d)
+                          for d in deleted_paths)] + broken
+    reasons = []
+    dialect_reason = "dialect not configured; dialect-specific checks SKIPPED (route B)"
+    reasons.append(dialect_reason)
+    for mr in missing_roots:
+        reasons.append(f"missing test_root: {mr['module_id']} ({mr['reason']})")
+    for g in gaps:
+        reasons.append(f"unsupported test language: {g['file']} ({g['extension']})")
+    unknown_tables = sorted(t for t, e in ownership.items() if e["unknown_owner"])
+    for t in unknown_tables:
+        reasons.append(f"unknown table owner: {t}")
+    if not git_ok:
+        reasons.append("git unavailable; deletion impact UNKNOWN")
+
+    scanned_modules = sorted({t["module_id"] for t in tests} |
+                             {m.module_id for m in cfg.modules if m.test_roots})
+    coverage_complete = not (gaps or missing_roots)
+    zero_scan = len(tests) == 0
+
+    summary = {
+        "missing_fixtures": len(missing), "deletion_impacts": len(impacts),
+        "seed_issues": len(seed_issues), "ddl_issues": len(ddl_issues),
+        "unsupported_languages": len(gaps), "unknown_owner_tables": len(unknown_tables),
+        "ambiguous_references": len(refs["ambiguous_references"]),
+        "out_of_bounds_refs": len(refs["out_of_bounds"]),
+        "coverage_complete": coverage_complete, "dialect_check_status": "SKIPPED",
+        "git_deletion_source_available": git_ok,
+    }
+    kw = dict(
+        summary=summary, scanned_modules=scanned_modules,
+        test_files_scanned=len(tests), assets_scanned=len(assets),
+        references_found=len(refs["references"]), missing_fixtures=missing,
+        deletion_impacts=impacts, ddl_ownership=ownership, seed_issues=seed_issues,
+        ddl_issues=ddl_issues, unsupported_details=gaps, reasons=reasons,
+        ambiguous_references=refs["ambiguous_references"],
+        out_of_bounds=refs["out_of_bounds"],
+        reverse_index=refs["reverse_index"], wildcard_consumers=refs["wildcard_consumers"],
+        seed_uniqueness_issues=seed_issues, ddl_idempotency_issues=ddl_issues,
+        missing_test_roots=missing_roots, references=refs["references"],
+    )
+    if zero_scan:
+        reasons.insert(0, "zero scan: no test files discovered (fail-closed)")
+        return _report(STATUS_BLOCKED, project_root, **kw)
+    has_findings = bool(missing or impacts or seed_issues or ddl_issues or gaps
+                        or missing_roots or refs["ambiguous_references"]
+                        or refs["out_of_bounds"] or unknown_tables)
+    status = STATUS_FINDINGS if has_findings else STATUS_PASS
+    return _report(status, project_root, **kw)
+
+
+def write_artifacts(report, project_root):
+    root = Path(project_root)
+    new = root / ARTIFACT_RELPATH
+    new.parent.mkdir(parents=True, exist_ok=True)
+    with open(new, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+    # Legacy artifact: keep EXACTLY the five keys baseline-check consumes.
+    legacy = {
+        "version": VERSION, "checker": "asset",
+        "execution_status": report["execution_status"],
+        "reverse_index": report.get("reverse_index", {}),
+        "wildcard_consumers": report.get("wildcard_consumers", []),
+        "missing_fixtures": report.get("missing_fixtures", []),
+        "seed_uniqueness_issues": report.get("seed_uniqueness_issues", []),
+        "ddl_idempotency_issues": report.get("ddl_idempotency_issues", []),
+        "ddl_ownership": report.get("ddl_ownership", {}),
+    }
+    leg = root / LEGACY_ARTIFACT_RELPATH
+    with open(leg, "w", encoding="utf-8") as f:
+        json.dump(legacy, f, indent=2, ensure_ascii=False)
+    return new, leg
+
+
+def _marker_lines(report):
+    lines = []
+    for mf in report.get("missing_fixtures", []):
+        if mf.get("status") == "DELETED":
+            lines.append(f"NEW missing (deleted): {mf['reference']} referenced by "
+                         f"{', '.join(mf.get('consumers', []))}")
+        else:
+            lines.append(f"NEW missing: {mf['reference']} referenced by {mf.get('test')}")
+    for mr in report.get("missing_test_roots", []):
+        lines.append(f"MISSING test_root: {mr['module_id']} ({mr['reason']})")
+    for g in report.get("unsupported_details", []):
+        lines.append(f"MISSING test-language coverage: {g['file']} ({g['extension']})")
+    for a in report.get("ambiguous_references", []):
+        lines.append(f"MISSING unique resolution: {a['reference']} -> {a.get('candidates')}")
+    for ob in report.get("out_of_bounds", []):
+        lines.append(f"MISSING path boundary (out-of-bounds): {ob['reference']} "
+                     f"referenced by {ob['test']} -> {ob.get('targets')}")
+    for si in report.get("seed_uniqueness_issues", []):
+        if si.get("dialect_check") == "UNKNOWN":
+            lines.append(f"MISSING reliable SQL analysis (UNKNOWN): {si['file']}")
+        else:
+            lines.append(f"MISSING seed idempotency: {si['file']} "
+                         f"line {si.get('line', '?')} ({si['issue']})")
+    for di in report.get("ddl_idempotency_issues", []):
+        if di.get("issue") == "MYSQL_SP_GUARD_PRESENT":
+            continue
+        if di.get("dialect_check") == "UNKNOWN":
+            lines.append(f"MISSING reliable SQL analysis (UNKNOWN): {di['file']}")
+        else:
+            lines.append(f"MISSING DDL idempotency: {di['file']} "
+                         f"table {di.get('table', '?')} line {di.get('line', '?')}")
+    return lines
+
+
+def print_report(report):
+    """Human-readable stdout; key markers within the first 5000 chars (gate)."""
+    s = report.get("summary", {})
+    print("=== AEGIS Asset Checker v%s ===" % VERSION)
+    print("execution_status: %s" % report["execution_status"])
+    print("project_root: %s" % report["project_root"])
+    print("scanned_modules: %d  test_files: %d  assets: %d  references: %d" % (
+        len(report.get("scanned_modules", [])), report.get("test_files_scanned", 0),
+        report.get("assets_scanned", 0), report.get("references_found", 0)))
+    markers = _marker_lines(report)
+    if markers:
+        print("---- markers ----")
+        for ln in markers[:40]:
+            print(ln)
+        if len(markers) > 40:
+            print("... and %d more markers (see artifact)" % (len(markers) - 40))
+    print("---- summary ----")
+    print("missing_fixtures: %d  deletion_impacts: %d  seed_issues: %d  ddl_issues: %d" % (
+        s.get("missing_fixtures", 0), s.get("deletion_impacts", 0),
+        s.get("seed_issues", 0), s.get("ddl_issues", 0)))
+    print("unsupported_languages: %d  unknown_owner_tables: %d  ambiguous: %d" % (
+        s.get("unsupported_languages", 0), s.get("unknown_owner_tables", 0),
+        s.get("ambiguous_references", 0)))
+    print("dialect_check_status: %s" % report.get("dialect_check_status", "SKIPPED"))
+    for r in report.get("reasons", [])[:20]:
+        print("reason: %s" % r)
+    if report["execution_status"] == STATUS_BLOCKED:
+        print("BLOCKED: asset scan could not complete (non-PASS)")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="AEGIS project-aware asset checker")
+    ap.add_argument("mode", nargs="?", default="scan", choices=["scan", "test"])
+    ap.add_argument("--config", default=None,
+                    help="path to aegis-project.yaml (default: discover from cwd)")
+    ap.add_argument("--json", action="store_true",
+                    help="print the full report JSON to stdout instead of text")
+    args = ap.parse_args(argv)
+    if args.mode == "test":
+        return _self_test()
+    config_path = (Path(args.config).resolve() if args.config
+                   else Path(os.getcwd()) / DEFAULT_CONFIG_RELPATH)
+    report = scan_project(config_path)
+    write_artifacts(report, report["project_root"])
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print_report(report)
+    if report["execution_status"] in (STATUS_BLOCKED, STATUS_UNKNOWN):
+        return 2
+    return 0
+
+
+def _self_test():
+    """Production-pure self test: simulated scenarios run ONLY on temp projects.
+
+    Never touches real project assets, never injects synthetic refs into a real
+    scan. The canonical 20-scenario matrix lives in tests/test_asset_check.py.
+    """
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="aegis-asset-selftest-") as td:
+        root = Path(td)
+        (root / ".aegis").mkdir()
+        (root / "m/src/test/java").mkdir(parents=True)
+        (root / "sql").mkdir()
+        (root / "sql/seed.sql").write_text(
+            "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n"
+            "INSERT IGNORE INTO t_demo VALUES (1);\n", encoding="utf-8")
+        (root / "m/src/test/java/DemoTest.java").write_text(
+            'class DemoTest { String f = "sql/seed.sql"; }', encoding="utf-8")
+        (root / ".aegis/aegis-project.yaml").write_text(
+            "schema_version: 1\nproject:\n  project_id: selftest\n  project_name: Selftest\n  root: ..\n"
+            "technology:\n  java:\n    enabled: true\nmodules:\n"
+            "  - module_id: m\n    module_path: m\n    kind: java\n"
+            "    source_roots: [src/main/java]\n    test_roots: [src/test/java]\n"
+            "    owned_tables: [t_demo]\n", encoding="utf-8")
+        report = scan_project(root / ".aegis/aegis-project.yaml")
+        ok = (report["execution_status"] == STATUS_PASS
+              and report["test_files_scanned"] == 1
+              and not report["missing_fixtures"])
+        print("self_test (temp project): %s" % ("PASS" if ok else "FAIL"))
+        print("execution_status: %s" % report["execution_status"])
+        return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    test_matrix()
+    sys.exit(main())
