@@ -1384,5 +1384,394 @@ class TestP2D3Accuracy(unittest.TestCase):
         self.assertEqual(a["out_of_bounds"], [])    # legal internal NOT judged out-of-bounds
 
 
+class TestP2D4Disambiguation(unittest.TestCase):
+    """P2-D.4 / F-50: deleted-reference disambiguation.
+
+    A single consumer must NEVER be attributed to multiple deleted assets. Each
+    MISSING reference is resolved against the pre-deletion historical snapshot of
+    its own deletion event (HEAD / index / deleting-commit parent); >=2 historically
+    present candidates -> AMBIGUOUS, unreadable snapshot -> UNKNOWN (never silently
+    treated as 'no consumer'). All Git scenarios use independent temp repos cleaned
+    via addCleanup. Behavioural tests run the REAL checker subprocess and assert the
+    FROZEN gate contract; the merge-guard / query-failure branches are unit-tested
+    in-process against a real temp repo.
+    """
+
+    def mk(self, pid, owned=("t_seed",)):
+        p = Project(pid)
+        self.addCleanup(p.cleanup)
+        p.add_module("module", "module", kind="java",
+                     test_roots=("src/test",), owned_tables=owned)
+        return p
+
+    def jv(self, p, ref, n="DemoTest"):
+        p.put(f"module/src/test/{n}.java", java_test(f'  String path = "{ref}";', n))
+
+    def git_init(self, p):
+        p.git("init", "-q"); p.git("config", "user.email", "t@t.local")
+        p.git("config", "user.name", "tester"); p.git("add", "-A")
+        p.git("commit", "-q", "-m", "init")
+
+    def _impact(self, a, dpath):
+        hits = [i for i in a["deletion_impacts"] if i["deleted_path"] == dpath]
+        self.assertEqual(len(hits), 1, f"expected one impact for {dpath}")
+        return hits[0]
+
+    def _evidence(self, a, path):
+        for rr in a["deletion_disambiguation"]["ref_results"]:
+            if path in rr["evidence"]:
+                return rr["evidence"][path]
+        return None
+
+    def _mult(self, a):
+        m = {}
+        for i in a["deletion_impacts"]:
+            for c in i["consumers"]:
+                m[c] = m.get(c, 0) + 1
+        return m
+
+    def _evil_merge(self, p):
+        """Build a 2-parent merge whose resolution deletes seed.sql relative to
+        BOTH parents (an 'evil merge'): the deletion is detectable via git show
+        HEAD, but no non-merge delete commit exists -> UNKNOWN, parent never guessed.
+        The initial branch is captured BEFORE branching (capturing it on feat would
+        merge feat into itself and fast-forward)."""
+        main_branch = p.git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        p.git("branch", "feat")
+        p.put("main.txt", "main\n"); p.git("add", "-A"); p.git("commit", "-qm", "c1")
+        p.git("checkout", "-q", "feat")
+        p.put("feat.txt", "feat\n"); p.git("add", "-A"); p.git("commit", "-qm", "f1")
+        p.git("checkout", "-q", main_branch)
+        p.git("merge", "--no-ff", "-q", "feat", "-m", "merge")
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "--amend", "--no-edit")
+
+    # 1. exactly one historical candidate exists -> unique consumer
+    def test_01_unique_historical_candidate(self):
+        p = self.mk("d4u"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "seed.sql")
+        self.assertEqual(hit["consumers"], ["module/src/test/DemoTest.java"])
+        self.assertEqual(hit["consumer_count"], 1)
+        self.assertEqual(a["summary"]["deletion_ambiguous"], 0)
+
+    # 2. two candidates both historically present -> AMBIGUOUS
+    def test_02_two_candidates_both_exist_ambiguous(self):
+        p = self.mk("d4a"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql", "module/seed.sql")
+        a = p.scan()["art"]
+        amb = a["deletion_disambiguation"]["ambiguous"]
+        self.assertEqual(len(amb), 1)
+        self.assertEqual(set(amb[0]["candidates"]), {"seed.sql", "module/seed.sql"})
+        self.assertEqual(a["summary"]["deletion_ambiguous"], 1)
+
+    # 3. two candidates both deleted -> no double attribution
+    def test_03_two_candidates_both_deleted_no_double(self):
+        p = self.mk("d4d"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql", "module/seed.sql")
+        p.git("commit", "-q", "-m", "drop both")
+        a = p.scan()["art"]
+        self.assertTrue(all(v <= 1 for v in self._mult(a).values()), self._mult(a))
+        self.assertEqual(self._impact(a, "seed.sql")["consumers"], [])
+        self.assertEqual(self._impact(a, "module/seed.sql")["consumers"], [])
+        self.assertEqual(a["summary"]["deletion_ambiguous"], 1)
+
+    # 4. staged deletion uses HEAD tree
+    def test_04_staged_uses_head(self):
+        p = self.mk("d4st"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql")
+        a = p.scan()["art"]
+        ev = self._evidence(a, "seed.sql")
+        self.assertEqual(ev["basis"], "HEAD")
+        self.assertIs(ev["exists"], True)
+        self.assertEqual(self._impact(a, "seed.sql")["source"], "staged")
+
+    # 5. unstaged deletion uses Git index
+    def test_05_unstaged_uses_index(self):
+        p = self.mk("d4un"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        (p.tmp / "seed.sql").unlink()
+        a = p.scan()["art"]
+        ev = self._evidence(a, "seed.sql")
+        self.assertEqual(ev["basis"], "index")
+        self.assertIs(ev["exists"], True)
+        self.assertEqual(self._impact(a, "seed.sql")["source"], "unstaged")
+
+    # 6. committed deletion uses the deleting commit's parent
+    def test_06_committed_uses_delete_parent(self):
+        p = self.mk("d4co"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del")
+        del_commit = p.git("rev-parse", "HEAD").stdout.strip()
+        a = p.scan()["art"]
+        ev = self._evidence(a, "seed.sql")
+        self.assertEqual(ev["basis"], f"{del_commit}^")
+        self.assertEqual(ev["delete_commit"], del_commit)
+        self.assertIs(ev["exists"], True)
+
+    # 7. historical snapshot unreadable -> UNKNOWN (never 'no consumer')
+    def test_07_history_unreadable_unknown(self):
+        p = self.mk("d4ur"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql")
+        mf = [{"reference": "seed.sql", "test": "module/src/test/DemoTest.java",
+               "module_id": "module", "candidates": ["seed.sql", "module/seed.sql"],
+               "reference_line": 2}]
+        deleted = [("seed.sql", "staged")]
+        orig = ac.subprocess.run
+
+        def fail_run(argv, **kw):
+            if argv[:2] == ["git", "ls-tree"]:
+                raise OSError("simulated git failure")
+            return orig(argv, **kw)
+
+        ac.subprocess.run = fail_run
+        try:
+            d = ac.disambiguate_deletion_refs(mf, deleted, str(p.tmp))
+        finally:
+            ac.subprocess.run = orig
+        self.assertEqual(d["ref_results"][0]["status"], "UNKNOWN")
+        self.assertEqual(len(d["unknown"]), 1)
+        # UNKNOWN retains the consumer/location — it is NOT treated as 'no consumer'
+        self.assertEqual(d["unknown"][0]["test"], "module/src/test/DemoTest.java")
+        self.assertEqual(d["unknown"][0]["reference_line"], 2)
+        self.assertEqual(dict(d["attributed"]), {})
+
+    # 8. deleted asset is NOT the reference's target -> no consumer attributed
+    def test_08_deleted_asset_not_ref_target(self):
+        p = self.mk("d4nt"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "module/seed.sql")     # root seed.sql still exists
+        a = p.scan()["art"]
+        # ref resolves to the surviving root seed.sql; the deleted module copy is
+        # not the reference target and gets no consumer.
+        self.assertIn("seed.sql", a["reverse_index"])
+        self.assertEqual(self._impact(a, "module/seed.sql")["consumers"], [])
+        self.assertEqual(a["summary"]["deletion_ambiguous"], 0)
+
+    # 9. same name, different directories — no basename confusion
+    def test_09_same_name_different_dirs(self):
+        p = self.mk("d4sn", owned=("t_a", "t_b"))
+        p.put("sql/a/data.sql", "CREATE TABLE t_a (id INT);\n")
+        p.put("sql/b/data.sql", "CREATE TABLE t_b (id INT);\n")
+        self.jv(p, "sql/a/data.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "sql/a/data.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "sql/a/data.sql")
+        self.assertEqual(hit["consumers"], ["module/src/test/DemoTest.java"])
+        self.assertEqual(hit["tables"], ["t_a"])
+        self.assertTrue((p.tmp / "sql/b/data.sql").is_file())
+        self.assertFalse(any(i["deleted_path"] == "sql/b/data.sql"
+                             for i in a["deletion_impacts"]))
+
+    # 10. nested-directory relative reference
+    def test_10_nested_dir_relative_ref(self):
+        p = self.mk("d4ne")
+        p.put("module/src/resources/sql/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "../resources/sql/seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "module/src/resources/sql/seed.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "module/src/resources/sql/seed.sql")
+        self.assertEqual(hit["consumers"], ["module/src/test/DemoTest.java"])
+
+    # 11. test-directory relative reference
+    def test_11_test_dir_relative_ref(self):
+        p = self.mk("d4td")
+        p.put("module/src/test/resources/sql/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "resources/sql/seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "module/src/test/resources/sql/seed.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "module/src/test/resources/sql/seed.sql")
+        self.assertEqual(hit["consumers"], ["module/src/test/DemoTest.java"])
+
+    # 12. project-root relative reference
+    def test_12_project_root_relative_ref(self):
+        p = self.mk("d4pr"); p.put("sql/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "sql/seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "sql/seed.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "sql/seed.sql")
+        self.assertEqual(hit["consumers"], ["module/src/test/DemoTest.java"])
+
+    # 13. one consumer references multiple DISTINCT assets (allowed, not F-50)
+    def test_13_one_consumer_multiple_assets(self):
+        p = self.mk("d4mc", owned=("t_a", "t_b"))
+        p.put("a.sql", "CREATE TABLE t_a (id INT);\n")
+        p.put("b.sql", "CREATE TABLE t_b (id INT);\n")
+        p.put("module/src/test/DemoTest.java",
+              java_test('  String x = "a.sql";\n  String y = "b.sql";'))
+        p.write_config(); self.git_init(p); p.git("rm", "-q", "a.sql", "b.sql")
+        a = p.scan()["art"]
+        self.assertEqual(self._impact(a, "a.sql")["consumers"],
+                         ["module/src/test/DemoTest.java"])
+        self.assertEqual(self._impact(a, "b.sql")["consumers"],
+                         ["module/src/test/DemoTest.java"])
+        self.assertEqual(a["summary"]["deletion_ambiguous"], 0)
+
+    # 14. multiple consumers reference the same asset
+    def test_14_multiple_consumers_same_asset(self):
+        p = self.mk("d4ms"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql", "A"); self.jv(p, "seed.sql", "B")
+        p.write_config(); self.git_init(p); p.git("rm", "-q", "seed.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "seed.sql")
+        self.assertEqual(sorted(hit["consumers"]),
+                         ["module/src/test/A.java", "module/src/test/B.java"])
+        self.assertEqual(hit["consumer_count"], 2)
+
+    # 15. paths with spaces and Chinese characters
+    def test_15_spaces_and_chinese_path(self):
+        p = self.mk("d4cn"); p.put("数据 目录/种子.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "数据 目录/种子.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "数据 目录/种子.sql")
+        a = p.scan()["art"]
+        hit = self._impact(a, "数据 目录/种子.sql")
+        self.assertEqual(hit["consumers"], ["module/src/test/DemoTest.java"])
+        self.assertIs(self._evidence(a, "数据 目录/种子.sql")["exists"], True)
+
+    # 16. deleting commit is a merge -> UNKNOWN, parent never guessed (real subprocess)
+    def test_16_merge_delete_commit_unknown(self):
+        p = self.mk("d4mg"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        # evil merge: both parents hold seed.sql; the merge resolution deletes it,
+        # so the deletion is detectable but no non-merge delete commit exists.
+        self._evil_merge(p)
+        self.assertEqual(len(p.git("rev-list", "--parents", "-n1", "HEAD").stdout.split()), 3)
+        res = p.scan(); a = res["art"]
+        self.assertGreaterEqual(a["summary"]["deletion_unknown"], 1)
+        unk = a["deletion_disambiguation"]["unknown"]
+        self.assertTrue(any(e["reference"] == "seed.sql" and e["status"] == "UNKNOWN"
+                            for e in unk), unk)
+        self.assertEqual(p.classify(res), "REVIEW")     # not a silent PASS
+
+    # 17. multiple historical candidates deleted in DIFFERENT events
+    def test_17_multiple_candidates_different_events(self):
+        p = self.mk("d4de"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql"); p.git("commit", "-q", "-m", "del root")  # committed
+        p.git("rm", "-q", "module/seed.sql")                                    # staged
+        a = p.scan()["art"]
+        src = {i["deleted_path"]: i["source"] for i in a["deletion_impacts"]}
+        self.assertEqual(src.get("seed.sql"), "committed")
+        self.assertEqual(src.get("module/seed.sql"), "staged")
+        ev_root = self._evidence(a, "seed.sql")
+        ev_mod = self._evidence(a, "module/seed.sql")
+        self.assertTrue(ev_root["basis"].endswith("^"))   # parent tree
+        self.assertEqual(ev_mod["basis"], "HEAD")         # HEAD tree
+        self.assertEqual(a["summary"]["deletion_ambiguous"], 1)
+        self.assertTrue(all(v <= 1 for v in self._mult(a).values()))
+
+    # 18. merge-guard unit: a identified merge delete commit -> UNKNOWN (no parent guess)
+    def test_18_merge_guard_unit(self):
+        p = self.mk("d4mu"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        self._evil_merge(p)
+        merge = p.git("rev-parse", "HEAD").stdout.strip()
+        orig = ac._find_delete_commit
+        ac._find_delete_commit = lambda root, rel: merge
+        try:
+            ev = ac._historical_exists(str(p.tmp), "seed.sql", "committed")
+        finally:
+            ac._find_delete_commit = orig
+        self.assertIsNone(ev["exists"])
+        self.assertIn("merge", ev["reason"])
+        self.assertEqual(ev["delete_commit"], merge)
+
+    # ---- §8 Gate linkage (real subprocess + frozen gate) ---------------------
+    def test_g1_gate_unique_review(self):
+        p = self.mk("d4g1"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql")
+        res = p.scan()
+        self.assertEqual(p.classify(res), "REVIEW")
+        self.assertIn("NEW missing (deleted)", res["stdout"][:5000])
+
+    def test_g2_gate_ambiguous_not_pass(self):
+        p = self.mk("d4g2"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql", "module/seed.sql")
+        res = p.scan()
+        self.assertEqual(p.classify(res), "REVIEW")
+        self.assertIn("AMBIGUOUS", res["stdout"][:5000])
+        self.assertIn("MISSING", res["stdout"][:5000])
+
+    def test_g3_gate_unknown_not_pass(self):
+        p = self.mk("d4g3"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        self._evil_merge(p)
+        res = p.scan()
+        self.assertEqual(p.classify(res), "REVIEW")
+        self.assertIn("UNKNOWN", res["stdout"][:5000])
+
+    def test_g4_summary_finding_consistency(self):
+        p = self.mk("d4g4"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql", "module/seed.sql")
+        a = p.scan()["art"]
+        s = a["summary"]
+        self.assertEqual(s["missing_fixtures"], len(a["missing_fixtures"]))
+        self.assertEqual(s["deletion_impacts"], len(a["deletion_impacts"]))
+        self.assertEqual(s["deletion_ambiguous"], len(a["deletion_disambiguation"]["ambiguous"]))
+        self.assertEqual(s["deletion_unknown"], len(a["deletion_disambiguation"]["unknown"]))
+
+    def test_g5_stdout_markers_within_5000(self):
+        p = self.mk("d4g5"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql")
+        for i in range(40):
+            p.put(f"sql/absent_{i}.sql", "CREATE TABLE IF NOT EXISTS t (id INT);\n")
+        # reference 40 absent assets to push findings, plus the ambiguous deletion
+        body = '  String path = "seed.sql";\n' + "".join(
+            f'  String a{i} = "sql/absent_{i}.sql";\n' for i in range(40))
+        p.put("module/src/test/DemoTest.java", java_test(body))
+        p.write_config(); self.git_init(p); p.git("rm", "-q", "seed.sql", "module/seed.sql")
+        res = p.scan()
+        self.assertIn("AMBIGUOUS", res["stdout"][:5000])
+        self.assertEqual(p.classify(res), "REVIEW")
+
+    def test_g6_artifact_full_candidates_and_evidence(self):
+        p = self.mk("d4g6"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        p.put("module/seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql"); p.write_config(); self.git_init(p)
+        p.git("rm", "-q", "seed.sql", "module/seed.sql")
+        a = p.scan()["art"]
+        amb = a["deletion_disambiguation"]["ambiguous"][0]
+        self.assertEqual(set(amb["candidates"]), {"seed.sql", "module/seed.sql"})
+        self.assertEqual(set(amb["historical_evidence"]), {"seed.sql", "module/seed.sql"})
+        for ev in amb["historical_evidence"].values():
+            self.assertIs(ev["exists"], True)
+            self.assertEqual(ev["basis"], "HEAD")
+        self.assertEqual(amb["reference"], "seed.sql")
+        self.assertEqual(amb["test"], "module/src/test/DemoTest.java")
+        self.assertTrue(amb["reference_line"])
+
+    def test_g7_reference_provenance_fields(self):
+        p = self.mk("d4g7"); p.put("seed.sql", "CREATE TABLE t_seed (id INT);\n")
+        self.jv(p, "seed.sql")
+        a = p.scan()["art"]
+        r = [x for x in a["references"] if x["reference"] == "seed.sql"][0]
+        for k in ("original_reference", "test_file", "module_id", "source_language",
+                  "reference_line", "candidate_paths", "candidate_resolution_basis",
+                  "resolution_status"):
+            self.assertIn(k, r, f"missing provenance field {k}")
+        self.assertEqual(r["original_reference"], "seed.sql")
+        self.assertEqual(r["test_file"], "module/src/test/DemoTest.java")
+        self.assertEqual(r["source_language"], "java")
+        self.assertEqual(r["module_id"], "module")
+        self.assertTrue(r["reference_line"])
+        self.assertIn("seed.sql", r["candidate_paths"])
+        self.assertEqual(r["resolution_status"], "RESOLVED")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -381,6 +381,29 @@ def extract_references(text):
     return [(r, t) for r, t in sorted(refs.items())]
 
 
+def _ref_line(text, ref):
+    """F-50: 1-based line of the first occurrence of ref in text (provenance).
+
+    Returns None when not locatable. Pure text scan — never executes anything.
+    """
+    if not ref:
+        return None
+    for i, line in enumerate(text.splitlines(), 1):
+        if ref in line:
+            return i
+    return None
+
+
+def _resolution_basis(status):
+    """F-50: human-readable basis for how a literal reference's candidates arose."""
+    return {
+        "RESOLVED": "unique-existing-internal",
+        "AMBIGUOUS": "multiple-existing-internal",
+        "OUT_OF_BOUNDS": "external-real-path",
+        "MISSING": "lexical-internal-candidates",
+    }.get(status, "unknown")
+
+
 def _resolve_literal(ref, test, assets, project_root):
     """Resolve a literal reference to a project-root-relative asset path.
 
@@ -479,23 +502,36 @@ def build_references(tests, assets, cfg, project_root):
             continue
         tctx = dict(t, module_path=mod_path.get(t["module_id"], ""))
         for ref, rtype in extract_references(text):
+            # F-50 Reference Provenance: original_reference / test_file /
+            # source_language / reference_line retained alongside legacy keys.
+            line = _ref_line(text, ref)
             entry = {"reference": ref, "ref_type": rtype, "test": t["relpath"],
-                     "module_id": t["module_id"], "language": t["language"]}
+                     "module_id": t["module_id"], "language": t["language"],
+                     "original_reference": ref, "test_file": t["relpath"],
+                     "source_language": t["language"], "reference_line": line}
             if rtype == "WILDCARD":
                 matches = _resolve_wildcard(ref, assets, project_root)
-                entry.update(status="WILDCARD", resolved=matches)
+                entry.update(status="WILDCARD", resolved=matches,
+                             candidate_paths=matches,
+                             candidate_resolution_basis="wildcard-full-path",
+                             resolution_status="WILDCARD")
                 wildcard_consumers.append({"test": t["relpath"], "pattern": ref,
                                            "matches": matches})
                 for a in matches:
                     reverse_index[a].add(t["relpath"])
                 if not matches:
                     entry["status"] = "MISSING"
+                    entry["resolution_status"] = "MISSING"
                     missing.append({"reference": ref, "test": t["relpath"],
                                     "module_id": t["module_id"],
-                                    "status": "MISSING", "ref_type": "WILDCARD"})
+                                    "status": "MISSING", "ref_type": "WILDCARD",
+                                    "reference_line": line})
             else:
                 status, resolved, cands = _resolve_literal(ref, tctx, assets, project_root)
-                entry.update(status=status, resolved=resolved, candidates=cands)
+                entry.update(status=status, resolved=resolved, candidates=cands,
+                             candidate_paths=cands,
+                             candidate_resolution_basis=_resolution_basis(status),
+                             resolution_status=status)
                 if status == "RESOLVED":
                     reverse_index[resolved].add(t["relpath"])
                 elif status == "AMBIGUOUS":
@@ -510,7 +546,7 @@ def build_references(tests, assets, cfg, project_root):
                     missing.append({"reference": ref, "test": t["relpath"],
                                     "module_id": t["module_id"],
                                     "status": "MISSING", "ref_type": rtype,
-                                    "candidates": cands})
+                                    "candidates": cands, "reference_line": line})
             references.append(entry)
     return {
         "reverse_index": {k: sorted(v) for k, v in sorted(reverse_index.items())},
@@ -646,9 +682,11 @@ def git_deletions(project_root):
     """
     root = str(Path(project_root).resolve())
     deleted = {}
-    cmds = [("staged", ["git", "diff", "--cached", "--name-only", "--diff-filter=D"]),
-            ("unstaged", ["git", "diff", "--name-only", "--diff-filter=D"]),
-            ("committed", ["git", "show", "--pretty=format:", "--name-only",
+    # F-50: -z (NUL-separated, unquoted) so spaces and non-ASCII paths survive
+    # verbatim — core.quotePath octal escaping must not corrupt the deletion key.
+    cmds = [("staged", ["git", "diff", "--cached", "-z", "--name-only", "--diff-filter=D"]),
+            ("unstaged", ["git", "diff", "-z", "--name-only", "--diff-filter=D"]),
+            ("committed", ["git", "show", "--pretty=format:", "-z", "--name-only",
                            "--diff-filter=D", "HEAD"])]
     available = False
     for source, cmd in cmds:
@@ -659,7 +697,7 @@ def git_deletions(project_root):
         if res.returncode != 0:
             continue
         available = True
-        for line in res.stdout.splitlines():
+        for line in res.stdout.split("\0"):
             p = line.strip().replace("\\", "/")
             if p:
                 deleted.setdefault(p, source)
@@ -727,17 +765,144 @@ def _git_show_file(project_root, relpath, source=None):
     return None, prov
 
 
+def _historical_exists(project_root, relpath, source):
+    """F-50: unified historical file-existence check for one deletion event.
+
+    staged    -> HEAD tree (file gone from index, still present in HEAD)
+    unstaged  -> Git index (file gone from worktree, still present in index)
+    committed -> the deleting commit's PARENT tree
+
+    subprocess argv only (spaces / non-ASCII paths safe); reads tree metadata
+    only, never executes historical SQL. A merge deleting-commit, a delete commit
+    that cannot be uniquely identified, or any git failure yields exists=None
+    (UNKNOWN) — the parent is never guessed.
+    Returns {exists: True/False/None, basis, [reason], [delete_commit]}.
+    """
+    root = str(Path(project_root).resolve())
+
+    def run(argv):
+        try:
+            return subprocess.run(argv, cwd=root, capture_output=True,
+                                  text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def tree_has(tree):
+        res = run(["git", "ls-tree", "-z", "--name-only", tree, "--", relpath])
+        if res is None or res.returncode != 0:
+            return None
+        return bool(res.stdout.strip("\0"))
+
+    if source == "staged":
+        ex = tree_has("HEAD")
+        if ex is None:
+            return {"exists": None, "basis": "HEAD", "reason": "HEAD tree query failed"}
+        return {"exists": ex, "basis": "HEAD"}
+    if source == "unstaged":
+        res = run(["git", "ls-files", "-z", "--", relpath])
+        if res is None or res.returncode != 0:
+            return {"exists": None, "basis": "index", "reason": "index query failed"}
+        return {"exists": bool(res.stdout.strip("\0")), "basis": "index"}
+    if source == "committed":
+        commit = _find_delete_commit(root, relpath)
+        if not commit:
+            return {"exists": None, "basis": None, "delete_commit": None,
+                    "reason": "delete commit not uniquely identifiable"}
+        mp = run(["git", "rev-parse", "--verify", "-q", f"{commit}^2"])
+        if mp is not None and mp.returncode == 0:
+            return {"exists": None, "basis": None, "delete_commit": commit,
+                    "reason": "delete commit is a merge; parent ambiguous"}
+        ex = tree_has(f"{commit}^")
+        if ex is None:
+            return {"exists": None, "basis": f"{commit}^", "delete_commit": commit,
+                    "reason": "parent tree query failed"}
+        return {"exists": ex, "basis": f"{commit}^", "delete_commit": commit}
+    return {"exists": None, "basis": None, "reason": f"unknown deletion source: {source}"}
+
+
+def _disambig_entry(mf, candidates, evidence, status):
+    """F-50: a deletion-reference finding retaining raw reference + location +
+    full normalized candidate paths + per-candidate historical evidence."""
+    return {"reference": mf.get("reference"), "test": mf.get("test"),
+            "module_id": mf.get("module_id"),
+            "reference_line": mf.get("reference_line"),
+            "status": status, "candidates": candidates,
+            "historical_evidence": evidence}
+
+
+def disambiguate_deletion_refs(missing_fixtures, deleted, project_root):
+    """F-50: reference-centric disambiguation of MISSING refs against deletions.
+
+    For each missing reference: take its normalized project-root-relative
+    candidate paths, keep those matching a current deletion event, and check each
+    against THAT event's pre-deletion historical snapshot. Rules:
+      A exactly one historically-present candidate -> unique consumer (RESOLVED_UNIQUE)
+      B >=2 historically-present candidates        -> AMBIGUOUS (no multi-attribution)
+      C no candidate historically present          -> NO_RELATION (no consumer link)
+      D any snapshot unreadable / query failed     -> UNKNOWN (never 'no consumer')
+
+    Returns {attributed: {deleted_path: set(consumers)}, ref_results (aligned to
+    missing_fixtures), ambiguous: [...], unknown: [...]}.
+    """
+    deleted_map = dict(deleted)
+    deleted_paths = set(deleted_map)
+    attributed = defaultdict(set)
+    ref_results, ambiguous, unknown = [], [], []
+    for mf in missing_fixtures:
+        cands = set(mf.get("candidates") or [])
+        ref = mf.get("reference", "")
+        if ref:
+            cands.add(ref)
+        deleted_cands = sorted(c for c in cands if c in deleted_paths)
+        res = {"status": "NO_DELETION", "target": None,
+               "candidates": deleted_cands, "evidence": {}}
+        if deleted_cands:
+            existed, unreadable = [], []
+            for c in deleted_cands:
+                h = _historical_exists(project_root, c, deleted_map[c])
+                res["evidence"][c] = h
+                if h["exists"] is True:
+                    existed.append(c)
+                elif h["exists"] is None:
+                    unreadable.append(c)
+            if len(existed) >= 2:
+                res["status"] = "AMBIGUOUS"
+                res["candidates"] = existed
+                ambiguous.append(_disambig_entry(mf, existed, res["evidence"], "AMBIGUOUS"))
+            elif unreadable:
+                res["status"] = "UNKNOWN"
+                res["candidates"] = deleted_cands
+                unknown.append(_disambig_entry(mf, deleted_cands, res["evidence"], "UNKNOWN"))
+            elif len(existed) == 1:
+                res["status"] = "RESOLVED_UNIQUE"
+                res["target"] = existed[0]
+                if mf.get("test"):
+                    attributed[existed[0]].add(mf["test"])
+            else:
+                res["status"] = "NO_RELATION"
+        ref_results.append(res)
+    return {"attributed": attributed, "ref_results": ref_results,
+            "ambiguous": ambiguous, "unknown": unknown}
+
+
 def build_deletion_impacts(deleted, reverse_index, missing_fixtures, ownership,
-                           assets, project_root, owners_by_table=None):
-    """F-43/F-47: recover consumers from reverse_index AND missing_fixtures (a ref
-    that broke because its asset was deleted lands in missing, not reverse_index).
-    Matching uses the normalized candidate keys plus the raw reference, by exact
-    full project-root-relative path — never basename guessing. F-48: historical DDL
-    is parsed precisely; an unreliable parse yields tables_status UNKNOWN (distinct
-    from a legitimately empty table set). Recovered tables are linked to their
-    module owners via owners_by_table when provided.
+                           assets, project_root, owners_by_table=None, disambig=None):
+    """F-43/F-47/F-50: recover consumers from reverse_index AND missing_fixtures.
+
+    F-50: missing-ref consumers are attributed via reference-centric historical
+    disambiguation (disambiguate_deletion_refs), so a single consumer is NEVER
+    attributed to multiple deleted assets. AMBIGUOUS / UNKNOWN deletion refs are
+    surfaced separately by scan_project, not multi-attributed here. Matching uses
+    normalized candidate keys by exact full project-root-relative path — never
+    basename or suffix guessing. F-48: historical DDL is parsed precisely; an
+    unreliable parse yields tables_status UNKNOWN (distinct from an empty set).
+    Recovered tables are linked to module owners via owners_by_table when given.
+    Returns (impacts, broken) — arity preserved for existing callers.
     """
     owners_by_table = owners_by_table or {}
+    if disambig is None:
+        disambig = disambiguate_deletion_refs(missing_fixtures, deleted, project_root)
+    attributed = disambig["attributed"]
     impacts = []
     broken = []
     for dpath, source in deleted:
@@ -745,14 +910,7 @@ def build_deletion_impacts(deleted, reverse_index, missing_fixtures, ownership,
         for resolved, refs in reverse_index.items():
             if _path_match(resolved, dpath):
                 consumers.update(refs)
-        for mf in missing_fixtures:
-            keys = set(mf.get("candidates") or [])
-            ref = mf.get("reference", "")
-            if ref:
-                keys.add(ref)
-            if any(_path_match(k, dpath) for k in keys):
-                if mf.get("test"):
-                    consumers.add(mf["test"])
+        consumers.update(attributed.get(dpath, set()))
         consumers = sorted(consumers)
         tables = sorted(t for t, e in ownership.items()
                         if any(_path_match(f, dpath) for f in e["files"]))
@@ -843,25 +1001,26 @@ def scan_project(config_path):
         for m in cfg.modules:
             for tbl in m.owned_tables:
                 owners_by_table[_norm_table(tbl)].append(m.module_id)
+        disambig = disambiguate_deletion_refs(refs["missing_fixtures"], deleted,
+                                              project_root)
         impacts, broken = build_deletion_impacts(deleted, refs["reverse_index"],
                                                  refs["missing_fixtures"], ownership,
-                                                 assets, project_root, owners_by_table)
+                                                 assets, project_root, owners_by_table,
+                                                 disambig=disambig)
     except Exception as exc:                       # Tier-1: never crash silently
         return _report(STATUS_UNKNOWN, project_root,
                        reasons=[f"asset scan failed: {type(exc).__name__}: {exc}"])
 
-    deleted_paths = {d for d, _ in deleted}
-
-    def _deleted_ref(m):
-        # F-47: a broken ref whose normalized candidate (or raw reference) equals a
-        # deleted path is a deletion impact, not a plain missing fixture.
-        keys = set(m.get("candidates") or [])
-        ref = m.get("reference", "")
-        if ref:
-            keys.add(ref)
-        return any(_path_match(k, d) for k in keys for d in deleted_paths)
-
-    missing = [m for m in refs["missing_fixtures"] if not _deleted_ref(m)] + broken
+    # F-50: compose missing fixtures from the reference-centric disambiguation.
+    # RESOLVED_UNIQUE refs become broken (DELETED) entries; AMBIGUOUS / UNKNOWN
+    # deletion refs become dedicated findings (never multi-attributed, never
+    # silently dropped); NO_DELETION / NO_RELATION refs stay plain missing.
+    ref_results = disambig["ref_results"]
+    deletion_ambiguous = disambig["ambiguous"]
+    deletion_unknown = disambig["unknown"]
+    plain_missing = [m for m, rr in zip(refs["missing_fixtures"], ref_results)
+                     if rr["status"] in ("NO_DELETION", "NO_RELATION")]
+    missing = plain_missing + broken + deletion_ambiguous + deletion_unknown
     reasons = []
     dialect_reason = "dialect not configured; dialect-specific checks SKIPPED (route B)"
     reasons.append(dialect_reason)
@@ -878,6 +1037,12 @@ def scan_project(config_path):
     for i in unknown_deletions:
         reasons.append(f"deletion history UNKNOWN: {i['deleted_path']} "
                        f"({i.get('recovery_reason', 'not recoverable')})")
+    for e in deletion_ambiguous:
+        reasons.append(f"deletion reference AMBIGUOUS: {e['reference']} "
+                       f"referenced by {e['test']} -> {e['candidates']}")
+    for e in deletion_unknown:
+        reasons.append(f"deletion reference history UNKNOWN: {e['reference']} "
+                       f"referenced by {e['test']}")
     for o in out_of_scope:
         reasons.append(f"asset out of scope: {o['path']} ({o['reason']})")
 
@@ -894,6 +1059,8 @@ def scan_project(config_path):
         "out_of_bounds_refs": len(refs["out_of_bounds"]),
         "out_of_scope_assets": len(out_of_scope),
         "deletion_history_unknown": len(unknown_deletions),
+        "deletion_ambiguous": len(deletion_ambiguous),
+        "deletion_unknown": len(deletion_unknown),
         "coverage_complete": coverage_complete, "dialect_check_status": "SKIPPED",
         "git_deletion_source_available": git_ok,
     }
@@ -909,6 +1076,9 @@ def scan_project(config_path):
         reverse_index=refs["reverse_index"], wildcard_consumers=refs["wildcard_consumers"],
         seed_uniqueness_issues=seed_issues, ddl_idempotency_issues=ddl_issues,
         missing_test_roots=missing_roots, references=refs["references"],
+        deletion_disambiguation={"ambiguous": deletion_ambiguous,
+                                 "unknown": deletion_unknown,
+                                 "ref_results": ref_results},
     )
     if zero_scan:
         reasons.insert(0, "zero scan: no test files discovered (fail-closed)")
@@ -916,7 +1086,8 @@ def scan_project(config_path):
     has_findings = bool(missing or impacts or seed_issues or ddl_issues or gaps
                         or missing_roots or refs["ambiguous_references"]
                         or refs["out_of_bounds"] or unknown_tables
-                        or out_of_scope or unknown_deletions)
+                        or out_of_scope or unknown_deletions
+                        or deletion_ambiguous or deletion_unknown)
     status = STATUS_FINDINGS if has_findings else STATUS_PASS
     return _report(status, project_root, **kw)
 
@@ -947,9 +1118,17 @@ def write_artifacts(report, project_root):
 def _marker_lines(report):
     lines = []
     for mf in report.get("missing_fixtures", []):
-        if mf.get("status") == "DELETED":
+        st = mf.get("status")
+        if st == "DELETED":
             lines.append(f"NEW missing (deleted): {mf['reference']} referenced by "
                          f"{', '.join(mf.get('consumers', []))}")
+        elif st == "AMBIGUOUS":
+            lines.append(f"MISSING unique deletion resolution (AMBIGUOUS): "
+                         f"{mf['reference']} referenced by {mf.get('test')} "
+                         f"-> {mf.get('candidates')}")
+        elif st == "UNKNOWN":
+            lines.append(f"MISSING deletion history (UNKNOWN): {mf['reference']} "
+                         f"referenced by {mf.get('test')}")
         else:
             lines.append(f"NEW missing: {mf['reference']} referenced by {mf.get('test')}")
     for mr in report.get("missing_test_roots", []):
