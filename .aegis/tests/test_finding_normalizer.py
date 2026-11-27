@@ -17,6 +17,7 @@ import json
 import os
 import random
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from types import MappingProxyType
@@ -899,6 +900,180 @@ class ResultStatusSemanticsTests(unittest.TestCase):
     def test_f57_legacy_ok_false_on_malformed_compat(self):
         r = cf.normalize_artifact("arch", "bad", project_id="p")
         self.assertFalse(r.ok)                        # original compat assertion holds
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# P2-E.1.2 — F-58 cross-platform path boundary integrity
+# ═══════════════════════════════════════════════════════════════════════
+class CrossPlatformPathBoundaryTests(unittest.TestCase):
+    """F-58: trusted root anchoring (no cwd), loop-safe symlink resolution,
+    component-aware containment, Windows native semantics + NOT_VERIFIED marks.
+    Legal internal paths keep their 94f840a baseline finding_id (§6)."""
+
+    N = staticmethod(cf.normalize_rel_path)
+
+    def _tree(self, td):
+        base = Path(td)
+        proj = base / "project"; proj.mkdir()
+        (proj / "real").mkdir(); (proj / "real" / "f.txt").write_text("x")
+        (proj / "realfile.txt").write_text("x")
+        ext = base / "external"; ext.mkdir(); (ext / "f.txt").write_text("x")
+        po = base / "project-other"; po.mkdir(); (po / "f.txt").write_text("x")
+        return base, proj, ext, po
+
+    # ---- POSIX 1-11 ----
+    def test_f58_posix_absolute_root_normal(self):           # 1
+        self.assertEqual(self.N("/proj/src/A.java", "/proj"), "src/A.java")
+
+    def test_f58_internal_file_symlink(self):                # 2
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(proj / "realfile.txt"), str(proj / "link.txt"))
+            self.assertEqual(self.N("link.txt", str(proj)), "link.txt")  # lexical preserved
+
+    def test_f58_internal_dir_symlink(self):                 # 3
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(proj / "real"), str(proj / "dirlink"))
+            self.assertEqual(self.N("dirlink/f.txt", str(proj)), "dirlink/f.txt")
+
+    def test_f58_external_file_symlink(self):                # 4
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(ext / "f.txt"), str(proj / "extfile.txt"))
+            self.assertIsNone(self.N("extfile.txt", str(proj)))
+
+    def test_f58_external_dir_symlink(self):                 # 5
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(ext), str(proj / "extdir"))
+            self.assertIsNone(self.N("extdir/f.txt", str(proj)))
+
+    def test_f58_nested_symlink_escape(self):                # 6
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(ext), str(proj / "extlink"))
+            os.symlink(str(proj / "extlink"), str(proj / "nested"))
+            self.assertIsNone(self.N("nested/f.txt", str(proj)))
+
+    def test_f58_symlink_loop(self):                         # 7
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(proj / "loopb"), str(proj / "loopa"))
+            os.symlink(str(proj / "loopa"), str(proj / "loopb"))
+            self.assertIsNone(self.N("loopa/f.txt", str(proj)))
+
+    def test_f58_parent_escape(self):                        # 8
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            self.assertIsNone(self.N("../external/f.txt", str(proj)))
+
+    def test_f58_prefix_confusion(self):                     # 9
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            self.assertIsNone(self.N(str(po / "f.txt"), str(proj)))      # absolute
+            self.assertIsNone(self.N("../project-other/f.txt", str(proj)))
+
+    def test_f58_relative_root_unanchorable(self):           # 10
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(ext), str(proj / "extlink"))
+            old = os.getcwd(); os.chdir(base)
+            try:
+                self.assertIsNone(self.N("extlink/f.txt", "project"))    # no anchor -> UNKNOWN
+                self.assertIsNone(self.N("real/f.txt", "project"))       # cannot verify -> UNKNOWN
+                # with a verified anchor, containment IS enforced
+                self.assertIsNone(self.N("extlink/f.txt", "project", root_anchor=str(base)))
+                self.assertEqual(self.N("real/f.txt", "project", root_anchor=str(base)), "real/f.txt")
+            finally:
+                os.chdir(old)
+
+    def test_f58_cwd_change_id_stable(self):                 # 11
+        a = norm("arch").findings[0].finding_id
+        old = os.getcwd()
+        try:
+            os.chdir(tempfile.gettempdir())
+            b = norm("arch").findings[0].finding_id
+        finally:
+            os.chdir(old)
+        self.assertEqual(a, b)
+
+    # ---- Windows 12-18 ----
+    def test_f58_win_same_drive_internal(self):              # 12
+        self.assertEqual(self.N("C:/proj/src/A.java", "C:/proj"), "src/A.java")
+
+    def test_f58_win_different_drive(self):                  # 13
+        self.assertIsNone(self.N("D:/proj/A.java", "C:/proj"))
+
+    def test_f58_win_drive_root(self):                       # 14
+        self.assertIsNone(self.N("C:/", "C:/proj"))
+        self.assertIsNone(self.N("C:/proj", "C:/proj"))
+
+    def test_f58_win_unc(self):                              # 15
+        self.assertIsNone(self.N("\\\\srv\\share\\a.java", "C:/proj"))
+
+    def test_f58_win_file_symlink_native(self):              # 16
+        if os.name != "nt":
+            self.skipTest("NOT_VERIFIED: Windows native file-symlink target check unavailable on POSIX")
+        with tempfile.TemporaryDirectory() as td:             # native Windows only
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(ext / "f.txt"), str(proj / "extfile.txt"))
+            self.assertIsNone(self.N(str(proj / "extfile.txt"), str(proj)))
+
+    def test_f58_win_dir_junction_native(self):              # 17
+        if os.name != "nt":
+            self.skipTest("NOT_VERIFIED: Windows native Junction target check unavailable on POSIX")
+        with tempfile.TemporaryDirectory() as td:             # native Windows only
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(ext), str(proj / "extdir"), target_is_directory=True)
+            self.assertIsNone(self.N(str(proj / "extdir" / "f.txt"), str(proj)))
+
+    def test_f58_win_case_semantics(self):                   # 18
+        # drive letter case-insensitive; path components keep their case
+        self.assertEqual(self.N("C:/PROJ/src/A.java", "c:/proj"), "src/A.java")
+        self.assertEqual(self.N("C:/proj/SRC/A.java", "C:/proj"), "SRC/A.java")
+
+    def test_f58_win_pure_lexical_not_native_claim(self):    # 16/17 POSIX evidence
+        # On POSIX only PURE drive semantics are exercised; real symlink/Junction
+        # targets are NOT_VERIFIED (see native tests above). Lexical same-drive
+        # containment is a pure-path result, never a native-verification claim.
+        self.assertEqual(self.N("C:/proj/link/f.txt", "C:/proj"), "link/f.txt")
+        self.assertIsNone(self.N("C:/project-other/f.txt", "C:/project"))
+
+    # ---- cross-platform 19-21 ----
+    def test_f58_unicode_nfc(self):                          # 19
+        nfd = unicodedata.normalize("NFD", "café/文件.java")
+        f0 = dict(load("arch")["findings"][0], file=nfd)
+        r = norm("arch", {"findings": [f0], "structure_findings": []})
+        self.assertEqual(r.findings[0].identity.logical_key["resource_path"],
+                         unicodedata.normalize("NFC", "café/文件.java"))
+
+    def test_f58_id_matches_94f840a_baseline(self):          # 20
+        arch = norm("arch", project_id="fixture-project", source_artifact="arch.json")
+        self.assertEqual(arch.findings[0].finding_id,
+                         "afid1:5c469bfb04b32af23602118b432db571d4cfe122182bd5fbf730113b8207e5bf")
+        mf = {"reference": "data/x.csv", "test": "m/src/test/java/T.java",
+              "module_id": "m", "ref_type": "LITERAL", "status": "MISSING"}
+        a = norm("asset", {"missing_fixtures": [mf]}, project_id="p", project_root="/proj")
+        self.assertEqual(a.findings[0].finding_id,
+                         "afid1:21d56b594519375a0a699da2ed475c58687c23efb71f296440a34e3bcd72baaf")
+        f0 = dict(load("arch")["findings"][0], file="/proj/m/src/main/java/com/example/biz/A.java")
+        b = norm("arch", {"findings": [f0], "structure_findings": []},
+                 project_id="fixture-project", project_root="/proj")
+        self.assertEqual(b.findings[0].finding_id,
+                         "afid1:3d6da32aa445bdff6d5aa169d46f1597ae841fac18840bb57d2942856472a9fd")
+
+    def test_f58_external_no_exact_derived_id(self):         # 21
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext, po = self._tree(td)
+            os.symlink(str(ext), str(proj / "extdir"))
+            f0 = dict(load("arch")["findings"][0], file="extdir/f.txt")
+            r = norm("arch", {"findings": [f0], "structure_findings": []},
+                     project_root=str(proj))
+            f = r.findings[0]
+            self.assertIsNone(f.finding_id)
+            self.assertEqual(f.identity_quality, cf.QUALITY_UNKNOWN)
+            self.assertNotIn(f.identity_quality, (cf.QUALITY_EXACT, cf.QUALITY_DERIVED))
 
 
 if __name__ == "__main__":

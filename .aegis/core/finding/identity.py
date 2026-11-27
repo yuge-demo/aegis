@@ -32,6 +32,7 @@ import posixpath
 import re
 import unicodedata
 from dataclasses import replace
+from pathlib import PureWindowsPath
 from typing import Any, Callable, Optional
 
 from ..models import thaw
@@ -91,27 +92,126 @@ def _clean_relative(rel: str) -> Optional[str]:
     return norm
 
 
-def _relative_under_drive(path_rem: str, root_rem: str) -> Optional[str]:
-    """Windows-drive containment: both remainders are drive-relative (F-53)."""
-    rel = posixpath.relpath(path_rem, root_rem) if root_rem else path_rem
-    return _clean_relative(rel)
+def _resolve_real_no_loop(path: str) -> Optional[str]:
+    """Fully resolve an ABSOLUTE path's symlinks (nested + parent-dir links),
+    cwd-independent (F-58 §4). Returns None on a symlink loop. Non-existent
+    components resolve lexically, so containment of plain relative artifact
+    paths under a concrete root stays deterministic and historical IDs stable.
+    """
+    if not os.path.isabs(path):
+        return None
+    resolved = "/"
+    pending = list(reversed([c for c in path.split("/") if c]))
+    seen_links: set = set()
+    hops = 0
+    while pending:
+        comp = pending.pop()
+        if comp in (".", ""):
+            continue
+        if comp == "..":
+            resolved = os.path.dirname(resolved.rstrip("/")) or "/"
+            continue
+        candidate = os.path.join(resolved, comp)
+        if os.path.islink(candidate):
+            if candidate in seen_links:
+                return None                      # symlink loop -> UNKNOWN
+            seen_links.add(candidate)
+            hops += 1
+            if hops > 256:
+                return None                      # pathological chain -> UNKNOWN
+            target = os.readlink(candidate)
+            if os.path.isabs(target):
+                resolved = "/"
+            pending.extend(reversed([c for c in target.replace("\\", "/").split("/") if c]))
+            continue
+        resolved = candidate
+    return os.path.normpath(resolved)
 
 
-def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None) -> Optional[str]:
-    """Strict project-relative POSIX normalization (F-53).
+def _anchor_absolute_root(root: Optional[str], root_anchor: Optional[str]) -> Optional[str]:
+    """Return a TRUSTED absolute real project root, or None (F-58 §3).
+
+    Never uses os.getcwd(). An absolute root is resolved directly. A relative
+    root is anchored ONLY through an explicit verified ``root_anchor`` (e.g. the
+    config-file directory); without one it cannot be reliably anchored -> None.
+    A machine environment is never used to infer project identity.
+    """
+    if not root:
+        return None
+    if os.path.isabs(root):
+        return _resolve_real_no_loop(root)
+    if root_anchor and os.path.isabs(root_anchor):
+        anchor = _resolve_real_no_loop(root_anchor)
+        if anchor is None:
+            return None
+        return _resolve_real_no_loop(os.path.normpath(os.path.join(anchor, root)))
+    return None                                  # relative root, no verified anchor
+
+
+def _contained(real_root: str, real_p: str) -> bool:
+    """Component-aware containment — NOT a bare string startswith (F-58 §4.7/8).
+
+    ``/project-other`` is NOT inside ``/project``; different drives never match.
+    """
+    if real_p == real_root:
+        return False
+    try:
+        return os.path.commonpath([real_root, real_p]) == real_root
+    except ValueError:
+        return False
+
+
+def _windows_drive_relative(path_slashed: str, root: Optional[str]) -> Optional[str]:
+    """Windows drive containment via native path semantics (F-58 §5).
+
+    Pure path semantics use PureWindowsPath: drive-letter comparison is
+    case-insensitive (Windows filesystem semantics), path components keep their
+    case, a different drive is never merged, and drive-root paths are handled.
+    On a native Windows host (os.name == 'nt') real symlink / Junction targets
+    are verified with realpath; on POSIX that real-target check is NOT_VERIFIED
+    and only lexical drive semantics apply — never claimed as native verification.
+    """
+    pw = PureWindowsPath(path_slashed)
+    if not pw.drive or not root:
+        return None
+    pr = PureWindowsPath(root)
+    if not pr.drive:
+        return None                              # POSIX root cannot contain a drive path
+    if pw.drive.lower() != pr.drive.lower():
+        return None                              # different drive
+    if os.name == "nt":                          # native: verify real symlink/Junction target
+        real_root = os.path.realpath(root)
+        real_p = os.path.realpath(path_slashed)
+        if not _contained(real_root, real_p):
+            return None
+    try:
+        rel = pw.relative_to(pr)
+    except ValueError:
+        return None                              # not lexically under root
+    return _clean_relative(rel.as_posix())
+
+
+def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None,
+                       *, root_anchor: Optional[str] = None) -> Optional[str]:
+    """Strict cross-platform project-relative POSIX normalization (F-53 / F-58).
 
     Returns a case-preserved, NFC, project-root-relative POSIX path, or None
     (UNKNOWN) whenever project containment cannot be CONFIRMED:
       * absolute path outside the project root        -> None
       * ``..`` escaping above the project root          -> None
-      * symlink whose real path leaves the root         -> None
+      * symlink (file/dir/nested) leaving the root      -> None
+      * symlink loop                                    -> None
+      * relative project_root with no verified anchor   -> None (never cwd-guessed)
       * Windows drive path not under the root drive     -> None
       * UNC path (``\\\\server\\share``)                  -> None (external namespace)
       * absolute path with no project_root to anchor    -> None
 
-    A legal-looking path is never assumed to belong to the project; machine
-    absolute paths never enter the logical_key. Filesystem case is preserved;
-    Unicode is NFC. Symlink containment is checked via the real (resolved) path.
+    Containment is component-aware (os.path.commonpath), never a bare string
+    startswith, so ``/project-other`` is not mistaken for ``/project``. Legal
+    INTERNAL symlinks keep their lexical project-relative path (historical
+    finding_id unchanged). Machine absolute paths never enter the logical_key.
+    ``root_anchor`` is an optional verified absolute directory used to anchor a
+    relative project_root; os.getcwd() is never consulted.
     """
     if not path or not isinstance(path, str):
         return None
@@ -127,36 +227,33 @@ def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None) 
         root = unicodedata.normalize("NFC", str(project_root)).replace("\\", "/").rstrip("/")
 
     # Windows drive absolute: C:/...
-    m = re.match(r"^([A-Za-z]):/(.*)$", slashed)
-    if m:
-        if not root:
-            return None
-        rm = re.match(r"^([A-Za-z]):/(.*)$", root)
-        if not rm or rm.group(1).lower() != m.group(1).lower():
-            return None
-        return _relative_under_drive(m.group(2), rm.group(2))
+    if re.match(r"^[A-Za-z]:/", slashed):
+        return _windows_drive_relative(slashed, root)
+    # A POSIX path cannot belong to a Windows-drive root (different namespace).
+    if root and re.match(r"^[A-Za-z]:/", root):
+        return None
 
     # POSIX absolute: /...
     if slashed.startswith("/"):
-        if not root or not root.startswith("/"):
+        real_root = _anchor_absolute_root(root, root_anchor)
+        if real_root is None:
             return None
-        real_root = os.path.realpath(root)
-        real_p = os.path.realpath(slashed)
-        if real_p == real_root:
-            return None
-        if not real_p.startswith(real_root + "/"):
-            return None                       # outside root (incl. external symlink)
-        if slashed.startswith(root + "/"):
+        real_p = _resolve_real_no_loop(slashed)
+        if real_p is None or not _contained(real_root, real_p):
+            return None                          # outside root / external symlink / loop
+        if root and slashed.startswith(root + "/"):
             return _clean_relative(slashed[len(root) + 1:])
         return _clean_relative(os.path.relpath(real_p, real_root).replace("\\", "/"))
 
     # Relative path.
-    if root and root.startswith("/"):
-        # symlink-aware containment when a concrete absolute root is available
-        real_root = os.path.realpath(root)
-        real_joined = os.path.realpath(root + "/" + slashed)
-        if not (real_joined == real_root or real_joined.startswith(real_root + "/")):
-            return None
+    if root is None:
+        return _clean_relative(slashed)          # no root: lexical only, no containment claim
+    real_root = _anchor_absolute_root(root, root_anchor)
+    if real_root is None:
+        return None                              # relative root unanchorable -> UNKNOWN (F-58 A)
+    real_joined = _resolve_real_no_loop(os.path.join(real_root, slashed))
+    if real_joined is None or not _contained(real_root, real_joined):
+        return None                              # external / nested symlink escape / loop
     return _clean_relative(slashed)
 
 
