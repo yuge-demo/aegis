@@ -4,7 +4,7 @@
 - Base Commit：`ef5b5e54e047cfd001258ccd835997c2bf9cb899`
 - Previous Fix：`eb318013b0c27473e814e7414f3bcdf2fc02ff67`（P2-E.1.2 / F-58）
 - 分支：`feature/aegis-v1.1-project-aware-governance`
-- 修复提交：`<P2E13_COMMIT_HASH>`（由后续独立 docs 提交回填，未 amend）
+- 修复提交：`1a7c2a206d9949196a808b768b9f6b6438c309e6`（由后续独立 docs 提交回填，未 amend）
 - 平台：macOS / POSIX（`os.name == "posix"`）。Windows 原生能力不可用 → 真实符号链接 / Junction 校验标记 **NOT_VERIFIED**。
 
 ---
