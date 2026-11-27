@@ -1,0 +1,888 @@
+"""P2-E.2 — Project-aware Baseline Snapshot & Lifecycle tests (task §11 matrix).
+
+Covers: Snapshot model + YAML safety/integrity, Project Isolation, Scan Freshness,
+Finding Lifecycle (NEW/EXISTING/MODIFIED/RESOLVED/REOPENED + identity edge cases),
+the itemized eight RESOLVED guards, and CLI / legacy-interface compatibility.
+
+All fixtures live in tempfile.TemporaryDirectory with YAML/JSON fixtures only — no
+real business repository or database is touched (task §11). The afid1 identity
+algorithm, the four checkers, the project schema and gate-check.py are NOT modified.
+
+Run:
+    python3 -m unittest discover -s .aegis/tests -t .aegis -v
+    python3 .aegis/tests/test_baseline_lifecycle.py -v
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Optional
+
+# Bootstrap import path from THIS FILE's location (never cwd).
+_TESTS_DIR = Path(__file__).resolve().parent
+_AEGIS_DIR = _TESTS_DIR.parent
+if str(_AEGIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_AEGIS_DIR))
+
+import yaml  # noqa: E402
+
+from core import load_config  # noqa: E402
+from core import baseline as B  # noqa: E402
+from core.finding.normalizer import normalize_artifact, _artifact_digest  # noqa: E402
+from core.finding.model import IDENTITY_VERSION  # noqa: E402
+
+SCRIPT = _AEGIS_DIR / "scripts" / "baseline-check.py"
+PID = "proj-1"
+ROOT = "/tmp/proj"          # lexical project root; arch normalization needs no real files
+ALL_CHECKERS = ("arch", "mapper", "health", "asset")
+
+
+# ---------------------------------------------------------------------------
+# Fixture helpers
+# ---------------------------------------------------------------------------
+def arch_raw(file: Optional[str] = "mod-a/src/A.java", line=10, rule="ARCH-001", source="mod-a",
+             target: Optional[str] = "mod-b", target_class: Optional[str] = "com.x.B",
+             dep="JAVA_IMPORT", op="IMPORT",
+             classification="VIOLATION", reason="cross-module import",
+             detail="A imports B", **extra):
+    d = {"rule": rule, "source_module": source, "target_module": target, "file": file,
+         "line": line, "target_type": "CLASS", "target_class_fqn": target_class,
+         "dependency_type": dep, "operation": op, "classification": classification,
+         "reason": reason, "detail": detail}
+    d.update(extra)
+    return d
+
+
+def norm_arch(findings, project_id=PID, scan_id="scan-1", commit="c1", project_root=ROOT):
+    art = {"version": "1.0", "execution_status": "COMPLETED_WITH_FINDINGS",
+           "coverage_complete": True, "scan_id": scan_id, "source_commit": commit,
+           "summary": {"total_findings": len(findings)}, "findings": list(findings)}
+    nr = normalize_artifact("arch", art, project_id=project_id, project_root=project_root,
+                            scan_id=scan_id, source_commit=commit)
+    return nr.findings, art
+
+
+def one_finding(**over):
+    f, _ = norm_arch([arch_raw(**over)])
+    return f[0]
+
+
+def make_snapshot(findings=(), project_id=PID, modules=("mod-a",), checkers=("arch",),
+                  profiles=("java-spring",), history_entries=(), revision=1,
+                  set_profile=True):
+    prof = profiles[0] if (profiles and set_profile) else None
+    sfs = tuple(B.snapshot_finding_from_canonical(cf, first_seen="t0", last_seen="t0",
+                                                  profile=prof) for cf in findings)
+    md = B.BaselineMetadata(
+        format=B.BASELINE_FORMAT, schema_version=B.BASELINE_SCHEMA_VERSION,
+        project_id=project_id, project_name="Demo", baseline_id="bl-1",
+        baseline_revision=revision, created_at="t0", source_commit="c1",
+        config_digest=None, ruleset_digest=None, aegis_version=B.AEGIS_VERSION)
+    prov = B.ScanProvenance(
+        scan_id="scan-0", scan_timestamp="t0", source_commit="c1",
+        working_tree_fingerprint="wt0", checker_versions={c: "1.0" for c in checkers},
+        checker_execution_status={c: "COMPLETED_WITH_FINDINGS" for c in checkers},
+        scan_scope="full", profiles=tuple(profiles), module_coverage=tuple(modules),
+        artifact_digests={})
+    hist = B.BaselineHistory(baseline_revision=revision, parent_digest=None,
+                             approved_at="t0", approved_by="tester",
+                             approval_reason="init", change_summary="init")
+    snap = B.BaselineSnapshot(metadata=md, scan_provenance=prov, findings=sfs,
+                              finding_history=tuple(history_entries), history=hist)
+    return B.finalize_snapshot(snap)
+
+
+def history_entry(cf, resolved_at="t9", resolved_revision=1):
+    sf = B.snapshot_finding_from_canonical(cf, first_seen="t0", last_seen="t8")
+    return B.FindingHistoryEntry(
+        finding_id=sf.finding_id, identity_version=sf.identity_version,
+        identity_quality=sf.identity_quality, checker_id=sf.checker_id,
+        rule_id=sf.rule_id, finding_kind=sf.finding_kind, module_id=sf.module_id,
+        file=sf.file, semantic_anchor=sf.semantic_anchor, severity=sf.severity,
+        classification=sf.classification, evidence_digest=sf.evidence_digest,
+        evidence_status=sf.evidence_status, first_seen=sf.first_seen, last_seen=sf.last_seen,
+        resolved_at=resolved_at, resolved_revision=resolved_revision, profile=sf.profile,
+        relocation_fingerprint=sf.relocation_fingerprint)
+
+
+def complete_freshness(modules=("mod-a",), profiles=("java-spring",),
+                       checkers=ALL_CHECKERS, exec_status="COMPLETED_WITH_FINDINGS"):
+    comp = {c: {"complete": True, "reasons": (), "execution_status": exec_status,
+                "checker_version": "1.0"} for c in checkers}
+    return B.FreshnessResult(status=B.SCAN_COMPLETE, issues=(), checker_completeness=comp,
+                             modules_covered=frozenset(modules),
+                             profiles_covered=frozenset(profiles), provenance_complete=True)
+
+
+def with_checker(fr, checker, **over):
+    """Return a copy of a FreshnessResult with one checker's completeness entry
+    overridden (the model is deep-frozen, so mutate via replace, not assignment)."""
+    comp = {c: dict(v) for c, v in fr.checker_completeness.items()}
+    comp[checker].update(over)
+    return dataclasses.replace(fr, checker_completeness=comp)
+
+
+def cli_json(stdout):
+    """Extract the JSON object from CLI stdout (a legacy REVIEW token line may
+    precede the JSON payload)."""
+    return json.loads(stdout[stdout.index("{"):])
+
+
+def empty_artifact():
+    return {"version": "1.0", "execution_status": "COMPLETED_WITH_FINDINGS",
+            "coverage_complete": True, "findings": []}
+
+
+def make_bundle(artifacts, project_id=PID, scan_id="scan-1", commit="c1", wt="wt1",
+                modules=("mod-a",), profiles=("java-spring",), coverage=True,
+                exec_status=None, versions=None, digests=None, required=ALL_CHECKERS):
+    exec_status = exec_status if exec_status is not None else {c: "COMPLETED_WITH_FINDINGS" for c in required}
+    versions = versions if versions is not None else {c: "1.0" for c in required}
+    digests = digests if digests is not None else {c: _artifact_digest(a) for c, a in artifacts.items()}
+    return B.ScanBundle(
+        project_id=project_id, scan_id=scan_id, source_commit=commit,
+        working_tree_fingerprint=wt, scan_timestamp="t1", coverage_complete=coverage,
+        profiles=tuple(profiles), module_coverage=tuple(modules),
+        required_checkers=tuple(required), checker_versions=versions,
+        checker_execution_status=exec_status, artifact_digests=digests, artifacts=artifacts)
+
+
+def full_artifacts(arch_findings=()):
+    arts = {c: empty_artifact() for c in ALL_CHECKERS}
+    arts["arch"] = {"version": "1.0", "execution_status": "COMPLETED_WITH_FINDINGS",
+                    "coverage_complete": True, "findings": list(arch_findings)}
+    return arts
+
+
+CONFIG_TMPL = """\
+schema_version: 1
+project:
+  project_id: {pid}
+  project_name: {name}
+  root: ".."
+technology:
+  java: {{enabled: true, version: "17", build_tool: maven}}
+modules:
+{modules}
+build:
+  commands:
+    - id: build
+      argv: ["mvn", "-B", "package"]
+governance:
+  mode: observe
+  applicable_profiles: [{profiles}]
+  baseline_path: "{baseline}"
+"""
+
+
+def module_yaml(mid, path="."):
+    return (f"  - module_id: {mid}\n    module_path: \"{path}\"\n    kind: java\n"
+            f"    source_roots: [\"src/main/java\"]\n    package_prefix: com.example.{mid}\n")
+
+
+def write_config(tmp, pid=PID, name="Demo", modules=("mod-a",), profiles=("java-spring",),
+                 baseline="baseline.yaml"):
+    mods = "".join(module_yaml(m, "." if i == 0 else f"modules/{m}")
+                   for i, m in enumerate(modules))
+    text = CONFIG_TMPL.format(pid=pid, name=name, modules=mods,
+                              profiles=", ".join(profiles), baseline=baseline)
+    p = Path(tmp) / ".aegis" / "aegis-project.yaml"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def write_baseline(tmp, snap, rel="baseline.yaml"):
+    p = Path(tmp) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(B.snapshot_to_yaml(snap), encoding="utf-8")
+    return p
+
+
+def write_manifest(tmp, artifacts, pid=PID, scan_id="scan-1", commit="c1", wt="wt1",
+                   modules=("mod-a",), profiles=("java-spring",), required=ALL_CHECKERS):
+    adir = Path(tmp) / "artifacts"
+    adir.mkdir(parents=True, exist_ok=True)
+    rels, digests = {}, {}
+    for c, a in artifacts.items():
+        fp = adir / f"{c}.json"
+        fp.write_text(json.dumps(a), encoding="utf-8")
+        rels[c] = f"artifacts/{c}.json"
+        digests[c] = _artifact_digest(a)
+    manifest = {
+        "format": "aegis-scan-manifest", "schema_version": 1, "project_id": pid,
+        "scan_id": scan_id, "source_commit": commit, "working_tree_fingerprint": wt,
+        "scan_timestamp": "t1", "coverage_complete": True, "profiles": list(profiles),
+        "module_coverage": list(modules), "required_checkers": list(required),
+        "checker_versions": {c: "1.0" for c in required},
+        "checker_execution_status": {c: "COMPLETED_WITH_FINDINGS" for c in required},
+        "artifact_digests": digests, "artifacts": rels,
+    }
+    mp = Path(tmp) / "manifest.yaml"
+    mp.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    return mp
+
+
+def run_cli(*args, cwd):
+    return subprocess.run([sys.executable, str(SCRIPT), *args],
+                          capture_output=True, text=True, cwd=str(cwd))
+
+
+def transitions_by_id(result):
+    return {t.finding_id: t for t in result.finding_transition if t.finding_id}
+
+
+# ---------------------------------------------------------------------------
+# 1. Snapshot model
+# ---------------------------------------------------------------------------
+class SnapshotModelTests(unittest.TestCase):
+    def test_roundtrip_yaml_preserves_digest_and_findings(self):
+        f = one_finding()
+        snap = make_snapshot([f])
+        with tempfile.TemporaryDirectory() as tmp:
+            p = write_baseline(tmp, snap)
+            res = B.load_baseline(p, expected_project_id=PID, project_root=tmp)
+        self.assertTrue(res.ok, res.issues)
+        self.assertEqual(res.snapshot.content_digest, snap.content_digest)
+        self.assertEqual(res.snapshot.finding_by_id(f.finding_id).finding_id, f.finding_id)
+
+    def test_to_dict_is_independent_copy(self):
+        snap = make_snapshot([one_finding()])
+        d = snap.to_dict()
+        d["metadata"]["project_id"] = "tampered"
+        d["findings"][0]["finding_id"] = "tampered"
+        self.assertEqual(snap.project_id, PID)
+        self.assertNotEqual(snap.findings[0].finding_id, "tampered")
+
+    def test_finding_history_retained_for_reopened(self):
+        f = one_finding()
+        he = history_entry(f)
+        snap = make_snapshot([], history_entries=[he])
+        self.assertIsNotNone(snap.history_by_id(f.finding_id))
+        self.assertEqual(snap.history_by_id(f.finding_id).resolved_at, "t9")
+        self.assertIsNone(snap.finding_by_id(f.finding_id))
+
+    def test_frozen_model_rejects_mutation(self):
+        snap = make_snapshot([one_finding()])
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            snap.content_digest = "x"
+
+
+# ---------------------------------------------------------------------------
+# 2. YAML safety & integrity (task §5)
+# ---------------------------------------------------------------------------
+class YamlSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aegis-p2e2-yaml-")
+        self.tmp = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+        self.snap = make_snapshot([one_finding()])
+        self.valid_yaml = B.snapshot_to_yaml(self.snap)
+
+    def _load_text(self, text, **kw):
+        p = Path(self.tmp) / "b.yaml"
+        p.write_text(text, encoding="utf-8")
+        return B.load_baseline(p, **kw)
+
+    def _mutated(self, fn):
+        raw = yaml.safe_load(self.valid_yaml)
+        fn(raw)
+        return yaml.safe_dump(raw, sort_keys=False)
+
+    def test_normal_yaml_ok(self):
+        res = self._load_text(self.valid_yaml, expected_project_id=PID, project_root=self.tmp)
+        self.assertEqual(res.status, B.LOAD_OK)
+        self.assertTrue(res.ok)
+
+    def test_project_id_mismatch(self):
+        res = self._load_text(self.valid_yaml, expected_project_id="other", project_root=self.tmp)
+        self.assertEqual(res.status, B.LOAD_PROJECT_MISMATCH)
+        self.assertFalse(res.ok)
+
+    def test_missing_baseline(self):
+        res = B.load_baseline(Path(self.tmp) / "nope.yaml", project_root=self.tmp)
+        self.assertEqual(res.status, B.LOAD_MISSING)
+
+    def test_empty_baseline(self):
+        self.assertEqual(self._load_text("").status, B.LOAD_EMPTY)
+        self.assertEqual(self._load_text("   \n").status, B.LOAD_EMPTY)
+
+    def test_corrupt_yaml(self):
+        res = self._load_text("metadata: [unbalanced\n  : :")
+        self.assertEqual(res.status, B.LOAD_CORRUPT)
+
+    def test_duplicate_key(self):
+        res = self._load_text(self.valid_yaml + "\nformat: aegis-baseline\n")
+        self.assertEqual(res.status, B.LOAD_DUPLICATE_KEY)
+
+    def test_python_tag_rejected(self):
+        res = self._load_text("!!python/object/apply:os.system ['echo x']")
+        self.assertEqual(res.status, B.LOAD_PYTHON_TAG)
+
+    def test_recursive_alias_rejected(self):
+        res = self._load_text("a: &a\n  b: *a\n")
+        self.assertEqual(res.status, B.LOAD_RECURSIVE_ALIAS)
+
+    def test_incompatible_version(self):
+        text = self._mutated(lambda r: r.update(schema_version=99))
+        self.assertEqual(self._load_text(text).status, B.LOAD_INCOMPATIBLE_VERSION)
+
+    def test_legacy_0_3_0_draft_flagged_not_migrated(self):
+        legacy = {"version": "0.3.0-draft", "git_head": "abc", "sections": {}}
+        res = self._load_text(yaml.safe_dump(legacy))
+        self.assertEqual(res.status, B.LOAD_LEGACY)
+        self.assertTrue(res.legacy)
+        self.assertIsNone(res.snapshot)
+
+    def test_json_disguised_legacy_not_accepted_as_v1(self):
+        legacy = {"version": "0.3.0-draft", "git_head": "abc", "data": {}}
+        res = self._load_text(json.dumps(legacy))   # JSON is legal YAML, but legacy shape
+        self.assertEqual(res.status, B.LOAD_LEGACY)
+        self.assertFalse(res.ok)
+
+    def test_path_escape(self):
+        p = Path(self.tmp) / "b.yaml"
+        p.write_text(self.valid_yaml, encoding="utf-8")
+        # baseline lives in self.tmp but the declared project root is elsewhere => escape
+        res = B.load_baseline(p, project_root=str(Path(self.tmp) / "elsewhere"))
+        self.assertEqual(res.status, B.LOAD_PATH_ESCAPE)
+
+    def test_digest_mismatch(self):
+        text = self._mutated(lambda r: r.update(content_digest="0" * 64))
+        self.assertEqual(self._load_text(text).status, B.LOAD_DIGEST_MISMATCH)
+
+    def test_unknown_structural_field_rejected(self):
+        text = self._mutated(lambda r: r.update(bogus_section={"x": 1}))
+        self.assertEqual(self._load_text(text).status, B.LOAD_INVALID_STRUCTURE)
+
+    def test_missing_required_field_rejected(self):
+        text = self._mutated(lambda r: r["metadata"].pop("baseline_id"))
+        self.assertEqual(self._load_text(text).status, B.LOAD_INVALID_STRUCTURE)
+
+    def test_bad_finding_id_format_rejected(self):
+        text = self._mutated(lambda r: r["findings"][0].update(finding_id="not-an-afid"))
+        self.assertEqual(self._load_text(text).status, B.LOAD_INVALID_STRUCTURE)
+
+    def test_bad_identity_version_rejected(self):
+        text = self._mutated(lambda r: r["findings"][0].update(identity_version="wrong/9"))
+        self.assertEqual(self._load_text(text).status, B.LOAD_INVALID_STRUCTURE)
+
+    def test_bad_parent_digest_rejected(self):
+        text = self._mutated(lambda r: r["history"].update(parent_digest="xyz"))
+        self.assertEqual(self._load_text(text).status, B.LOAD_INVALID_STRUCTURE)
+
+    def test_load_is_read_only_never_overwrites_corrupt(self):
+        p = Path(self.tmp) / "b.yaml"
+        p.write_text("metadata: [broken", encoding="utf-8")
+        B.load_baseline(p)
+        self.assertEqual(p.read_text(), "metadata: [broken")   # untouched
+
+
+# ---------------------------------------------------------------------------
+# 3. Project isolation (task §4)
+# ---------------------------------------------------------------------------
+class ProjectIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aegis-p2e2-iso-")
+        self.tmp = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_two_project_ids_isolated(self):
+        snap_a = make_snapshot([one_finding()], project_id="proj-a")
+        p = write_baseline(self.tmp, snap_a, "a.yaml")
+        self.assertTrue(B.load_baseline(p, expected_project_id="proj-a", project_root=self.tmp).ok)
+        res = B.load_baseline(p, expected_project_id="proj-b", project_root=self.tmp)
+        self.assertEqual(res.status, B.LOAD_PROJECT_MISMATCH)
+
+    def test_same_name_different_project_id_isolated(self):
+        snap_a = make_snapshot([one_finding()], project_id="proj-a")
+        snap_b = make_snapshot([one_finding()], project_id="proj-b")
+        pa = write_baseline(self.tmp, snap_a, "a.yaml")
+        pb = write_baseline(self.tmp, snap_b, "b.yaml")
+        self.assertEqual(snap_a.metadata.project_name, snap_b.metadata.project_name)
+        self.assertTrue(B.load_baseline(pa, expected_project_id="proj-a", project_root=self.tmp).ok)
+        self.assertEqual(B.load_baseline(pb, expected_project_id="proj-a", project_root=self.tmp).status,
+                         B.LOAD_PROJECT_MISMATCH)
+
+    def test_different_baseline_path_per_config(self):
+        pa = Path(self.tmp) / "pa"
+        pb = Path(self.tmp) / "pb"
+        cfg_a = write_config(str(pa), pid="proj-a", baseline="baselines/a.yaml")
+        cfg_b = write_config(str(pb), pid="proj-b", baseline="baselines/b.yaml")
+        ca = load_config(cfg_a).config
+        cb = load_config(cfg_b).config
+        assert ca is not None and cb is not None
+        self.assertNotEqual(str(ca.governance.baseline_path), str(cb.governance.baseline_path))
+        write_baseline(str(pa), make_snapshot([one_finding()], project_id="proj-a"), "baselines/a.yaml")
+        write_baseline(str(pb), make_snapshot([one_finding()], project_id="proj-b"), "baselines/b.yaml")
+        self.assertTrue(B.load_baseline(ca.governance.baseline_path, expected_project_id="proj-a",
+                                        project_root=str(ca.project_root)).ok)
+        self.assertTrue(B.load_baseline(cb.governance.baseline_path, expected_project_id="proj-b",
+                                        project_root=str(cb.project_root)).ok)
+
+    def test_repeated_load_deterministic(self):
+        p = write_baseline(self.tmp, make_snapshot([one_finding()]))
+        r1 = B.load_baseline(p, expected_project_id=PID, project_root=self.tmp)
+        r2 = B.load_baseline(p, expected_project_id=PID, project_root=self.tmp)
+        self.assertTrue(r1.ok and r2.ok)
+        self.assertEqual(r1.snapshot.content_digest, r2.snapshot.content_digest)
+
+    def test_wrong_baseline_rejected_via_config(self):
+        cfg = write_config(self.tmp, pid="proj-a")
+        c = load_config(cfg).config
+        assert c is not None
+        write_baseline(self.tmp, make_snapshot([one_finding()], project_id="proj-b"))
+        res = B.load_baseline(c.governance.baseline_path, expected_project_id=c.project_id,
+                              project_root=str(c.project_root))
+        self.assertEqual(res.status, B.LOAD_PROJECT_MISMATCH)
+
+
+# ---------------------------------------------------------------------------
+# 4. Scan freshness (task §6)
+# ---------------------------------------------------------------------------
+class FreshnessTests(unittest.TestCase):
+    def test_same_scan_id_complete(self):
+        bundle = make_bundle(full_artifacts([arch_raw()]))
+        fr = B.validate_scan_bundle(bundle, expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_COMPLETE)
+        self.assertTrue(fr.ok)
+
+    def test_different_scan_id_not_comparable(self):
+        arts = full_artifacts([arch_raw()])
+        arts["arch"]["scan_id"] = "scan-OTHER"
+        fr = B.validate_scan_bundle(make_bundle(arts), expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_NOT_COMPARABLE)
+        self.assertIn("MIXED_SCAN_ROUND", {i.code for i in fr.issues})
+
+    def test_different_source_commit_not_comparable(self):
+        arts = full_artifacts([arch_raw()])
+        arts["arch"]["source_commit"] = "c-OTHER"
+        fr = B.validate_scan_bundle(make_bundle(arts), expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_NOT_COMPARABLE)
+
+    def test_working_tree_fingerprint_change_not_comparable(self):
+        arts = full_artifacts([arch_raw()])
+        arts["arch"]["working_tree_fingerprint"] = "wt-OTHER"
+        fr = B.validate_scan_bundle(make_bundle(arts), expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_NOT_COMPARABLE)
+
+    def test_artifact_digest_mismatch_not_comparable(self):
+        arts = full_artifacts([arch_raw()])
+        digests = {c: _artifact_digest(a) for c, a in arts.items()}
+        digests["arch"] = "aart1:" + "0" * 64
+        fr = B.validate_scan_bundle(make_bundle(arts, digests=digests), expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_NOT_COMPARABLE)
+        self.assertIn("ARTIFACT_DIGEST_MISMATCH", {i.code for i in fr.issues})
+
+    def test_checker_missing_incomplete(self):
+        arts = full_artifacts([arch_raw()])
+        del arts["mapper"]
+        fr = B.validate_scan_bundle(make_bundle(arts), expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_INCOMPLETE)
+        self.assertFalse(fr.checker_complete("mapper"))
+
+    def test_checker_blocked_incomplete(self):
+        es = {c: "COMPLETED_WITH_FINDINGS" for c in ALL_CHECKERS}
+        es["arch"] = "BLOCKED"
+        fr = B.validate_scan_bundle(make_bundle(full_artifacts([arch_raw()]), exec_status=es),
+                                    expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_INCOMPLETE)
+        self.assertFalse(fr.checker_complete("arch"))
+
+    def test_checker_skipped_incomplete(self):
+        es = {c: "COMPLETED_WITH_FINDINGS" for c in ALL_CHECKERS}
+        es["arch"] = "SKIPPED"
+        fr = B.validate_scan_bundle(make_bundle(full_artifacts([arch_raw()]), exec_status=es),
+                                    expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_INCOMPLETE)
+
+    def test_module_coverage_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(write_config(tmp, modules=("mod-a", "mod-b"))).config
+            fr = B.validate_scan_bundle(make_bundle(full_artifacts([arch_raw()]), modules=("mod-a",)),
+                                        expected_project_id=PID, config=cfg)
+        self.assertEqual(fr.status, B.SCAN_INCOMPLETE)
+        self.assertIn("MODULE_COVERAGE_INCOMPLETE", {i.code for i in fr.issues})
+
+    def test_profile_not_covered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(write_config(tmp, profiles=("java-spring", "extra-profile"))).config
+            fr = B.validate_scan_bundle(make_bundle(full_artifacts([arch_raw()]), profiles=("java-spring",)),
+                                        expected_project_id=PID, config=cfg)
+        self.assertEqual(fr.status, B.SCAN_INCOMPLETE)
+        self.assertIn("PROFILE_COVERAGE_INCOMPLETE", {i.code for i in fr.issues})
+
+    def test_no_scan_id_incomplete_provenance(self):
+        fr = B.validate_scan_bundle(make_bundle(full_artifacts([arch_raw()]), scan_id=None),
+                                    expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_INCOMPLETE)
+        self.assertFalse(fr.provenance_complete)
+
+    def test_project_mismatch_not_comparable(self):
+        fr = B.validate_scan_bundle(make_bundle(full_artifacts([arch_raw()]), project_id="other"),
+                                    expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_NOT_COMPARABLE)
+
+    def test_coverage_complete_false_incomplete(self):
+        fr = B.validate_scan_bundle(make_bundle(full_artifacts([arch_raw()]), coverage=False),
+                                    expected_project_id=PID)
+        self.assertEqual(fr.status, B.SCAN_INCOMPLETE)
+
+    def test_load_scan_bundle_missing_manifest(self):
+        bundle, issues = B.load_scan_bundle("/nonexistent/manifest.yaml")
+        self.assertIsNone(bundle)
+        self.assertIn("MANIFEST_NOT_FOUND", {i.code for i in issues})
+
+
+# ---------------------------------------------------------------------------
+# 5. Finding lifecycle (task §7)
+# ---------------------------------------------------------------------------
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.fr = complete_freshness()
+
+    def test_new(self):
+        f = one_finding()
+        snap = make_snapshot([])
+        res = B.compare(snap, (f,), freshness=self.fr)
+        self.assertEqual(transitions_by_id(res)[f.finding_id].transition, B.TRANSITION_NEW)
+
+    def test_existing(self):
+        f = one_finding()
+        snap = make_snapshot([f])
+        res = B.compare(snap, (f,), freshness=self.fr)
+        self.assertEqual(transitions_by_id(res)[f.finding_id].transition, B.TRANSITION_EXISTING)
+
+    def test_modified_evidence_digest(self):
+        f = one_finding(reason="cross-module import")
+        f2 = one_finding(reason="cross-module import CHANGED")
+        self.assertEqual(f.finding_id, f2.finding_id)
+        self.assertNotEqual(f.evidence.evidence_digest, f2.evidence.evidence_digest)
+        res = B.compare(make_snapshot([f]), (f2,), freshness=self.fr)
+        t = transitions_by_id(res)[f.finding_id]
+        self.assertEqual(t.transition, B.TRANSITION_MODIFIED)
+        self.assertIn("evidence_digest", t.changed_fields)
+
+    def test_modified_classification(self):
+        f = one_finding(classification="VIOLATION")
+        f2 = one_finding(classification="WARNING")
+        self.assertEqual(f.finding_id, f2.finding_id)
+        res = B.compare(make_snapshot([f]), (f2,), freshness=self.fr)
+        t = transitions_by_id(res)[f.finding_id]
+        self.assertEqual(t.transition, B.TRANSITION_MODIFIED)
+        self.assertIn("classification", t.changed_fields)
+
+    def test_modified_severity(self):
+        f = one_finding()
+        f2 = dataclasses.replace(f, classification=dataclasses.replace(f.classification, severity="HIGH"))
+        snap = make_snapshot([f])
+        res = B.compare(snap, (f2,), freshness=self.fr)
+        t = transitions_by_id(res)[f.finding_id]
+        self.assertEqual(t.transition, B.TRANSITION_MODIFIED)
+        self.assertIn("severity", t.changed_fields)
+
+    def test_resolved_pending_approval(self):
+        f = one_finding()
+        snap = make_snapshot([f])
+        res = B.compare(snap, (), freshness=self.fr)
+        t = transitions_by_id(res)[f.finding_id]
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertEqual(t.baseline_acceptance_state, B.ACCEPTANCE_PENDING_APPROVAL)
+        self.assertEqual(res.baseline_acceptance_state, B.ACCEPTANCE_READ_ONLY)
+        # formal baseline is NOT mutated by compare
+        self.assertIsNotNone(snap.finding_by_id(f.finding_id))
+
+    def test_reopened(self):
+        f = one_finding()
+        snap = make_snapshot([], history_entries=[history_entry(f)])
+        res = B.compare(snap, (f,), freshness=self.fr)
+        self.assertEqual(transitions_by_id(res)[f.finding_id].transition, B.TRANSITION_REOPENED)
+
+    def test_line_number_change_not_modified(self):
+        f = one_finding(line=10)
+        f2 = one_finding(line=99)
+        self.assertEqual(f.finding_id, f2.finding_id)
+        self.assertEqual(f.evidence.evidence_digest, f2.evidence.evidence_digest)
+        res = B.compare(make_snapshot([f]), (f2,), freshness=self.fr)
+        self.assertEqual(transitions_by_id(res)[f.finding_id].transition, B.TRANSITION_EXISTING)
+
+    def test_unrelated_code_change_not_modified(self):
+        f = one_finding(line=10, reason="cross-module import")
+        # volatile line prefix + extra whitespace normalize away => same semantic digest
+        f2 = one_finding(line=42, reason="  line 42: cross-module   import  ")
+        self.assertEqual(f.evidence.evidence_digest, f2.evidence.evidence_digest)
+        res = B.compare(make_snapshot([f]), (f2,), freshness=self.fr)
+        self.assertEqual(transitions_by_id(res)[f.finding_id].transition, B.TRANSITION_EXISTING)
+
+    def test_unknown_identity_not_auto_matched(self):
+        # no file + no target symbol => UNKNOWN quality, finding_id None
+        findings, _ = norm_arch([arch_raw(file=None, target_class=None, target=None)])
+        f = findings[0]
+        self.assertIsNone(f.finding_id)
+        res = B.compare(make_snapshot([]), (f,), freshness=self.fr)
+        self.assertEqual(res.finding_transition[0].transition, B.TRANSITION_UNKNOWN)
+        self.assertEqual(res.counts.get(B.TRANSITION_NEW, 0), 0)
+
+    def test_ambiguous_identity_not_merged(self):
+        # An asset ambiguous reference yields QUALITY_AMBIGUOUS + finding_id None
+        # (the normalizer never auto-merges competing identity candidates, AD-7).
+        asset_art = {"ambiguous_references": [{
+            "reference": "sql/ambiguous.sql", "ref_type": "LITERAL",
+            "test": "mod-a/src/test/java/com/x/T.java", "module_id": "mod-a",
+            "status": "AMBIGUOUS", "candidates": ["sql/a.sql", "sql/b.sql"]}]}
+        ares = normalize_artifact("asset", asset_art, project_id=PID, project_root=ROOT,
+                                  scan_id="scan-1", source_commit="c1")
+        amb = [cf for cf in ares.findings if cf.finding_kind == "ASSET_AMBIGUOUS_REFERENCE"]
+        self.assertTrue(amb)
+        self.assertIsNone(amb[0].finding_id)
+        self.assertEqual(amb[0].identity_quality, "AMBIGUOUS")
+        res = B.compare(make_snapshot([]), tuple(amb), freshness=self.fr)
+        self.assertTrue(all(t.transition == B.TRANSITION_UNKNOWN for t in res.finding_transition))
+        self.assertEqual(res.counts.get(B.TRANSITION_NEW, 0), 0)
+
+    def test_moved_candidate_only(self):
+        f_before = one_finding(file="mod-a/src/A.java")
+        f_after = one_finding(file="mod-a/src/Renamed.java")
+        self.assertNotEqual(f_before.finding_id, f_after.finding_id)
+        self.assertEqual(f_before.relocation_fingerprint, f_after.relocation_fingerprint)
+        snap = make_snapshot([f_before])
+        res = B.compare(snap, (f_after,), freshness=self.fr)
+        self.assertTrue(len(res.moved_candidates) >= 1)
+        cand = res.moved_candidates[0]
+        self.assertEqual(cand.get("status"), "CANDIDATE_UNCONFIRMED")
+        # the new id is NEW (never auto-merged into the old id)
+        self.assertEqual(transitions_by_id(res)[f_after.finding_id].transition, B.TRANSITION_NEW)
+
+    def test_new_checker_first_onboarding_no_false_resolved(self):
+        # baseline only knows arch; current adds a mapper finding (new checker scope)
+        f_arch = one_finding()
+        snap = make_snapshot([f_arch], checkers=("arch",))
+        mapper_art = {"version": "1.0", "execution_status": "COMPLETED_WITH_FINDINGS",
+                      "coverage_complete": True,
+                      "findings": [{"rule_id": "MAP-001", "sql_id": "com.x.M.sel", "table": "t_user",
+                                    "operation": "READ", "file": "mod-a/src/M.xml", "line": 3,
+                                    "classification": "VIOLATION", "evidence": "select * from t_user"}]}
+        mres = normalize_artifact("mapper", mapper_art, project_id=PID, project_root=ROOT,
+                                  scan_id="scan-1", source_commit="c1")
+        current = (f_arch,) + mres.findings
+        res = B.compare(snap, current, freshness=self.fr)
+        # arch finding still EXISTING; mapper findings NEW; nothing falsely RESOLVED
+        self.assertEqual(res.counts.get(B.TRANSITION_RESOLVED, 0), 0)
+        self.assertEqual(transitions_by_id(res)[f_arch.finding_id].transition, B.TRANSITION_EXISTING)
+
+
+# ---------------------------------------------------------------------------
+# 6. Itemized RESOLVED guards (task §8 — highest-priority invariant)
+# ---------------------------------------------------------------------------
+class ResolvedGuardTests(unittest.TestCase):
+    """Each test violates exactly one guard and proves RESOLVED is withheld."""
+    def setUp(self):
+        self.f = one_finding()
+        self.snap = make_snapshot([self.f])
+
+    def _baseline_only_transition(self, freshness, config=None, snap=None):
+        res = B.compare(snap or self.snap, (), freshness=freshness, config=config)
+        return transitions_by_id(res)[self.f.finding_id], res
+
+    def test_happy_path_all_guards_hold_resolved(self):
+        t, _ = self._baseline_only_transition(complete_freshness())
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_guard1_2_execution_not_complete_success(self):
+        fr = with_checker(complete_freshness(), "arch", execution_status="FAILED",
+                          reasons=("EXECUTION_NOT_COMPLETE:FAILED",), complete=False)
+        t, res = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("EXECUTION_NOT_COMPLETE:FAILED", t.reason)
+
+    def test_guard3_coverage_incomplete(self):
+        fr = with_checker(complete_freshness(), "arch",
+                          reasons=("COVERAGE_INCOMPLETE",), complete=False)
+        t, _ = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("COVERAGE_INCOMPLETE", t.reason)
+
+    def test_guard4_module_not_scanned(self):
+        fr = complete_freshness(modules=())   # mod-a not covered
+        t, res = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("MODULE_NOT_SCANNED", t.reason)
+        self.assertTrue(res.unresolved_scope)
+
+    def test_guard5_profile_not_covered(self):
+        fr = complete_freshness(profiles=())   # java-spring not covered
+        t, _ = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("PROFILE_NOT_COVERED", t.reason)
+
+    def test_guard6_manifest_inconsistent(self):
+        fr = complete_freshness()
+        fr = dataclasses.replace(fr, provenance_complete=False)
+        t, _ = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("SCAN_MANIFEST_INCONSISTENT", t.reason)
+
+    def test_guard7_artifact_digest_unverified(self):
+        fr = with_checker(complete_freshness(), "arch",
+                          reasons=("ARTIFACT_DIGEST_UNVERIFIED",), complete=False)
+        t, _ = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("ARTIFACT_DIGEST_UNVERIFIED", t.reason)
+
+    def test_guard8_identity_not_reliable_unknown(self):
+        # baseline finding with UNKNOWN quality / no stable id => UNKNOWN, never RESOLVED
+        findings, _ = norm_arch([arch_raw(file=None, target_class=None, target=None)])
+        snap = make_snapshot([findings[0]])
+        res = B.compare(snap, (), freshness=complete_freshness())
+        t = res.finding_transition[0]
+        self.assertEqual(t.transition, B.TRANSITION_UNKNOWN)
+        self.assertIn("IDENTITY_NOT_RELIABLE", t.reason)
+
+    def test_negative_blocked_status(self):
+        fr = with_checker(complete_freshness(exec_status="BLOCKED"), "arch",
+                          reasons=("EXECUTION_NOT_COMPLETE:BLOCKED",), complete=False)
+        t, _ = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_negative_skipped_status(self):
+        fr = with_checker(complete_freshness(exec_status="SKIPPED"), "arch",
+                          reasons=("EXECUTION_NOT_COMPLETE:SKIPPED",), complete=False)
+        t, _ = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_negative_checker_missing(self):
+        fr = with_checker(complete_freshness(), "arch",
+                          reasons=("CHECKER_MISSING",), complete=False)
+        t, _ = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("CHECKER_MISSING", t.reason)
+
+    def test_negative_new_checker_first_onboarding(self):
+        # baseline scan_provenance has no record of the arch checker => guard fails
+        snap = make_snapshot([self.f], checkers=())
+        t, _ = self._baseline_only_transition(complete_freshness(), snap=snap)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("NEW_CHECKER_FIRST_ONBOARDING", t.reason)
+
+    def test_negative_baseline_coverage_unknown(self):
+        snap = make_snapshot([self.f], modules=())   # baseline module_coverage empty
+        t, _ = self._baseline_only_transition(complete_freshness(), snap=snap)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("BASELINE_COVERAGE_UNKNOWN", t.reason)
+
+    def test_negative_config_scope_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(write_config(tmp, modules=("mod-a", "mod-b"))).config
+            t, _ = self._baseline_only_transition(complete_freshness(modules=("mod-a", "mod-b")), config=cfg)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+        self.assertIn("SCAN_SCOPE_CHANGED", t.reason)
+
+    def test_negative_stale_scan_not_comparable(self):
+        fr = dataclasses.replace(complete_freshness(), status=B.SCAN_NOT_COMPARABLE)
+        t, _ = self._baseline_only_transition(fr)
+        self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+
+
+# ---------------------------------------------------------------------------
+# 7. CLI & legacy-interface compatibility (task §10)
+# ---------------------------------------------------------------------------
+class CliCompatTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aegis-p2e2-cli-")
+        self.tmp = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_init_approval_required_no_write(self):
+        proc = run_cli("init", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("APPROVAL_REQUIRED", proc.stdout)
+        self.assertIn("NOT_IMPLEMENTED", proc.stdout)
+        self.assertFalse((Path(self.tmp) / ".aegis" / "assessments" / "architecture" / "baseline.yaml").exists())
+
+    def test_compare_no_config_not_comparable(self):
+        proc = run_cli("compare", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(cli_json(proc.stdout)["reason"], "NO_PROJECT_CONFIG")
+
+    def test_compare_missing_baseline_not_pass(self):
+        write_config(self.tmp)   # default baseline.yaml absent
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(cli_json(proc.stdout)["status"], B.LOAD_MISSING)
+
+    def test_compare_legacy_baseline_not_pass(self):
+        write_config(self.tmp)
+        (Path(self.tmp) / "baseline.yaml").write_text(
+            yaml.safe_dump({"version": "0.3.0-draft", "git_head": "abc"}), encoding="utf-8")
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2)
+        out = cli_json(proc.stdout)
+        self.assertEqual(out["status"], B.LOAD_LEGACY)
+        self.assertTrue(out["legacy"])
+
+    def test_compare_no_manifest_incomplete_provenance(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, make_snapshot([one_finding()]))
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(cli_json(proc.stdout)["reason"], "NO_SCAN_MANIFEST")
+
+    def test_compare_complete_existing_exit_zero(self):
+        f = one_finding()
+        write_config(self.tmp)
+        write_baseline(self.tmp, make_snapshot([f]))
+        write_manifest(self.tmp, full_artifacts([arch_raw()]))
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = cli_json(proc.stdout)
+        self.assertEqual(out["status"], "OK")
+        self.assertEqual(out["comparison"]["counts"].get("EXISTING"), 1)
+        self.assertNotIn("NEW_BROKEN_REFERENCE", proc.stdout)
+
+    def test_compare_new_emits_legacy_review_token(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, make_snapshot([]))   # empty baseline
+        write_manifest(self.tmp, full_artifacts([arch_raw()]))
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("NEW_BROKEN_REFERENCE", proc.stdout)   # gate-check REVIEW compat
+        self.assertEqual(cli_json(proc.stdout)["comparison"]["counts"].get("NEW"), 1)
+
+    def test_compare_untrusted_scan_not_pass(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, make_snapshot([one_finding()]))
+        arts = full_artifacts([arch_raw()])
+        mp = write_manifest(self.tmp, arts)
+        # tamper a digest in the manifest => stale artifact => NOT_COMPARABLE
+        raw = yaml.safe_load(mp.read_text())
+        raw["artifact_digests"]["arch"] = "aart1:" + "0" * 64
+        mp.write_text(yaml.safe_dump(raw, sort_keys=False))
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(cli_json(proc.stdout)["status"], B.SCAN_NOT_COMPARABLE)
+
+    def test_legacy_eight_scenario_test_still_passes(self):
+        proc = run_cli("test", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("8/8 PASS", proc.stdout)
+
+    def test_legacy_anchors_importable(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("baseline_check_legacy", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for name in ("ROOT", "BASELINE_DIR", "BASELINE_FILE", "normalize_arch_findings",
+                     "arch_edge_id", "hash_file", "diff_references", "build_baseline_snapshot"):
+            self.assertTrue(hasattr(mod, name), name)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

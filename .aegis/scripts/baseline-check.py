@@ -149,134 +149,114 @@ def hash_file(filepath):
         return "UNREADABLE"
 
 
-# ---- 2. Baseline management ----
+# ---- 2. Baseline management (P2-E.2: project-aware, approval-gated, read-only) ----
+#
+# The legacy 0.3.0-draft helpers above (build_baseline_snapshot / normalize_* /
+# arch_edge_id / hash_file / diff_references / test_eight_scenarios) and the ROOT /
+# BASELINE_DIR / BASELINE_FILE globals are PRESERVED verbatim for backward
+# compatibility (CompatTests imports them). The init / load / compare commands below
+# are rewired to the project-aware engine in core/baseline (task §4/§5/§9/§10):
+#   * init never writes a formal baseline (approval flow is P2-E.3);
+#   * compare is read-only, resolves governance.baseline_path from a ProjectConfig
+#     (never os.getcwd guessing), and never returns PASS on a missing / corrupt /
+#     legacy baseline or without a trusted scan manifest.
+
+def _aegis_core():
+    """Lazily import the project-aware baseline engine. Keeps this module importable
+    via importlib without core on sys.path (the legacy CompatTests rely on that)."""
+    aegis_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if aegis_dir not in sys.path:
+        sys.path.insert(0, aegis_dir)
+    from core import baseline as B
+    from core import loader as L
+    from core.finding.normalizer import normalize_artifact
+    from core.models import thaw
+    return B, L, normalize_artifact, thaw
+
+
+def _emit(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
 
 def init_baseline():
-    """Create a new baseline. Refuses to overwrite existing."""
-    if os.path.exists(BASELINE_FILE):
-        print(f"ERROR: Baseline already exists at {BASELINE_FILE}")
-        print("  Use 'compare' to check against existing baseline.")
-        print("  Delete the file manually to force re-initialization.")
-        return False
-
-    baseline = build_baseline_snapshot()
-    # Write as YAML-like JSON (readable, structured)
-    with open(BASELINE_FILE, "w") as f:
-        json.dump(baseline, f, indent=2, ensure_ascii=False)
-
-    print(f"Baseline initialized: {BASELINE_FILE}")
-    print(f"  Git HEAD: {baseline['git_head']}")
-    for section, data in baseline.get("sections", {}).items():
-        print(f"  {section}: {data.get('findings_count', data.get('direct_references', '?'))} entries")
-    return True
+    """P2-E.2: formal baseline creation is APPROVAL-GATED. propose -> review ->
+    approve -> apply is delivered in P2-E.3, so this command performs NO formal
+    write and returns APPROVAL_REQUIRED / NOT_IMPLEMENTED (task §10). The legacy
+    0.3.0-draft auto-write is intentionally disabled."""
+    print("APPROVAL_REQUIRED: formal baseline initialization is not implemented in P2-E.2.")
+    print("  NOT_IMPLEMENTED: propose -> review -> approve -> apply is delivered in P2-E.3.")
+    print("  No baseline file was written; the legacy 0.3.0-draft auto-write is disabled.")
+    return False
 
 
-def load_baseline():
-    if not os.path.exists(BASELINE_FILE):
-        print(f"ERROR: No baseline found at {BASELINE_FILE}")
-        print("  Run 'init' first to establish a baseline.")
-        return None
-    with open(BASELINE_FILE) as f:
-        return json.load(f)
+def load_baseline(config_path=None):
+    """Project-aware baseline load (read-only). Resolves governance.baseline_path
+    from a ProjectConfig — never guesses the project via os.getcwd (task §4).
+    Returns a structured outcome dict; a missing/corrupt/legacy/mismatched baseline
+    is never a success (task §5)."""
+    B, L, _, _ = _aegis_core()
+    if not config_path:
+        return {"status": "NOT_COMPARABLE", "reason": "NO_PROJECT_CONFIG", "ok": False}
+    cfgres = L.load_config(config_path)
+    if not cfgres.ok:
+        return {"status": "NOT_COMPARABLE", "reason": "INVALID_PROJECT_CONFIG", "ok": False,
+                "issues": [i.to_dict() for i in cfgres.issues]}
+    cfg = cfgres.config
+    bp = cfg.governance.baseline_path
+    if bp is None:
+        return {"status": "NOT_COMPARABLE", "reason": "NO_BASELINE_PATH", "ok": False}
+    bres = B.load_baseline(bp, expected_project_id=cfg.project_id, project_root=str(cfg.project_root))
+    return {"status": bres.status, "ok": bres.ok, "legacy": bres.legacy,
+            "issues": [i.to_dict() for i in bres.issues], "result": bres, "config": cfg}
 
 
-def compare_baseline():
-    """Compare current scan against stored baseline."""
-    baseline = load_baseline()
-    if baseline is None:
-        return
-
-    current = build_baseline_snapshot()
-    diffs = []
-
-    # Compare architecture edges
-    base_arch = {e["id"]: e for e in baseline.get("sections", {}).get("architecture", {}).get("edges", [])}
-    curr_arch = {e["id"]: e for e in current.get("sections", {}).get("architecture", {}).get("edges", [])}
-
-    # NEW: in current but not baseline
-    for eid, edge in curr_arch.items():
-        if eid not in base_arch:
-            diffs.append({
-                "id": eid,
-                "type": "NEW_VIOLATION",
-                "detail": f"New {edge['rule']} dependency: {edge['source']} -> {edge['target']}.{edge['target_type']}",
-                "file": edge["file"],
-                "classification": "NEW",
-            })
-
-    # RESOLVED: in baseline but not current
-    for eid, edge in base_arch.items():
-        if eid not in curr_arch:
-            diffs.append({
-                "id": eid,
-                "type": "RESOLVED",
-                "detail": f"Previously {edge['classification']} dependency removed: {edge['source']} -> {edge['target']}.{edge['target_type']}",
-                "file": edge["file"],
-                "classification": "RESOLVED",
-            })
-        else:
-            # EXISTING: in both, check if expanded
-            curr_edge = curr_arch[eid]
-            if edge["hash"] != curr_edge["hash"] and edge["hash"] != "MISSING":
-                diffs.append({
-                    "id": eid,
-                    "type": "EXISTING_EXPANDED",
-                    "detail": f"File changed: {edge['file']} (was {edge['hash']}, now {curr_edge['hash']})",
-                    "classification": "MODIFIED",
-                })
-
-    # Compare asset edges
-    base_assets = {e["id"]: e for e in baseline.get("sections", {}).get("assets", {}).get("edges", [])}
-    curr_assets = {e["id"]: e for e in current.get("sections", {}).get("assets", {}).get("edges", [])}
-
-    for eid, edge in curr_assets.items():
-        if eid not in base_assets:
-            if edge.get("type") == "missing_fixture":
-                diffs.append({
-                    "id": eid,
-                    "type": "NEW_BROKEN_REFERENCE",
-                    "detail": f"New missing fixture: {edge['path']} referenced by {edge.get('consumer_count', 0)} tests",
-                    "classification": "NEW",
-                })
-
-    for eid, edge in base_assets.items():
-        if eid not in curr_assets:
-            diffs.append({
-                "id": eid,
-                "type": "RESOLVED" if edge.get("type") == "missing_fixture" else "DELETION_IMPACT",
-                "detail": f"Previously missing {edge['path']} is now resolved" if edge.get("type") == "missing_fixture"
-                          else f"Asset {edge['path']} removed from baseline (was consumed by {edge.get('consumer_count',0)} tests)",
-                "classification": "RESOLVED",
-            })
-
-    # Report
-    counts = defaultdict(int)
-    for d in diffs:
-        counts[d["type"]] += 1
-
-    print(f"\n=== Baseline Comparison ===")
-    print(f"  Baseline: {baseline['created']} (HEAD {baseline['git_head']})")
-    print(f"  Current:  {datetime.now().isoformat()} (HEAD {get_git_head()})")
-    print(f"  Architecture edges: {len(base_arch)} baseline → {len(curr_arch)} current")
-    print(f"  Asset edges:        {len(base_assets)} baseline → {len(curr_assets)} current")
-    print(f"\n  Changes detected: {len(diffs)}")
-
-    for change_type in ["NEW_VIOLATION", "RESOLVED", "EXISTING_EXPANDED", "NEW_BROKEN_REFERENCE", "DELETION_IMPACT"]:
-        c = counts.get(change_type, 0)
-        if c > 0:
-            print(f"    {change_type}: {c}")
-
-    if diffs:
-        print(f"\n  Details:")
-        for d in diffs[:10]:
-            print(f"    [{d['type']}] {d['detail'][:100]}")
-        if len(diffs) > 10:
-            print(f"    ... and {len(diffs)-10} more")
-
-    if not diffs:
-        print(f"\n  ✓ No changes detected. Current scan matches baseline.")
-
-    return diffs
+def compare_baseline(config_path=None, manifest_path=None):
+    """Read-only lifecycle compare (task §7/§9/§10). Returns a process exit code:
+    0 only for a COMPLETE, trusted comparison; non-zero (never PASS) when the project
+    config / baseline / scan manifest is missing, corrupt, legacy, or untrusted.
+    The formal baseline is never modified. gate-check.py is NOT changed; for backward
+    compatibility a NEW/MODIFIED transition also emits the legacy REVIEW tokens
+    (NEW_BROKEN_REFERENCE / EXISTING_EXPANDED) that gate-check's baseline gate keys on."""
+    B, L, normalize_artifact, thaw = _aegis_core()
+    loaded = load_baseline(config_path)
+    if not loaded.get("ok"):
+        _emit({"command": "compare", "status": loaded.get("status"),
+               "reason": loaded.get("reason"), "legacy": loaded.get("legacy", False),
+               "issues": loaded.get("issues", []),
+               "note": "compare is read-only; missing/corrupt/legacy baseline is never PASS"})
+        return 2
+    cfg = loaded["config"]
+    bres = loaded["result"]
+    if not manifest_path:
+        _emit({"command": "compare", "status": "INCOMPLETE_PROVENANCE",
+               "reason": "NO_SCAN_MANIFEST", "baseline_status": bres.status,
+               "note": "a trusted ScanManifest is required (P2-F provides real scan context); "
+                       "no scan_id is fabricated; compare cannot PASS without it"})
+        return 2
+    bundle, missues = B.load_scan_bundle(manifest_path)
+    if bundle is None:
+        _emit({"command": "compare", "status": "INCOMPLETE_PROVENANCE",
+               "reason": "MANIFEST_UNREADABLE", "issues": [i.to_dict() for i in missues]})
+        return 2
+    fr = B.validate_scan_bundle(bundle, expected_project_id=cfg.project_id, config=cfg)
+    if not fr.ok:
+        _emit({"command": "compare", "status": fr.status, "reason": "SCAN_NOT_TRUSTED_OR_INCOMPLETE",
+               "freshness": fr.to_dict(), "manifest_issues": [i.to_dict() for i in missues]})
+        return 2
+    current = []
+    for checker, artifact in bundle.artifacts.items():
+        nr = normalize_artifact(checker, thaw(artifact), project_id=cfg.project_id,
+                                project_root=str(cfg.project_root),
+                                scan_id=bundle.scan_id, source_commit=bundle.source_commit)
+        current.extend(nr.findings)
+    cmp = B.compare(bres.snapshot, tuple(current), freshness=fr, config=cfg)
+    # Legacy gate-check REVIEW tokens (gate-check.py is unchanged; it scans stdout).
+    if cmp.counts.get("NEW", 0):
+        print(f"NEW_BROKEN_REFERENCE: {cmp.counts['NEW']} new finding(s) vs formal baseline")
+    if cmp.counts.get("MODIFIED", 0):
+        print(f"EXISTING_EXPANDED: {cmp.counts['MODIFIED']} modified finding(s) vs formal baseline")
+    _emit({"command": "compare", "status": "OK", "comparison": cmp.to_dict()})
+    return 0
 
 
 # ---- 3. Eight-Scenario Test Matrix ----
@@ -418,17 +398,36 @@ def diff_references(baseline_refs, current_refs):
 
 # ---- Main ----
 
+def _parse_opts(args):
+    """Minimal --config PATH / --manifest PATH parser (no external deps)."""
+    opts = {}
+    i = 0
+    while i < len(args):
+        if args[i] in ("--config", "--manifest") and i + 1 < len(args):
+            opts[args[i][2:]] = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    return opts
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "compare"
+    opts = _parse_opts(sys.argv[2:])
 
     if cmd == "init":
-        init_baseline()
+        # Approval-gated: never writes a formal baseline in P2-E.2 (exit 3).
+        sys.exit(0 if init_baseline() else 3)
     elif cmd == "compare":
-        compare_baseline()
+        sys.exit(compare_baseline(opts.get("config"), opts.get("manifest")))
     elif cmd == "test":
         test_eight_scenarios()
+        sys.exit(0)
     else:
-        print(f"Usage: python3 baseline-check.py [init|compare|test]")
-        print(f"  init     — Create baseline from current scan")
-        print(f"  compare  — Diff current scan against baseline")
-        print(f"  test     — Run 8-scenario test matrix")
+        print("Usage: python3 baseline-check.py [init|compare|test] [--config PATH] [--manifest PATH]")
+        print("  init     - APPROVAL_REQUIRED in P2-E.2 (formal write is P2-E.3; no file written)")
+        print("  compare  - Read-only lifecycle compare; needs --config (ProjectConfig) and")
+        print("             --manifest (trusted ScanManifest). Missing/corrupt/legacy/untrusted")
+        print("             input exits non-zero and never reports PASS.")
+        print("  test     - Run legacy 8-scenario test matrix")
+        sys.exit(2)
