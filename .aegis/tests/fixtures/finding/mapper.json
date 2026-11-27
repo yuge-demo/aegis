@@ -1,0 +1,130 @@
+{
+  "version": "1.1.2-p2b2",
+  "checker": "mapper-check",
+  "mode": "observe",
+  "execution_status": "COMPLETED",
+  "reasons": [],
+  "project_root": "/private/var/folders/rz/ltvj5hy1551bhjpxh_why0p80000gp/T/p2e1_fixture_a69fdqqj",
+  "config": {
+    "project_name": "Fixture fixture-alpha",
+    "schema_version": 1
+  },
+  "config_issues": [],
+  "maven_topology": [
+    {
+      "path": ".",
+      "artifact_id": "agg",
+      "packaging": "pom",
+      "is_aggregator": true,
+      "modules": [
+        "platform/core",
+        "platform/biz",
+        "common"
+      ],
+      "parse_error": null
+    },
+    {
+      "path": "common",
+      "artifact_id": "common",
+      "packaging": "jar",
+      "is_aggregator": false,
+      "modules": [],
+      "parse_error": null
+    },
+    {
+      "path": "platform/biz",
+      "artifact_id": "biz",
+      "packaging": "jar",
+      "is_aggregator": false,
+      "modules": [],
+      "parse_error": null
+    },
+    {
+      "path": "platform/core",
+      "artifact_id": "core",
+      "packaging": "jar",
+      "is_aggregator": false,
+      "modules": [],
+      "parse_error": null
+    }
+  ],
+  "summary": {
+    "scanned_files": 2,
+    "parsed_files": 2,
+    "failed_files": 0,
+    "read_count": 3,
+    "write_count": 1,
+    "unknown_count": 1,
+    "new_violation_count": 1,
+    "existing_exception_count": 0,
+    "expired_exception_count": 0,
+    "compliant_count": 2,
+    "total_findings": 4,
+    "structure_findings": 1
+  },
+  "structure_findings": [
+    {
+      "rule": "EXCEPTIONS_FILE_MISSING",
+      "classification": "STRUCTURE",
+      "detail": "exceptions file does not exist: .aegis/assessments/architecture/exceptions.yaml; scanning without registered exceptions"
+    }
+  ],
+  "findings": [
+    {
+      "rule_id": "ARCH-003",
+      "rule": "ARCH-003",
+      "source_module": "core",
+      "target_module": "core",
+      "table": "app_core",
+      "operation": "READ",
+      "classification": "COMPLIANT",
+      "file": "platform/core/src/main/resources/mapper/CoreMapper.xml",
+      "line": 3,
+      "sql_id": "selectById",
+      "evidence": "READ on own table app_core",
+      "exception_status": "NONE"
+    },
+    {
+      "rule_id": "ARCH-003",
+      "rule": "ARCH-003",
+      "source_module": "core",
+      "target_module": "biz",
+      "table": "app_biz",
+      "operation": "WRITE",
+      "classification": "ARCH_003_VIOLATION",
+      "file": "platform/core/src/main/resources/mapper/CoreMapper.xml",
+      "line": 4,
+      "sql_id": "insertBiz",
+      "evidence": "new cross-module WRITE: core -> biz.app_biz",
+      "exception_status": "NEW_VIOLATION"
+    },
+    {
+      "rule_id": "ARCH-003",
+      "rule": "ARCH-003",
+      "source_module": "core",
+      "target_module": null,
+      "table": "${...}",
+      "operation": "READ",
+      "classification": "UNKNOWN",
+      "file": "platform/core/src/main/resources/mapper/CoreMapper.xml",
+      "line": 5,
+      "sql_id": "dynamicSel",
+      "evidence": "dynamic table name (${...}) — owner undeterminable",
+      "exception_status": "NONE"
+    },
+    {
+      "rule_id": "ARCH-003",
+      "rule": "ARCH-003",
+      "source_module": "core",
+      "target_module": "core",
+      "table": "app_core",
+      "operation": "READ",
+      "classification": "COMPLIANT",
+      "file": "platform/core/src/main/resources/mapper/CoreReportMapper.xml",
+      "line": 3,
+      "sql_id": "reportAll",
+      "evidence": "READ on own table app_core",
+      "exception_status": "NONE"
+    }
+  ]
+}

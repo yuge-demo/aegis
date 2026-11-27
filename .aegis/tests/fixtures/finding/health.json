@@ -1,0 +1,199 @@
+{
+  "checker": "health",
+  "version": "1.1.0-p2c",
+  "execution_status": "COMPLETED_WITH_FINDINGS",
+  "project_root": "/private/var/folders/rz/ltvj5hy1551bhjpxh_why0p80000gp/T/p2e1_fixture_a69fdqqj",
+  "timestamp": "2026-11-27T09:27:28.683772",
+  "summary": {
+    "java": {
+      "total": 6,
+      "INFO": 5,
+      "REVIEW": 1,
+      "BLOCK": 0
+    },
+    "vue": {
+      "total": 1,
+      "INFO": 1,
+      "REVIEW": 0,
+      "BLOCK": 0
+    },
+    "typescript": {
+      "total": 0,
+      "INFO": 0,
+      "REVIEW": 0,
+      "BLOCK": 0
+    },
+    "javascript": {
+      "total": 0,
+      "INFO": 0,
+      "REVIEW": 0,
+      "BLOCK": 0
+    },
+    "total_findings": 1,
+    "total_review": 1,
+    "total_info": 0,
+    "files_scanned": 7,
+    "modules_total": 4,
+    "modules_applicable": 4,
+    "modules_blocked": 0,
+    "modules_skipped": 0,
+    "discovered_files": 7,
+    "analyzed_files": 7,
+    "skipped_files": 0,
+    "unsupported_files": 0,
+    "analyzer_counts": {
+      "java": 6,
+      "vue": 1
+    },
+    "framework_adapter_counts": {
+      "spring": 6
+    },
+    "coverage_complete": true,
+    "missing_analyzer_languages": []
+  },
+  "module_stats": [
+    {
+      "module_id": "biz",
+      "module_path": "platform/biz",
+      "kind": "java",
+      "status": "PASS",
+      "files_scanned": 1,
+      "by_language": {
+        "java": 1
+      },
+      "dedup_skipped": 0,
+      "reasons": [],
+      "discovered_files": 1,
+      "analyzed_files": 1,
+      "skipped_files": 0,
+      "unsupported_files": 0,
+      "skipped_lang_disabled": 0,
+      "skipped_non_source": 0,
+      "analyzer_counts": {
+        "java": 1
+      },
+      "framework_adapter_counts": {
+        "spring": 1
+      },
+      "coverage_complete": true,
+      "unsupported_detail": []
+    },
+    {
+      "module_id": "common",
+      "module_path": "common",
+      "kind": "java",
+      "status": "PASS",
+      "files_scanned": 1,
+      "by_language": {
+        "java": 1
+      },
+      "dedup_skipped": 0,
+      "reasons": [],
+      "discovered_files": 1,
+      "analyzed_files": 1,
+      "skipped_files": 0,
+      "unsupported_files": 0,
+      "skipped_lang_disabled": 0,
+      "skipped_non_source": 0,
+      "analyzer_counts": {
+        "java": 1
+      },
+      "framework_adapter_counts": {
+        "spring": 1
+      },
+      "coverage_complete": true,
+      "unsupported_detail": []
+    },
+    {
+      "module_id": "core",
+      "module_path": "platform/core",
+      "kind": "java",
+      "status": "PASS",
+      "files_scanned": 4,
+      "by_language": {
+        "java": 4
+      },
+      "dedup_skipped": 0,
+      "reasons": [],
+      "discovered_files": 4,
+      "analyzed_files": 4,
+      "skipped_files": 0,
+      "unsupported_files": 0,
+      "skipped_lang_disabled": 0,
+      "skipped_non_source": 0,
+      "analyzer_counts": {
+        "java": 4
+      },
+      "framework_adapter_counts": {
+        "spring": 4
+      },
+      "coverage_complete": true,
+      "unsupported_detail": []
+    },
+    {
+      "module_id": "web",
+      "module_path": "web",
+      "kind": "frontend",
+      "status": "PASS",
+      "files_scanned": 1,
+      "by_language": {
+        "vue": 1
+      },
+      "dedup_skipped": 0,
+      "reasons": [],
+      "discovered_files": 1,
+      "analyzed_files": 1,
+      "skipped_files": 0,
+      "unsupported_files": 0,
+      "skipped_lang_disabled": 0,
+      "skipped_non_source": 0,
+      "analyzer_counts": {
+        "vue": 1
+      },
+      "framework_adapter_counts": {},
+      "coverage_complete": true,
+      "unsupported_detail": []
+    }
+  ],
+  "findings": [
+    {
+      "file": "platform/core/src/main/java/com/example/core/GodClass.java",
+      "module_id": "core",
+      "language": "java",
+      "type": "java",
+      "loc": 457,
+      "method_count": 16,
+      "score": 13.2,
+      "tier": "REVIEW",
+      "severity": "REVIEW",
+      "baseline_status": "NEW",
+      "signals": {
+        "loc": 457,
+        "methods": 16,
+        "autowired_deps": 60,
+        "transactional_count": 0,
+        "method_length_variance": 1.0,
+        "class_name": "GodClass"
+      },
+      "findings": []
+    }
+  ],
+  "reasons": [],
+  "errors": [],
+  "coverage": {
+    "discovered_files": 7,
+    "analyzed_files": 7,
+    "skipped_files": 0,
+    "unsupported_files": 0,
+    "analyzer_counts": {
+      "java": 6,
+      "vue": 1
+    },
+    "framework_adapter_counts": {
+      "spring": 6
+    },
+    "coverage_complete": true,
+    "missing_analyzer_languages": [],
+    "unsupported_detail": []
+  }
+}

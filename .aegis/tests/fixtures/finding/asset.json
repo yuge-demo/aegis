@@ -1,0 +1,256 @@
+{
+  "checker": "asset",
+  "version": "1.1.0-p2d2",
+  "execution_status": "COMPLETED_WITH_FINDINGS",
+  "project_root": "/private/var/folders/rz/ltvj5hy1551bhjpxh_why0p80000gp/T/p2e1_fixture_a69fdqqj",
+  "timestamp": "2026-11-27T09:27:28.866918",
+  "summary": {
+    "missing_fixtures": 2,
+    "deletion_impacts": 1,
+    "seed_issues": 1,
+    "ddl_issues": 0,
+    "unsupported_languages": 1,
+    "unknown_owner_tables": 0,
+    "ambiguous_references": 0,
+    "out_of_bounds_refs": 0,
+    "out_of_scope_assets": 0,
+    "deletion_history_unknown": 0,
+    "deletion_ambiguous": 0,
+    "deletion_unknown": 0,
+    "coverage_complete": false,
+    "dialect_check_status": "SKIPPED",
+    "git_deletion_source_available": true
+  },
+  "scanned_modules": [
+    "biz",
+    "common",
+    "core",
+    "web"
+  ],
+  "test_files_scanned": 2,
+  "assets_scanned": 1,
+  "references_found": 3,
+  "missing_fixtures": [
+    {
+      "reference": "sql/missing_fixture.sql",
+      "test": "platform/core/src/test/java/com/example/core/CoreTest.java",
+      "module_id": "core",
+      "status": "MISSING",
+      "ref_type": "LITERAL",
+      "candidates": [
+        "platform/core/sql/missing_fixture.sql",
+        "platform/core/src/test/java/com/example/core/sql/missing_fixture.sql",
+        "sql/missing_fixture.sql"
+      ],
+      "reference_line": 4
+    },
+    {
+      "reference": "sql/legacy_seed.sql",
+      "test": "platform/core/src/test/java/com/example/core/LegacyTest.java",
+      "status": "DELETED",
+      "consumers": [
+        "platform/core/src/test/java/com/example/core/LegacyTest.java"
+      ],
+      "source": "committed"
+    }
+  ],
+  "deletion_impacts": [
+    {
+      "deleted_path": "sql/legacy_seed.sql",
+      "source": "committed",
+      "consumers": [
+        "platform/core/src/test/java/com/example/core/LegacyTest.java"
+      ],
+      "consumer_count": 1,
+      "tables": [
+        "app_legacy"
+      ],
+      "tables_status": "RECOVERED",
+      "provenance": {
+        "source": "committed",
+        "recovered_from": "8e7f02aad4ced931af3ef307fa17248c8400e7fc^",
+        "delete_commit": "8e7f02aad4ced931af3ef307fa17248c8400e7fc"
+      },
+      "is_asset": true,
+      "table_owners": {
+        "app_legacy": []
+      }
+    }
+  ],
+  "ddl_ownership": {
+    "app_core": {
+      "files": [
+        "sql/seed_core.sql"
+      ],
+      "owners": [
+        "core"
+      ],
+      "unknown_owner": false
+    }
+  },
+  "seed_issues": [
+    {
+      "file": "sql/seed_core.sql",
+      "line": 2,
+      "issue": "NO_IDEMPOTENCY_GENERIC",
+      "dialect_check": "SKIPPED",
+      "statement": "INSERT INTO app_core VALUES (1)",
+      "reason": "dialect not configured; generic heuristic only"
+    }
+  ],
+  "ddl_issues": [],
+  "unsupported_details": [
+    {
+      "file": "web/src/Big.vue",
+      "module_id": "web",
+      "extension": ".vue",
+      "reason": "unsupported test language"
+    }
+  ],
+  "reasons": [
+    "dialect not configured; dialect-specific checks SKIPPED (route B)",
+    "missing test_root: biz (configured test_root missing)",
+    "missing test_root: common (configured test_root missing)",
+    "unsupported test language: web/src/Big.vue (.vue)"
+  ],
+  "dialect_check_status": "SKIPPED",
+  "ambiguous_references": [],
+  "out_of_bounds": [],
+  "reverse_index": {
+    "sql/seed_core.sql": [
+      "platform/core/src/test/java/com/example/core/CoreTest.java"
+    ]
+  },
+  "wildcard_consumers": [],
+  "seed_uniqueness_issues": [
+    {
+      "file": "sql/seed_core.sql",
+      "line": 2,
+      "issue": "NO_IDEMPOTENCY_GENERIC",
+      "dialect_check": "SKIPPED",
+      "statement": "INSERT INTO app_core VALUES (1)",
+      "reason": "dialect not configured; generic heuristic only"
+    }
+  ],
+  "ddl_idempotency_issues": [],
+  "out_of_scope": [],
+  "missing_test_roots": [
+    {
+      "module_id": "biz",
+      "test_root": "platform/biz/src/test/java",
+      "reason": "configured test_root missing"
+    },
+    {
+      "module_id": "common",
+      "test_root": "common/src/test/java",
+      "reason": "configured test_root missing"
+    }
+  ],
+  "references": [
+    {
+      "reference": "sql/missing_fixture.sql",
+      "ref_type": "LITERAL",
+      "test": "platform/core/src/test/java/com/example/core/CoreTest.java",
+      "module_id": "core",
+      "language": "java",
+      "original_reference": "sql/missing_fixture.sql",
+      "test_file": "platform/core/src/test/java/com/example/core/CoreTest.java",
+      "source_language": "java",
+      "reference_line": 4,
+      "status": "MISSING",
+      "resolved": null,
+      "candidates": [
+        "platform/core/sql/missing_fixture.sql",
+        "platform/core/src/test/java/com/example/core/sql/missing_fixture.sql",
+        "sql/missing_fixture.sql"
+      ],
+      "candidate_paths": [
+        "platform/core/sql/missing_fixture.sql",
+        "platform/core/src/test/java/com/example/core/sql/missing_fixture.sql",
+        "sql/missing_fixture.sql"
+      ],
+      "candidate_resolution_basis": "lexical-internal-candidates",
+      "resolution_status": "MISSING"
+    },
+    {
+      "reference": "sql/seed_core.sql",
+      "ref_type": "LITERAL",
+      "test": "platform/core/src/test/java/com/example/core/CoreTest.java",
+      "module_id": "core",
+      "language": "java",
+      "original_reference": "sql/seed_core.sql",
+      "test_file": "platform/core/src/test/java/com/example/core/CoreTest.java",
+      "source_language": "java",
+      "reference_line": 3,
+      "status": "RESOLVED",
+      "resolved": "sql/seed_core.sql",
+      "candidates": [
+        "sql/seed_core.sql"
+      ],
+      "candidate_paths": [
+        "sql/seed_core.sql"
+      ],
+      "candidate_resolution_basis": "unique-existing-internal",
+      "resolution_status": "RESOLVED"
+    },
+    {
+      "reference": "sql/legacy_seed.sql",
+      "ref_type": "LITERAL",
+      "test": "platform/core/src/test/java/com/example/core/LegacyTest.java",
+      "module_id": "core",
+      "language": "java",
+      "original_reference": "sql/legacy_seed.sql",
+      "test_file": "platform/core/src/test/java/com/example/core/LegacyTest.java",
+      "source_language": "java",
+      "reference_line": 2,
+      "status": "MISSING",
+      "resolved": null,
+      "candidates": [
+        "platform/core/sql/legacy_seed.sql",
+        "platform/core/src/test/java/com/example/core/sql/legacy_seed.sql",
+        "sql/legacy_seed.sql"
+      ],
+      "candidate_paths": [
+        "platform/core/sql/legacy_seed.sql",
+        "platform/core/src/test/java/com/example/core/sql/legacy_seed.sql",
+        "sql/legacy_seed.sql"
+      ],
+      "candidate_resolution_basis": "lexical-internal-candidates",
+      "resolution_status": "MISSING"
+    }
+  ],
+  "deletion_disambiguation": {
+    "ambiguous": [],
+    "unknown": [],
+    "ref_results": [
+      {
+        "status": "NO_DELETION",
+        "target": null,
+        "candidates": [],
+        "evidence": {},
+        "consumer_evidence": {}
+      },
+      {
+        "status": "RESOLVED_UNIQUE",
+        "target": "sql/legacy_seed.sql",
+        "candidates": [
+          "sql/legacy_seed.sql"
+        ],
+        "evidence": {
+          "sql/legacy_seed.sql": {
+            "exists": true,
+            "basis": "8e7f02aad4ced931af3ef307fa17248c8400e7fc^",
+            "delete_commit": "8e7f02aad4ced931af3ef307fa17248c8400e7fc"
+          }
+        },
+        "consumer_evidence": {
+          "sql/legacy_seed.sql": {
+            "status": "VALID",
+            "test_existed": true,
+            "ref_present": true
+          }
+        }
+      }
+    ]
+  }
+}
