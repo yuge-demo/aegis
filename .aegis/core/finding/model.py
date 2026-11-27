@@ -26,10 +26,10 @@ loader/validator/models, gate-check, or any existing baseline data (task §12).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Mapping, Optional
 
-from ..models import deep_freeze, thaw
+from ..models import deep_freeze, thaw, _freeze_container_fields
 
 # Bumped only when the identity algorithm itself changes (task §4.2).
 IDENTITY_VERSION = "aegis-finding-id/1"
@@ -71,6 +71,14 @@ class FindingIdentity:
     project_id: str
     derivation_basis: Optional[str] = None   # why DERIVED, when applicable
 
+    def __post_init__(self) -> None:
+        # F-55: logical_key (incl. nested semantic_anchor) is recursively frozen;
+        # a frozen model can never be mutated through an inner container.
+        _freeze_container_fields(self)
+
+    def to_dict(self) -> dict:
+        return _plain(self)
+
 
 @dataclass(frozen=True)
 class FindingClassification:
@@ -104,6 +112,12 @@ class FindingEvidence:
     source_finding_id: Optional[str] = None   # checker-native id, if any
     source_artifact: Optional[str] = None     # artifact relpath / label
 
+    def __post_init__(self) -> None:
+        _freeze_container_fields(self)        # F-55: evidence list/dict deep-frozen
+
+    def to_dict(self) -> dict:
+        return _plain(self)
+
 
 @dataclass(frozen=True)
 class FindingProvenance:
@@ -118,6 +132,9 @@ class FindingProvenance:
     provenance_status: str               # COMPLETE / INCOMPLETE
     normalization_status: str
 
+    def to_dict(self) -> dict:
+        return _plain(self)
+
 
 @dataclass(frozen=True)
 class CanonicalFinding:
@@ -129,6 +146,9 @@ class CanonicalFinding:
     relocation_fingerprint: Optional[str]    # MOVED-candidate aid; NOT a finding_id (§7)
     raw: Any = field(default_factory=dict)   # original finding, verbatim (lossless)
     extensions: Any = field(default_factory=dict)  # unmapped original fields (lossless)
+
+    def __post_init__(self) -> None:
+        _freeze_container_fields(self)        # F-55: raw / extensions deep-frozen
 
     # -- convenience accessors (read-only) ---------------------------------
     @property
@@ -148,23 +168,36 @@ class CanonicalFinding:
         return self.classification.finding_kind
 
     def to_dict(self) -> dict:
-        """Plain, JSON-serializable projection (thawed). Identity stays separate
-        from lifecycle: no NEW/RESOLVED state is computed here (that is P2-E.2)."""
-        return thaw({
-            "identity": self.identity,
-            "classification": self.classification,
-            "location": self.location,
-            "evidence": self.evidence,
-            "provenance": self.provenance,
-            "relocation_fingerprint": self.relocation_fingerprint,
-            "raw": self.raw,
-            "extensions": self.extensions,
-        })
+        """Plain, JSON-serializable, independently-mutable projection (F-55).
+
+        Identity stays separate from lifecycle: no NEW/RESOLVED state is computed
+        here (that is P2-E.2). Mutating the returned dict never affects the model.
+        """
+        return _plain(self)
 
 
 def freeze_mapping(value: Mapping) -> Any:
     """Freeze an arbitrary nested mapping for storage inside a frozen dataclass."""
     return deep_freeze(dict(value))
+
+
+def _plain(value: Any) -> Any:
+    """Recursively convert frozen dataclasses + frozen containers into plain,
+    independently-mutable, JSON-serializable data (F-55).
+
+    Every container is rebuilt fresh, so mutating the returned structure can never
+    affect the frozen model. Dataclass instances become dicts; MappingProxyType
+    becomes dict; tuple becomes list; frozenset becomes a deterministic list.
+    """
+    if is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _plain(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, Mapping):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return [_plain(v) for v in sorted(value, key=repr)]
+    return thaw(value)
 
 
 @dataclass(frozen=True)
@@ -178,6 +211,12 @@ class CollisionRecord:
     checker_id: str
     project_id: str
 
+    def __post_init__(self) -> None:
+        _freeze_container_fields(self)        # F-55: logical_key / members deep-frozen
+
+    def to_dict(self) -> dict:
+        return _plain(self)
+
 
 @dataclass(frozen=True)
 class UnknownRecord:
@@ -189,6 +228,12 @@ class UnknownRecord:
     source_code: Optional[str]
     raw: Any
 
+    def __post_init__(self) -> None:
+        _freeze_container_fields(self)        # F-55: raw payload deep-frozen, lossless
+
+    def to_dict(self) -> dict:
+        return _plain(self)
+
 
 @dataclass(frozen=True)
 class NormalizationError:
@@ -196,6 +241,9 @@ class NormalizationError:
     checker_id: str
     code: str
     detail: str
+
+    def to_dict(self) -> dict:
+        return _plain(self)
 
 
 @dataclass(frozen=True)
@@ -209,18 +257,53 @@ class NormalizationResult:
     provenance: FindingProvenance
     normalization_status: str            # OK / NORMALIZATION_UNKNOWN / IDENTITY_COLLISION / ERROR
 
+    # -- F-57: precise status semantics ------------------------------------
+    # Relationships (defined, not ambiguous):
+    #   has_errors / has_unknowns / has_collisions  — independent presence flags.
+    #   is_successful = (status == OK) ∧ ¬has_errors ∧ ¬has_unknowns ∧ ¬has_collisions.
+    #       UNKNOWN ≠ success; COLLISION ≠ success; a structural error ≠ success.
+    #   is_complete   = is_successful ∧ (provenance_status == COMPLETE).
+    #       INCOMPLETE provenance never masquerades as complete success.
+    #   ok            = is_successful  (kept for compatibility, now precise: it means
+    #       normalization fully succeeded, NOT merely "no fatal error").
+    #   is_complete ⇒ is_successful ⇒ (status == OK).
+    @property
+    def has_errors(self) -> bool:
+        return bool(self.errors)
+
+    @property
+    def has_unknowns(self) -> bool:
+        return bool(self.unknowns)
+
+    @property
+    def has_collisions(self) -> bool:
+        return bool(self.collisions)
+
+    @property
+    def is_successful(self) -> bool:
+        return (self.normalization_status == NORM_OK
+                and not self.has_errors
+                and not self.has_unknowns
+                and not self.has_collisions)
+
+    @property
+    def is_complete(self) -> bool:
+        return self.is_successful and self.provenance.provenance_status == PROVENANCE_COMPLETE
+
     @property
     def ok(self) -> bool:
-        return not self.errors
+        # F-57: precise meaning — full normalization success (no error/unknown/
+        # collision). Complete success INCLUDING provenance is ``is_complete``.
+        return self.is_successful
 
     def to_dict(self) -> dict:
-        return thaw({
-            "checker_id": self.checker_id,
-            "project_id": self.project_id,
-            "findings": list(self.findings),
-            "collisions": list(self.collisions),
-            "unknowns": list(self.unknowns),
-            "errors": list(self.errors),
-            "provenance": self.provenance,
-            "normalization_status": self.normalization_status,
+        data = _plain(self)
+        data.update({
+            "has_errors": self.has_errors,
+            "has_unknowns": self.has_unknowns,
+            "has_collisions": self.has_collisions,
+            "is_successful": self.is_successful,
+            "is_complete": self.is_complete,
+            "ok": self.ok,
         })
+        return data

@@ -17,10 +17,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .adapters import ADAPTERS
-from .identity import assign_identity, canonical_json, resolve_collisions
+from .identity import assign_identity, canonical_json, resolve_collisions, _sha256
 from .model import (
     CHECKER_IDS,
     NORM_COLLISION, NORM_ERROR, NORM_OK, NORM_UNKNOWN,
@@ -93,11 +93,14 @@ def normalize_artifact(
     checker_id: str, artifact: Any, *, project_id: str,
     project_root: Optional[str] = None, source_artifact: Optional[str] = None,
     scan_id: Optional[str] = None, source_commit: Optional[str] = None,
+    digest: Callable[[str], str] = _sha256,
 ) -> NormalizationResult:
     """Normalize one checker artifact into canonical findings.
 
     A malformed (non-dict) artifact or an unknown checker yields a structured
     NORMALIZATION_ERROR result — never a crash, never a silent empty success (§19).
+    ``digest`` is the injectable identity hash (default production SHA-256); it is
+    forwarded to identity assignment and two-phase collision registration (F-56).
     """
     if checker_id not in ADAPTERS:
         return _error_result(checker_id, project_id, "UNKNOWN_CHECKER",
@@ -113,8 +116,8 @@ def normalize_artifact(
         artifact, project_id=project_id, project_root=project_root,
         source_artifact=source_artifact, provenance=provenance,
     )
-    finalized = [assign_identity(d) for d in drafts]
-    resolved, collisions = resolve_collisions(finalized)
+    finalized = [assign_identity(d, digest) for d in drafts]
+    resolved, collisions = resolve_collisions(finalized, digest)
     status = _result_status(errors, collisions, unknowns)
     prov = replace(provenance, normalization_status=status)
     resolved = tuple(replace(f, provenance=prov) for f in resolved)

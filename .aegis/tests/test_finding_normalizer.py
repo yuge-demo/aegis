@@ -19,6 +19,7 @@ import random
 import tempfile
 import unittest
 from pathlib import Path
+from types import MappingProxyType
 
 from core import finding as cf
 from core.finding import compat
@@ -500,6 +501,404 @@ class CompatTests(unittest.TestCase):
                 self.assertEqual(compat.hash_file("missing.java", tmp), self.bc.hash_file("missing.java"))
             finally:
                 self.bc.ROOT = old_root
+
+
+# ---------------------------------------------------------------------------
+# P2-E.1.1 F-52 — Finding Identity separated from runtime state
+# ---------------------------------------------------------------------------
+class IdentityStateSeparationTests(unittest.TestCase):
+    def _mf(self, **over):
+        base = {"reference": "data/x.csv", "test": "m/src/test/java/T.java",
+                "module_id": "m", "status": "MISSING", "ref_type": "LITERAL",
+                "reference_line": 3}
+        base.update(over)
+        return base
+
+    def _di(self, **over):
+        base = {"deleted_path": "m/src/main/resources/data/x.csv", "source": "staged",
+                "consumers": ["m/src/test/java/T.java"], "consumer_count": 1,
+                "tables": ["t_x"], "tables_status": "KNOWN", "is_asset": True}
+        base.update(over)
+        return base
+
+    def test_f52_missing_to_deleted_id_stable(self):
+        ra = norm("asset", {"missing_fixtures": [self._mf(status="MISSING")]}, project_root="/proj")
+        rb = norm("asset", {"missing_fixtures": [self._mf(status="DELETED")]}, project_root="/proj")
+        self.assertEqual(ra.findings[0].finding_id, rb.findings[0].finding_id)
+        # status lives in Classification, never in the semantic anchor
+        self.assertEqual(ra.findings[0].classification.classification, "MISSING")
+        self.assertEqual(rb.findings[0].classification.classification, "DELETED")
+        anchor = thaw(ra.findings[0].identity.logical_key)["semantic_anchor"]
+        self.assertNotIn("status", anchor)
+        self.assertNotIn("ref_type", anchor)
+
+    def test_f52_staged_to_committed_id_stable(self):
+        ra = norm("asset", {"deletion_impacts": [self._di(source="staged")]}, project_root="/proj")
+        rb = norm("asset", {"deletion_impacts": [self._di(source="committed")]}, project_root="/proj")
+        self.assertEqual(ra.findings[0].finding_id, rb.findings[0].finding_id)
+        anchor = thaw(ra.findings[0].identity.logical_key)["semantic_anchor"]
+        self.assertNotIn("source", anchor)
+        # deletion source is retained as Evidence, not identity
+        self.assertEqual(thaw(ra.findings[0].evidence.evidence).get("source"), "staged")
+        self.assertEqual(thaw(rb.findings[0].evidence.evidence).get("source"), "committed")
+
+    def test_f52_different_consumers_distinct(self):
+        ra = norm("asset", {"missing_fixtures": [self._mf(test="m/src/test/java/A.java")]}, project_root="/proj")
+        rb = norm("asset", {"missing_fixtures": [self._mf(test="m/src/test/java/B.java")]}, project_root="/proj")
+        self.assertNotEqual(ra.findings[0].finding_id, rb.findings[0].finding_id)
+
+    def test_f52_different_target_assets_distinct(self):
+        ra = norm("asset", {"missing_fixtures": [self._mf(reference="data/x.csv")]}, project_root="/proj")
+        rb = norm("asset", {"missing_fixtures": [self._mf(reference="data/y.csv")]}, project_root="/proj")
+        self.assertNotEqual(ra.findings[0].finding_id, rb.findings[0].finding_id)
+        da = norm("asset", {"deletion_impacts": [self._di(tables=["t_x"])]}, project_root="/proj")
+        db = norm("asset", {"deletion_impacts": [self._di(tables=["t_y"])]}, project_root="/proj")
+        self.assertNotEqual(da.findings[0].finding_id, db.findings[0].finding_id)
+
+    def test_f52_same_reference_different_writing_same_id(self):
+        ra = norm("asset", {"missing_fixtures": [self._mf(reference="./data/x.csv")]}, project_root="/proj")
+        rb = norm("asset", {"missing_fixtures": [self._mf(reference="data/x.csv")]}, project_root="/proj")
+        self.assertEqual(ra.findings[0].finding_id, rb.findings[0].finding_id)
+
+    def test_f52_different_business_semantics_not_merged(self):
+        art = {"missing_fixtures": [self._mf()], "deletion_impacts": [self._di()]}
+        r = norm("asset", art, project_root="/proj")
+        self.assertEqual(len(r.findings), 2)
+        self.assertEqual(len({f.finding_id for f in r.findings}), 2)
+        self.assertEqual(r.collisions, ())
+
+
+# ---------------------------------------------------------------------------
+# P2-E.1.1 F-53 — strict path normalization / containment
+# ---------------------------------------------------------------------------
+class PathNormalizationTests(unittest.TestCase):
+    def test_f53_project_internal_absolute(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / "m" / "a.java"
+            p.parent.mkdir(parents=True)
+            p.write_text("x")
+            self.assertEqual(cf.normalize_rel_path(str(p), root), "m/a.java")
+
+    def test_f53_external_absolute_unknown(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as ext:
+            p = Path(ext) / "e.java"
+            p.write_text("x")
+            self.assertIsNone(cf.normalize_rel_path(str(p), root))
+
+    def test_f53_parent_escape_unknown(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(cf.normalize_rel_path("../outside.java", root))
+            self.assertIsNone(cf.normalize_rel_path("m/../../outside.java", root))
+
+    def test_f53_legal_nested_relative(self):
+        self.assertEqual(cf.normalize_rel_path("m/src/main/java/A.java", "/proj"),
+                         "m/src/main/java/A.java")
+
+    def test_f53_internal_symlink_containment_confirmed(self):
+        with tempfile.TemporaryDirectory() as root:
+            real = Path(root) / "real"
+            real.mkdir()
+            (real / "a.java").write_text("x")
+            os.symlink(str(real), str(Path(root) / "link"))
+            # real path stays inside the root -> containment CONFIRMED; the
+            # project-relative reference is accepted (never rejected as external).
+            out = cf.normalize_rel_path("link/a.java", root)
+            self.assertIsNotNone(out)
+            self.assertEqual(out, "link/a.java")
+
+    def test_f53_external_symlink_unknown(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as ext:
+            (Path(ext) / "a.java").write_text("x")
+            os.symlink(ext, str(Path(root) / "link"))
+            self.assertIsNone(cf.normalize_rel_path("link/a.java", root))
+
+    def test_f53_windows_drive_handled(self):
+        # A Windows drive path is never a member of a POSIX project root.
+        self.assertIsNone(cf.normalize_rel_path("C:\\proj\\a.java", "/proj"))
+
+    def test_f53_unc_handled(self):
+        self.assertIsNone(cf.normalize_rel_path("\\\\server\\share\\a.java", "/proj"))
+
+    def test_f53_nfc_unicode(self):
+        decomposed = "cafe\u0301.java"          # NFD form
+        out = cf.normalize_rel_path(decomposed, "/proj")
+        self.assertEqual(out, cf.nfc(decomposed))
+        self.assertNotEqual(out, decomposed)
+
+    def test_f53_case_preserved(self):
+        self.assertEqual(cf.normalize_rel_path("M/A.java", "/proj"), "M/A.java")
+
+    def test_f53_adapter_external_path_unknown_no_machine_key(self):
+        art = {"missing_fixtures": [{"reference": "/external/x.csv", "test": "m/T.java",
+                                     "module_id": "m", "status": "MISSING"}]}
+        r = norm("asset", art, project_root="/proj")
+        f = r.findings[0]
+        self.assertEqual(f.identity_quality, cf.QUALITY_UNKNOWN)
+        self.assertNotIn("/external", cj(f.identity.logical_key))
+        # raw evidence still carries the original reference (lossless)
+        self.assertEqual(thaw(f.raw)["reference"], "/external/x.csv")
+
+
+# ---------------------------------------------------------------------------
+# P2-E.1.1 F-54 — complete consumption of every Asset collection
+# ---------------------------------------------------------------------------
+class AssetCompletenessTests(unittest.TestCase):
+    def _full(self):
+        return norm("asset", load("asset_full"), project_id="asset-full-fixture",
+                    project_root="/proj", source_artifact="asset_full.json")
+
+    def test_f54_real_nonempty_fixture_all_collections(self):
+        r = self._full()
+        self.assertEqual(r.errors, ())
+        self.assertGreater(len(r.findings), 0)
+        kinds = {f.finding_kind for f in r.findings}
+        for k in ("ASSET_MISSING_FIXTURE", "ASSET_DELETION_IMPACT", "ASSET_SEED_UNIQUENESS",
+                  "ASSET_DDL_IDEMPOTENCY", "ASSET_WILDCARD_CONSUMER", "ASSET_OUT_OF_BOUNDS",
+                  "ASSET_OUT_OF_SCOPE", "ASSET_MISSING_TEST_ROOT", "ASSET_UNSUPPORTED_LANGUAGE"):
+            self.assertIn(k, kinds, f"collection kind {k} missing from real fixture")
+
+    def test_f54_out_of_bounds_consumed(self):
+        self.assertGreaterEqual(len(by_kind(self._full(), "ASSET_OUT_OF_BOUNDS")), 1)
+
+    def test_f54_out_of_scope_no_machine_path_in_identity(self):
+        fs = by_kind(self._full(), "ASSET_OUT_OF_SCOPE")
+        self.assertGreaterEqual(len(fs), 1)
+        for f in fs:
+            key = cj(f.identity.logical_key)
+            # the machine-specific external TARGET must never enter identity;
+            # the symlink's own project-relative path legitimately may.
+            self.assertNotIn("/external/outside.csv", key)
+            self.assertNotIn("/private/var", key)
+
+    def test_f54_missing_test_roots_consumed(self):
+        self.assertGreaterEqual(len(by_kind(self._full(), "ASSET_MISSING_TEST_ROOT")), 1)
+
+    def test_f54_unsupported_details_consumed(self):
+        self.assertGreaterEqual(len(by_kind(self._full(), "ASSET_UNSUPPORTED_LANGUAGE")), 1)
+
+    def test_f54_deletion_disambiguation_ambiguous(self):
+        art = {"deletion_disambiguation": {"ambiguous": [
+            {"reference": "data/x.csv", "test": "m/T.java", "module_id": "m",
+             "reference_line": 2, "status": "AMBIGUOUS",
+             "candidates": ["m/a/x.csv", "m/b/x.csv"],
+             "historical_evidence": {}, "consumer_evidence": {}}], "unknown": []}}
+        r = norm("asset", art, project_root="/proj")
+        fs = by_kind(r, "ASSET_DELETION_AMBIGUOUS")
+        self.assertEqual(len(fs), 1)
+        self.assertEqual(fs[0].identity_quality, cf.QUALITY_AMBIGUOUS)
+
+    def test_f54_deletion_disambiguation_unknown_not_dropped(self):
+        art = {"deletion_disambiguation": {"ambiguous": [], "unknown": [
+            {"reference": "data/y.csv", "test": "m/T.java", "status": "UNKNOWN"}]}}
+        r = norm("asset", art, project_root="/proj")
+        self.assertEqual(len(r.unknowns), 1)
+        self.assertEqual(r.unknowns[0].source_code, "DELETION_HISTORY_UNKNOWN")
+        self.assertEqual(r.normalization_status, cf.NORM_UNKNOWN)
+        self.assertFalse(r.is_successful)
+
+    def test_f54_ambiguous_references_consumed(self):
+        art = {"ambiguous_references": [
+            {"reference": "data/x.csv", "test": "m/T.java", "module_id": "m",
+             "ref_type": "LITERAL", "candidates": ["m/a/x.csv", "m/b/x.csv"]}]}
+        r = norm("asset", art, project_root="/proj")
+        fs = by_kind(r, "ASSET_AMBIGUOUS_REFERENCE")
+        self.assertEqual(len(fs), 1)
+        self.assertEqual(fs[0].identity_quality, cf.QUALITY_AMBIGUOUS)
+
+    def test_f54_raw_lossless_and_source_artifact(self):
+        r = self._full()
+        for f in r.findings:
+            self.assertEqual(f.evidence.source_artifact, "asset_full.json")
+            self.assertIsInstance(thaw(f.raw), dict)
+            # Asset collection entries are id-less by design: source_finding_id
+            # is honestly None (nothing fabricated); the raw payload is verbatim.
+            self.assertEqual(f.identity.logical_key["checker_id"], "asset")
+        # rule-bearing findings DO preserve their source id (no loss)
+        arch = norm("arch", source_artifact="arch.json")
+        for f in arch.findings:
+            self.assertEqual(f.evidence.source_artifact, "arch.json")
+
+    def test_f54_non_dict_entry_unknown_not_crash(self):
+        art = {"missing_fixtures": ["not-a-dict",
+                                    {"reference": "data/x.csv", "test": "m/T.java", "status": "MISSING"}]}
+        r = norm("asset", art, project_root="/proj")
+        self.assertEqual(len(r.unknowns), 1)
+        self.assertEqual(len(r.findings), 1)
+
+
+# ---------------------------------------------------------------------------
+# P2-E.1.1 F-55 — recursive deep immutability + independent to_dict copy
+# ---------------------------------------------------------------------------
+class DeepImmutabilityTests(unittest.TestCase):
+    def test_f55_logical_key_and_anchor_deep_frozen(self):
+        f = norm("arch").findings[0]
+        lk = f.identity.logical_key
+        self.assertIsInstance(lk, MappingProxyType)
+        self.assertIsInstance(lk["semantic_anchor"], MappingProxyType)
+        with self.assertRaises(TypeError):
+            lk["project_id"] = "hack"
+        with self.assertRaises(TypeError):
+            lk["semantic_anchor"]["x"] = "hack"
+
+    def test_f55_evidence_list_frozen(self):
+        r = norm("asset", load("asset_full"), project_root="/proj")
+        f = by_kind(r, "ASSET_OUT_OF_BOUNDS")[0]      # evidence.targets is a list
+        ev = f.evidence.evidence
+        self.assertIsInstance(ev, MappingProxyType)
+        self.assertIsInstance(ev["targets"], tuple)   # list deep-frozen to tuple
+        with self.assertRaises(TypeError):
+            ev["reference"] = "hack"
+
+    def test_f55_raw_and_extensions_frozen(self):
+        f = norm("arch").findings[0]
+        self.assertIsInstance(f.raw, MappingProxyType)
+        self.assertIsInstance(f.extensions, MappingProxyType)
+        with self.assertRaises(TypeError):
+            f.raw["injected"] = True
+
+    def test_f55_provenance_frozen_model(self):
+        f = norm("arch").findings[0]
+        with self.assertRaises(Exception):
+            f.provenance.project_id = "hack"
+
+    def test_f55_collision_record_frozen(self):
+        art = load("arch")
+        f0 = copy.deepcopy(art["findings"][0])
+        f0["detail"] = "different evidence body"
+        art["findings"] = [art["findings"][0], f0]
+        art["structure_findings"] = []
+        c = norm("arch", art).collisions[0]
+        self.assertIsInstance(c.members, tuple)
+        self.assertIsInstance(c.logical_key, MappingProxyType)
+        with self.assertRaises(TypeError):
+            c.logical_key["x"] = 1
+
+    def test_f55_to_dict_independent_copy(self):
+        f = norm("arch").findings[0]
+        d = f.to_dict()
+        d["identity"]["logical_key"]["project_id"] = "HACK"
+        d["raw"]["injected"] = True
+        self.assertNotEqual(f.identity.logical_key["project_id"], "HACK")
+        self.assertNotIn("injected", thaw(f.raw))
+
+    def test_f55_to_dict_json_serializable(self):
+        r = norm("asset", load("asset_full"), project_root="/proj")
+        self.assertIsInstance(json.dumps(r.to_dict()), str)
+        for f in r.findings:
+            self.assertIsInstance(json.dumps(f.to_dict()), str)
+
+
+# ---------------------------------------------------------------------------
+# P2-E.1.1 F-56 — collision handling (injectable digest, two-phase, all members)
+# ---------------------------------------------------------------------------
+class CollisionHardeningTests(unittest.TestCase):
+    def _two_distinct(self):
+        art = load("arch")
+        f0 = copy.deepcopy(art["findings"][0])
+        f1 = copy.deepcopy(art["findings"][0])
+        f1["target_class_fqn"] = "com.example.biz.IDifferentService"
+        return {"findings": [f0, f1], "structure_findings": []}
+
+    def test_f56_injected_digest_collision_all_members_downgraded(self):
+        art = self._two_distinct()
+        prod = norm("arch", art)
+        self.assertEqual(len(ids(prod)), 2)            # distinct under production SHA-256
+        res = norm("arch", art, digest=lambda s: "CONSTDIGEST")
+        self.assertEqual(res.normalization_status, cf.NORM_COLLISION)
+        self.assertEqual(len(res.collisions), 1)
+        self.assertEqual(res.collisions[0].collision_type, "SHA256_COLLISION")
+        self.assertEqual(len(res.findings), 2)         # all original findings retained
+        for f in res.findings:
+            self.assertEqual(f.identity_quality, cf.QUALITY_AMBIGUOUS)
+            self.assertIsNone(f.finding_id)
+        self.assertEqual(len(res.collisions[0].members), 2)
+
+    def test_f56_semantic_collision_all_members_downgraded(self):
+        art = load("arch")
+        f0 = copy.deepcopy(art["findings"][0])
+        f0["detail"] = "a genuinely different evidence body"
+        art["findings"] = [art["findings"][0], f0]
+        art["structure_findings"] = []
+        res = norm("arch", art)
+        self.assertEqual(res.collisions[0].collision_type, "SEMANTIC_ANCHOR_COLLISION")
+        self.assertEqual(len(res.findings), 2)
+        for f in res.findings:                          # NOT only the later arrival
+            self.assertEqual(f.identity_quality, cf.QUALITY_AMBIGUOUS)
+            self.assertIsNone(f.finding_id)
+
+    def test_f56_collision_order_independent(self):
+        art = load("arch")
+        f0 = copy.deepcopy(art["findings"][0])
+        f0["detail"] = "different body"
+        a = {"findings": [art["findings"][0], f0], "structure_findings": []}
+        b = {"findings": [f0, art["findings"][0]], "structure_findings": []}
+        ra, rb = norm("arch", a), norm("arch", b)
+        self.assertEqual(ra.normalization_status, rb.normalization_status)
+        self.assertEqual(len(ra.collisions), len(rb.collisions))
+        self.assertEqual({f.identity_quality for f in ra.findings},
+                         {f.identity_quality for f in rb.findings})
+
+    def test_f56_production_sha256_unchanged(self):
+        f = norm("arch").findings[0]
+        self.assertTrue(f.finding_id.startswith("afid1:"))
+        self.assertEqual(len(f.finding_id), len("afid1:") + 64)
+
+
+# ---------------------------------------------------------------------------
+# P2-E.1.1 F-57 — NormalizationResult status semantics
+# ---------------------------------------------------------------------------
+class ResultStatusSemanticsTests(unittest.TestCase):
+    def test_f57_ok_is_successful_but_incomplete_provenance(self):
+        r = norm("arch")
+        self.assertEqual(r.normalization_status, cf.NORM_OK)
+        self.assertTrue(r.is_successful)
+        self.assertTrue(r.ok)
+        self.assertFalse(r.has_errors)
+        self.assertFalse(r.has_unknowns)
+        self.assertFalse(r.has_collisions)
+        self.assertFalse(r.is_complete)               # INCOMPLETE provenance, honest
+
+    def test_f57_complete_provenance_is_complete(self):
+        r = norm("arch", scan_id="s1", source_commit="c1")
+        self.assertTrue(r.is_successful)
+        self.assertTrue(r.is_complete)
+
+    def test_f57_unknown_not_success(self):
+        art = {"deletion_disambiguation": {"ambiguous": [], "unknown": [{"reference": "x"}]}}
+        r = norm("asset", art, project_root="/proj")
+        self.assertTrue(r.has_unknowns)
+        self.assertFalse(r.is_successful)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.normalization_status, cf.NORM_UNKNOWN)
+
+    def test_f57_collision_not_success(self):
+        art = load("arch")
+        f0 = copy.deepcopy(art["findings"][0])
+        f0["detail"] = "different body"
+        art["findings"] = [art["findings"][0], f0]
+        art["structure_findings"] = []
+        r = norm("arch", art)
+        self.assertTrue(r.has_collisions)
+        self.assertFalse(r.is_successful)
+        self.assertFalse(r.ok)
+
+    def test_f57_error_not_success(self):
+        r = cf.normalize_artifact("arch", "not-a-dict", project_id="p")
+        self.assertTrue(r.has_errors)
+        self.assertFalse(r.is_successful)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.normalization_status, cf.NORM_ERROR)
+
+    def test_f57_relationship_chain(self):
+        r = norm("arch", scan_id="s", source_commit="c")
+        # is_complete => is_successful => status == OK
+        self.assertTrue(r.is_complete)
+        self.assertTrue(r.is_successful)
+        self.assertEqual(r.normalization_status, cf.NORM_OK)
+
+    def test_f57_legacy_ok_false_on_malformed_compat(self):
+        r = cf.normalize_artifact("arch", "bad", project_id="p")
+        self.assertFalse(r.ok)                        # original compat assertion holds
 
 
 if __name__ == "__main__":

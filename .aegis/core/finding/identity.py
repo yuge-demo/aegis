@@ -27,9 +27,12 @@ resource path: a MOVED-candidate aid, never a finding_id, never an auto-merge (�
 from __future__ import annotations
 
 import hashlib
+import os
+import posixpath
+import re
 import unicodedata
 from dataclasses import replace
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..models import thaw
 from .model import (
@@ -73,28 +76,88 @@ def nfc(value: Any) -> Any:
     return value
 
 
-def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None) -> Optional[str]:
-    """Project-relative POSIX path, case preserved (task §4.5/§4.6).
+def _clean_relative(rel: str) -> Optional[str]:
+    """Lexically normalize a project-relative POSIX path, preserving case (F-53).
 
-    Accepts an already-relative artifact path or an absolute path under
-    ``project_root``. Backslashes become '/', a leading './' is dropped, redundant
-    separators collapse. Case is NEVER changed. Returns None for empty input.
+    Returns None when the path escapes above the project root (``..``), is empty,
+    or is absolute. A syntactically legal path is NOT proof of project containment.
+    """
+    rel = rel.replace("\\", "/")
+    norm = posixpath.normpath(rel)
+    if norm in (".", ""):
+        return None
+    if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        return None
+    return norm
+
+
+def _relative_under_drive(path_rem: str, root_rem: str) -> Optional[str]:
+    """Windows-drive containment: both remainders are drive-relative (F-53)."""
+    rel = posixpath.relpath(path_rem, root_rem) if root_rem else path_rem
+    return _clean_relative(rel)
+
+
+def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None) -> Optional[str]:
+    """Strict project-relative POSIX normalization (F-53).
+
+    Returns a case-preserved, NFC, project-root-relative POSIX path, or None
+    (UNKNOWN) whenever project containment cannot be CONFIRMED:
+      * absolute path outside the project root        -> None
+      * ``..`` escaping above the project root          -> None
+      * symlink whose real path leaves the root         -> None
+      * Windows drive path not under the root drive     -> None
+      * UNC path (``\\\\server\\share``)                  -> None (external namespace)
+      * absolute path with no project_root to anchor    -> None
+
+    A legal-looking path is never assumed to belong to the project; machine
+    absolute paths never enter the logical_key. Filesystem case is preserved;
+    Unicode is NFC. Symlink containment is checked via the real (resolved) path.
     """
     if not path or not isinstance(path, str):
         return None
-    p = unicodedata.normalize("NFC", path).replace("\\", "/")
+    p = unicodedata.normalize("NFC", path)
+    slashed = p.replace("\\", "/")
+
+    # UNC path: //server/share/... — external namespace, containment unconfirmable.
+    if slashed.startswith("//"):
+        return None
+
+    root = None
     if project_root:
         root = unicodedata.normalize("NFC", str(project_root)).replace("\\", "/").rstrip("/")
-        if p == root:
+
+    # Windows drive absolute: C:/...
+    m = re.match(r"^([A-Za-z]):/(.*)$", slashed)
+    if m:
+        if not root:
             return None
-        if p.startswith(root + "/"):
-            p = p[len(root) + 1:]
-    while p.startswith("./"):
-        p = p[2:]
-    # collapse duplicate separators without touching case or '..' semantics
-    parts = [seg for seg in p.split("/") if seg != ""]
-    p = "/".join(parts)
-    return p or None
+        rm = re.match(r"^([A-Za-z]):/(.*)$", root)
+        if not rm or rm.group(1).lower() != m.group(1).lower():
+            return None
+        return _relative_under_drive(m.group(2), rm.group(2))
+
+    # POSIX absolute: /...
+    if slashed.startswith("/"):
+        if not root or not root.startswith("/"):
+            return None
+        real_root = os.path.realpath(root)
+        real_p = os.path.realpath(slashed)
+        if real_p == real_root:
+            return None
+        if not real_p.startswith(real_root + "/"):
+            return None                       # outside root (incl. external symlink)
+        if slashed.startswith(root + "/"):
+            return _clean_relative(slashed[len(root) + 1:])
+        return _clean_relative(os.path.relpath(real_p, real_root).replace("\\", "/"))
+
+    # Relative path.
+    if root and root.startswith("/"):
+        # symlink-aware containment when a concrete absolute root is available
+        real_root = os.path.realpath(root)
+        real_joined = os.path.realpath(root + "/" + slashed)
+        if not (real_joined == real_root or real_joined.startswith(real_root + "/")):
+            return None
+    return _clean_relative(slashed)
 
 
 def canonical_json(value: Any) -> str:
@@ -139,8 +202,14 @@ def _sha256(payload: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def finding_id_from_logical_key(logical_key: dict) -> str:
-    return _ID_PREFIX + _sha256(canonical_json(logical_key))
+def finding_id_from_logical_key(logical_key: dict, digest: Callable[[str], str] = _sha256) -> str:
+    """finding_id = prefix + digest(canonical_json(logical_key)).
+
+    ``digest`` defaults to the production SHA-256 and is injectable ONLY so tests
+    can force a controlled digest collision (F-56); the production algorithm is
+    never altered to satisfy a test.
+    """
+    return _ID_PREFIX + digest(canonical_json(logical_key))
 
 
 def relocation_fingerprint_from_logical_key(logical_key: dict) -> str:
@@ -149,20 +218,21 @@ def relocation_fingerprint_from_logical_key(logical_key: dict) -> str:
     return _RELOC_PREFIX + _sha256(canonical_json(reloc))
 
 
-def assign_identity(finding: CanonicalFinding) -> CanonicalFinding:
+def assign_identity(finding: CanonicalFinding, digest: Callable[[str], str] = _sha256) -> CanonicalFinding:
     """Compute logical_key / finding_id / relocation_fingerprint for one draft.
 
     The adapter has already set ``identity.logical_key`` (the components) and a
     proposed ``identity_quality``. EXACT/DERIVED receive a finding_id; AMBIGUOUS/
     UNKNOWN keep finding_id=None. relocation_fingerprint is always computed when a
-    logical_key exists, because it is only a candidate aid.
+    logical_key exists, because it is only a candidate aid. ``digest`` is the
+    injectable hash (default production SHA-256, F-56).
     """
     lk = finding.identity.logical_key
     if lk is None:
         return finding
     lk_dict = dict(lk)
     quality = finding.identity.identity_quality
-    fid = finding_id_from_logical_key(lk_dict) if quality in (QUALITY_EXACT, QUALITY_DERIVED) else None
+    fid = finding_id_from_logical_key(lk_dict, digest) if quality in (QUALITY_EXACT, QUALITY_DERIVED) else None
     reloc = relocation_fingerprint_from_logical_key(lk_dict)
     new_identity = replace(finding.identity, finding_id=fid, logical_key=lk_dict)
     return replace(finding, identity=new_identity, relocation_fingerprint=reloc)
@@ -172,72 +242,65 @@ def _raw_signature(finding: CanonicalFinding) -> str:
     return canonical_json(finding.raw)
 
 
-def resolve_collisions(findings: list) -> tuple:
-    """Order-independent semantic collision resolution (task §9).
+def resolve_collisions(findings: list, digest: Callable[[str], str] = _sha256) -> tuple:
+    """Two-phase, order-independent identity registration (F-56, task §9).
 
-    Returns ``(resolved_findings, collision_records)``.
+    Phase 1 — semantic: group drafts by canonical logical_key.
+      * Identical raw findings sharing a key are duplicate input (§9-A) and
+        collapse to one (they ARE the same finding; no silent loss).
+      * Distinct semantic objects sharing a key are a SEMANTIC_ANCHOR_COLLISION:
+        EVERY member is downgraded to AMBIGUOUS / finding_id=None, all raw payloads
+        retained, a CollisionRecord emitted. Nothing is merged (§9-G).
+    Phase 2 — digest: recompute finding_id for every EXACT/DERIVED survivor with
+    the (injectable) digest. Distinct logical_keys yielding the same finding_id are
+    a SHA256_COLLISION: EVERY involved member is downgraded uniformly. No registry
+    member is silently overwritten and the later arrival is never singled out —
+    all participants degrade together.
 
-    * Identical raw findings sharing a logical_key are duplicate input (§9-A) and
-      collapse to a single finding (no silent loss — they ARE the same finding).
-    * Distinct raw findings sharing a logical_key are a SEMANTIC_ANCHOR_COLLISION:
-      every member is downgraded to AMBIGUOUS with finding_id=None, all raw payloads
-      are retained, and a CollisionRecord is emitted. Nothing is merged (§9-G).
-    * Two different logical_keys hashing to the same finding_id (a true SHA-256
-      collision) are reported separately as SHA256_COLLISION and also downgraded.
-
-    The result does not depend on input order: grouping is by canonical key and
-    the kept duplicate / collision members are chosen deterministically.
+    Returns ``(resolved_findings, collision_records)``. Independent of input order.
     """
     by_key: dict = {}
+    no_key: list = []
     for f in findings:
         if f.identity.logical_key is None:
+            no_key.append(f)
             continue
-        key = canonical_json(f.identity.logical_key)
-        by_key.setdefault(key, []).append(f)
+        by_key.setdefault(canonical_json(f.identity.logical_key), []).append(f)
 
-    resolved: list = []
+    survivors: list = []
     collisions: list = []
-    emitted_ids: dict = {}
-
-    # deterministic iteration over groups regardless of input order
     for key in sorted(by_key):
-        group = by_key[key]
-        # stable, order-free ordering of members within a group
-        members = sorted(group, key=lambda f: (_raw_signature(f), f.identity.identity_quality))
+        members = sorted(by_key[key], key=lambda f: (_raw_signature(f), f.identity.identity_quality))
         signatures = {_raw_signature(f) for f in members}
-        if len(members) == 1:
-            chosen = members[0]
-            resolved.append(chosen)
-            if chosen.identity.finding_id:
-                emitted_ids.setdefault(chosen.identity.finding_id, []).append(chosen)
-            continue
         if len(signatures) == 1:
-            # duplicate input of the same finding -> keep one deterministically
-            chosen = members[0]
-            resolved.append(chosen)
-            if chosen.identity.finding_id:
-                emitted_ids.setdefault(chosen.identity.finding_id, []).append(chosen)
+            survivors.append(members[0])           # single finding or identical duplicates
             continue
-        # distinct raw findings, same logical key -> semantic anchor collision
         lk = dict(members[0].identity.logical_key)
-        attempted = finding_id_from_logical_key(lk)
         collisions.append(CollisionRecord(
             logical_key=lk,
-            finding_id_attempted=attempted,
+            finding_id_attempted=finding_id_from_logical_key(lk, digest),
             collision_type="SEMANTIC_ANCHOR_COLLISION",
             members=tuple(f.raw for f in members),
             checker_id=members[0].identity.checker_id,
             project_id=members[0].identity.project_id,
         ))
         for f in members:
-            downgraded = replace(
-                f,
-                identity=replace(f.identity, identity_quality=QUALITY_AMBIGUOUS, finding_id=None),
-            )
-            resolved.append(downgraded)
+            survivors.append(replace(f, identity=replace(
+                f.identity, identity_quality=QUALITY_AMBIGUOUS, finding_id=None)))
 
-    # true SHA-256 collision: different logical keys, identical finding_id
-    for fid, group in emitted_ids.items():
+    # Phase 2: recompute ids with the injectable digest; detect digest collisions.
+    phase2: list = []
+    by_id: dict = {}
+    for f in survivors:
+        if f.identity.identity_quality in (QUALITY_EXACT, QUALITY_DERIVED) and f.identity.logical_key is not None:
+            fid = finding_id_from_logical_key(dict(f.identity.logical_key), digest)
+            f = replace(f, identity=replace(f.identity, finding_id=fid))
+            by_id.setdefault(fid, []).append(f)
+        phase2.append(f)
+
+    collided_ids = set()
+    for fid in sorted(by_id):
+        group = by_id[fid]
         keys = {canonical_json(f.identity.logical_key) for f in group}
         if len(keys) > 1:
             collisions.append(CollisionRecord(
@@ -248,6 +311,16 @@ def resolve_collisions(findings: list) -> tuple:
                 checker_id=group[0].identity.checker_id,
                 project_id=group[0].identity.project_id,
             ))
+            collided_ids.add(fid)
+
+    resolved: list = []
+    for f in phase2:
+        if f.identity.finding_id is not None and f.identity.finding_id in collided_ids:
+            resolved.append(replace(f, identity=replace(
+                f.identity, identity_quality=QUALITY_AMBIGUOUS, finding_id=None)))
+        else:
+            resolved.append(f)
+    resolved.extend(no_key)
 
     # order-free output: sort by (checker, logical_key canonical, raw signature)
     resolved.sort(key=lambda f: (

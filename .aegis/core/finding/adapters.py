@@ -152,6 +152,8 @@ def adapt_arch(artifact, *, project_id, project_root, source_artifact, provenanc
             quality, basis = QUALITY_DERIVED, "anchored by source file + rule; target unresolved"
         else:
             quality, basis = QUALITY_UNKNOWN, "no file and no target symbol"
+        if f.get("file") and file is None:
+            quality, basis = QUALITY_UNKNOWN, "file path not confirmable as project-relative (F-53)"
         evidence = _drop_none({
             "target_symbol": target_symbol, "dependency_type": dep_type,
             "operation": operation, "reason": f.get("reason"), "detail": f.get("detail"),
@@ -180,6 +182,8 @@ def adapt_arch(artifact, *, project_id, project_root, source_artifact, provenanc
         anchor = _drop_none({"code": code})
         quality = QUALITY_DERIVED
         basis = "structural warning anchored by code" + (" + file" if file else " (project-level)")
+        if s.get("file") and file is None:
+            quality, basis = QUALITY_UNKNOWN, "file path not confirmable as project-relative (F-53)"
         drafts.append(_draft(
             checker_id=CHECKER_ARCH, project_id=project_id, provenance=provenance,
             rule_id=None, finding_kind="ARCH_STRUCTURE", classification="STRUCTURE",
@@ -227,6 +231,8 @@ def adapt_mapper(artifact, *, project_id, project_root, source_artifact, provena
             quality, basis = QUALITY_UNKNOWN, "mapper statement without sql_id anchor"
         else:
             quality, basis = QUALITY_UNKNOWN, "no file and no sql_id"
+        if f.get("file") and file is None:
+            quality, basis = QUALITY_UNKNOWN, "file path not confirmable as project-relative (F-53)"
         drafts.append(_draft(
             checker_id=CHECKER_MAPPER, project_id=project_id, provenance=provenance,
             rule_id=rule_id, finding_kind="MAPPER_TABLE_REF", classification=f.get("classification"),
@@ -248,14 +254,18 @@ def adapt_mapper(artifact, *, project_id, project_root, source_artifact, provena
         if not code:
             unknowns.append(_unknown(CHECKER_MAPPER, project_id, "mapper structure finding without code", s))
             continue
+        quality = QUALITY_DERIVED
+        basis = "mapper structural warning anchored by code"
+        if s.get("file") and file is None:
+            quality, basis = QUALITY_UNKNOWN, "file path not confirmable as project-relative (F-53)"
         drafts.append(_draft(
             checker_id=CHECKER_MAPPER, project_id=project_id, provenance=provenance,
             rule_id=None, finding_kind="MAPPER_STRUCTURE", classification=s.get("classification") or "STRUCTURE",
             severity=None, module_id=None, target_module=None, operation=None, tier=None,
             source_code=code, file=file, language=None, symbol=None, method=None, sql_id=None,
             line=None, column=None, resource_path=file, semantic_anchor={"code": code},
-            target_entity=None, quality=QUALITY_DERIVED,
-            derivation_basis="mapper structural warning anchored by code",
+            target_entity=None, quality=quality,
+            derivation_basis=basis,
             evidence=_drop_none({"code": code, "detail": s.get("detail")}),
             source_finding_id=None, source_artifact=source_artifact, raw=s, mapped=_MAPPER_STRUCT_MAPPED,
         ))
@@ -320,6 +330,12 @@ _ASSET_AMB_MAPPED = ("reference", "ref_type", "test", "module_id", "language",
                      "original_reference", "test_file", "source_language", "reference_line",
                      "status", "resolved", "candidates", "candidate_paths",
                      "candidate_resolution_basis", "resolution_status")
+_ASSET_OOB_MAPPED = ("reference", "test", "module_id", "targets")
+_ASSET_OOS_MAPPED = ("path", "kind", "reason", "target")
+_ASSET_MTR_MAPPED = ("module_id", "test_root", "reason")
+_ASSET_UD_MAPPED = ("file", "module_id", "extension", "reason")
+_ASSET_DA_MAPPED = ("reference", "test", "module_id", "reference_line", "status",
+                    "candidates", "historical_evidence", "consumer_evidence")
 
 
 def adapt_asset(artifact, *, project_id, project_root, source_artifact, provenance):
@@ -339,14 +355,20 @@ def adapt_asset(artifact, *, project_id, project_root, source_artifact, provenan
         if not reference:
             unknowns.append(_unknown(CHECKER_ASSET, project_id, "missing_fixture without reference", mf)); continue
         rp = normalize_rel_path(reference, project_root)
-        anchor = _drop_none({"test": test, "ref_type": mf.get("ref_type"), "status": mf.get("status")})
+        # F-52: identity = WHAT (consumer test + target reference), NOT state.
+        # status (MISSING/DELETED/UNREADABLE) and ref_type are runtime state ->
+        # kept in Classification/Evidence, removed from the semantic anchor so the
+        # SAME resource keeps the SAME id across MISSING -> DELETED transitions.
+        anchor = _drop_none({"test": test})
         quality = QUALITY_EXACT if (reference and test) else QUALITY_DERIVED
         basis = None if quality == QUALITY_EXACT else "missing fixture anchored by reference path"
+        if (reference and rp is None) or (mf.get("test") and test is None):
+            quality, basis = QUALITY_UNKNOWN, "path not confirmable as project-relative (F-53)"
         add(mf, rule_id=None, finding_kind="ASSET_MISSING_FIXTURE", classification=mf.get("status"),
             severity=None, module_id=mf.get("module_id"), target_module=None, operation=None,
             tier=None, source_code=None, file=test, language=None, symbol=None, method=None,
             sql_id=None, line=mf.get("reference_line"), column=None, resource_path=rp,
-            semantic_anchor=anchor, target_entity=reference, quality=quality, derivation_basis=basis,
+            semantic_anchor=anchor, target_entity=rp, quality=quality, derivation_basis=basis,
             evidence=_drop_none({"reference": reference, "status": mf.get("status"),
                                   "ref_type": mf.get("ref_type"), "candidates": mf.get("candidates"),
                                   "consumers": mf.get("consumers"), "source": mf.get("source")}),
@@ -360,16 +382,31 @@ def adapt_asset(artifact, *, project_id, project_root, source_artifact, provenan
         if not deleted:
             unknowns.append(_unknown(CHECKER_ASSET, project_id, "deletion_impact without deleted_path", di)); continue
         rp = normalize_rel_path(deleted, project_root)
+        # F-52: identity = WHAT (deleted asset + affected tables/consumers), NOT state.
+        # deletion source (STAGED/COMMITTED/...) and git provenance are runtime state
+        # -> kept in Evidence/Provenance, removed from the anchor so STAGED -> COMMITTED
+        # keeps the SAME id. Sorted tables/consumers make the anchor order-independent.
+        tables = di.get("tables") or []
+        consumers = di.get("consumers") or []
+        anchor = {}
+        if tables:
+            anchor["tables"] = tuple(sorted(str(t) for t in tables))
+        if consumers:
+            anchor["consumers"] = tuple(sorted(str(c) for c in consumers))
+        quality, basis = QUALITY_EXACT, None
+        if deleted and rp is None:
+            quality, basis = QUALITY_UNKNOWN, "path not confirmable as project-relative (F-53)"
         add(di, rule_id=None, finding_kind="ASSET_DELETION_IMPACT", classification="DELETED",
             severity=None, module_id=None, target_module=None, operation=None, tier=None,
             source_code=None, file=rp, language=None, symbol=None, method=None, sql_id=None,
             line=None, column=None, resource_path=rp,
-            semantic_anchor=_drop_none({"source": di.get("source")}), target_entity=deleted,
-            quality=QUALITY_EXACT, derivation_basis=None,
+            semantic_anchor=anchor, target_entity=rp,
+            quality=quality, derivation_basis=basis,
             evidence=_drop_none({"deleted_path": deleted, "tables": di.get("tables"),
                                   "tables_status": di.get("tables_status"),
                                   "provenance": di.get("provenance"), "consumers": di.get("consumers"),
-                                  "table_owners": di.get("table_owners"), "is_asset": di.get("is_asset")}),
+                                  "table_owners": di.get("table_owners"), "is_asset": di.get("is_asset"),
+                                  "source": di.get("source")}),
             source_finding_id=None, mapped=_ASSET_DI_MAPPED)
 
     # seed uniqueness + ddl idempotency (canonical collections; seed_issues/ddl_issues are aliases)
@@ -434,6 +471,121 @@ def adapt_asset(artifact, *, project_id, project_root, source_artifact, provenan
             evidence=_drop_none({"reference": reference, "candidates": ar.get("candidates"),
                                   "ref_type": ar.get("ref_type"), "test": test}),
             source_finding_id=None, mapped=_ASSET_AMB_MAPPED)
+
+    # out_of_bounds references (cross-module boundary breach) — F-54
+    for ob in artifact.get("out_of_bounds", []) or []:
+        if not isinstance(ob, dict):
+            unknowns.append(_unknown(CHECKER_ASSET, project_id, "non-dict out_of_bounds entry", ob)); continue
+        reference = ob.get("reference")
+        test = normalize_rel_path(ob.get("test"), project_root)
+        if not reference:
+            unknowns.append(_unknown(CHECKER_ASSET, project_id, "out_of_bounds without reference", ob)); continue
+        rp = normalize_rel_path(reference, project_root)
+        anchor = _drop_none({"test": test})
+        quality = QUALITY_EXACT if (reference and test) else QUALITY_DERIVED
+        basis = None if quality == QUALITY_EXACT else "out-of-bounds reference anchored by reference path"
+        if (reference and rp is None) or (ob.get("test") and test is None):
+            quality, basis = QUALITY_UNKNOWN, "path not confirmable as project-relative (F-53)"
+        add(ob, rule_id=None, finding_kind="ASSET_OUT_OF_BOUNDS", classification="OUT_OF_BOUNDS",
+            severity=None, module_id=ob.get("module_id"), target_module=None, operation=None,
+            tier=None, source_code=None, file=test, language=None, symbol=None, method=None,
+            sql_id=None, line=None, column=None, resource_path=rp, semantic_anchor=anchor,
+            target_entity=rp, quality=quality, derivation_basis=basis,
+            evidence=_drop_none({"reference": reference, "targets": ob.get("targets"), "test": test}),
+            source_finding_id=None, mapped=_ASSET_OOB_MAPPED)
+
+    # out_of_scope assets (symlink loop / dangling / external) — F-54.
+    # 'target' is a machine absolute path: kept in Evidence/raw ONLY, never in the
+    # anchor or logical_key (F-53: no machine absolute path enters identity).
+    for oos in artifact.get("out_of_scope", []) or []:
+        if not isinstance(oos, dict):
+            unknowns.append(_unknown(CHECKER_ASSET, project_id, "non-dict out_of_scope entry", oos)); continue
+        path = oos.get("path")
+        if not path:
+            unknowns.append(_unknown(CHECKER_ASSET, project_id, "out_of_scope without path", oos)); continue
+        rp = normalize_rel_path(path, project_root)
+        reason = oos.get("reason")
+        anchor = _drop_none({"kind": oos.get("kind"), "reason": reason})
+        quality, basis = QUALITY_DERIVED, "out-of-scope asset anchored by path + reason"
+        if path and rp is None:
+            quality, basis = QUALITY_UNKNOWN, "path not confirmable as project-relative (F-53)"
+        add(oos, rule_id=None, finding_kind="ASSET_OUT_OF_SCOPE", classification=reason,
+            severity=None, module_id=None, target_module=None, operation=None, tier=None,
+            source_code=None, file=rp, language=None, symbol=None, method=None, sql_id=None,
+            line=None, column=None, resource_path=rp, semantic_anchor=anchor, target_entity=rp,
+            quality=quality, derivation_basis=basis,
+            evidence=_drop_none({"path": path, "kind": oos.get("kind"), "reason": reason,
+                                  "target": oos.get("target")}),
+            source_finding_id=None, mapped=_ASSET_OOS_MAPPED)
+
+    # missing_test_roots (configuration-level governance finding) — F-54
+    for mr in artifact.get("missing_test_roots", []) or []:
+        if not isinstance(mr, dict):
+            unknowns.append(_unknown(CHECKER_ASSET, project_id, "non-dict missing_test_roots entry", mr)); continue
+        tr = mr.get("test_root")
+        rp = normalize_rel_path(tr, project_root)
+        reason = mr.get("reason")
+        anchor = _drop_none({"test_root": rp, "reason": reason})
+        quality, basis = QUALITY_DERIVED, "missing test_root anchored by module + reason"
+        if tr and rp is None:
+            quality, basis = QUALITY_UNKNOWN, "path not confirmable as project-relative (F-53)"
+        add(mr, rule_id=None, finding_kind="ASSET_MISSING_TEST_ROOT", classification=reason,
+            severity=None, module_id=mr.get("module_id"), target_module=None, operation=None,
+            tier=None, source_code=None, file=rp, language=None, symbol=None, method=None,
+            sql_id=None, line=None, column=None, resource_path=rp, semantic_anchor=anchor,
+            target_entity=rp, quality=quality, derivation_basis=basis,
+            evidence=_drop_none({"test_root": tr, "reason": reason}),
+            source_finding_id=None, mapped=_ASSET_MTR_MAPPED)
+
+    # unsupported_details (unsupported test language) — F-54
+    for ud in artifact.get("unsupported_details", []) or []:
+        if not isinstance(ud, dict):
+            unknowns.append(_unknown(CHECKER_ASSET, project_id, "non-dict unsupported_details entry", ud)); continue
+        file = normalize_rel_path(ud.get("file"), project_root)
+        anchor = _drop_none({"extension": ud.get("extension"), "reason": ud.get("reason")})
+        quality = QUALITY_DERIVED if file else QUALITY_UNKNOWN
+        basis = "unsupported test language anchored by file + extension" if file else "no file"
+        if ud.get("file") and file is None:
+            quality, basis = QUALITY_UNKNOWN, "path not confirmable as project-relative (F-53)"
+        add(ud, rule_id=None, finding_kind="ASSET_UNSUPPORTED_LANGUAGE", classification=ud.get("reason"),
+            severity=None, module_id=ud.get("module_id"), target_module=None, operation=None,
+            tier=None, source_code=None, file=file, language=ud.get("extension"), symbol=None,
+            method=None, sql_id=None, line=None, column=None, resource_path=file,
+            semantic_anchor=anchor, target_entity=None, quality=quality, derivation_basis=basis,
+            evidence=_drop_none({"extension": ud.get("extension"), "reason": ud.get("reason")}),
+            source_finding_id=None, mapped=_ASSET_UD_MAPPED)
+
+    # deletion_disambiguation.ambiguous / .unknown — F-54
+    disambig = artifact.get("deletion_disambiguation") or {}
+    if not isinstance(disambig, dict):
+        disambig = {}
+    for da in disambig.get("ambiguous", []) or []:
+        if not isinstance(da, dict):
+            unknowns.append(_unknown(CHECKER_ASSET, project_id, "non-dict deletion_disambiguation.ambiguous entry", da)); continue
+        reference = da.get("reference")
+        test = normalize_rel_path(da.get("test"), project_root)
+        if not reference:
+            unknowns.append(_unknown(CHECKER_ASSET, project_id, "deletion_disambiguation.ambiguous without reference", da)); continue
+        rp = normalize_rel_path(reference, project_root)
+        anchor = _drop_none({"test": test})
+        quality, basis = QUALITY_AMBIGUOUS, "deletion reference matches multiple qualified historical candidates"
+        if (reference and rp is None) or (da.get("test") and test is None):
+            quality, basis = QUALITY_UNKNOWN, "path not confirmable as project-relative (F-53)"
+        add(da, rule_id=None, finding_kind="ASSET_DELETION_AMBIGUOUS", classification="AMBIGUOUS",
+            severity=None, module_id=da.get("module_id"), target_module=None, operation=None,
+            tier=None, source_code=None, file=test, language=None, symbol=None, method=None,
+            sql_id=None, line=da.get("reference_line"), column=None, resource_path=rp,
+            semantic_anchor=anchor, target_entity=rp, quality=quality, derivation_basis=basis,
+            evidence=_drop_none({"reference": reference, "candidates": da.get("candidates"),
+                                  "historical_evidence": da.get("historical_evidence"),
+                                  "consumer_evidence": da.get("consumer_evidence"), "test": test}),
+            source_finding_id=None, mapped=_ASSET_DA_MAPPED)
+    for du in disambig.get("unknown", []) or []:
+        # history unreadable -> identity unconfirmable: explicit UNKNOWN, never dropped (F-54)
+        unknowns.append(_unknown(
+            CHECKER_ASSET, project_id,
+            "deletion_disambiguation.unknown: historical existence unreadable; identity unconfirmable",
+            du if isinstance(du, dict) else {"value": du}, source_code="DELETION_HISTORY_UNKNOWN"))
 
     return drafts, unknowns, errors
 

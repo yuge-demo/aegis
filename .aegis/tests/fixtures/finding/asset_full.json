@@ -1,0 +1,317 @@
+{
+  "checker": "asset",
+  "version": "1.1.0-p2d2",
+  "execution_status": "COMPLETED_WITH_FINDINGS",
+  "project_root": "/proj",
+  "timestamp": "2026-11-27T10:39:06.337584",
+  "summary": {
+    "missing_fixtures": 2,
+    "deletion_impacts": 1,
+    "seed_issues": 1,
+    "ddl_issues": 1,
+    "unsupported_languages": 1,
+    "unknown_owner_tables": 0,
+    "ambiguous_references": 0,
+    "out_of_bounds_refs": 1,
+    "out_of_scope_assets": 2,
+    "deletion_history_unknown": 0,
+    "deletion_ambiguous": 0,
+    "deletion_unknown": 0,
+    "coverage_complete": false,
+    "dialect_check_status": "SKIPPED",
+    "git_deletion_source_available": true
+  },
+  "scanned_modules": [
+    "module-a",
+    "module-b",
+    "module-c"
+  ],
+  "test_files_scanned": 1,
+  "assets_scanned": 3,
+  "references_found": 4,
+  "missing_fixtures": [
+    {
+      "reference": "data/missing.csv",
+      "test": "module-a/src/test/java/FixtureTest.java",
+      "module_id": "module-a",
+      "status": "MISSING",
+      "ref_type": "LITERAL",
+      "candidates": [
+        "data/missing.csv",
+        "module-a/data/missing.csv",
+        "module-a/src/test/java/data/missing.csv"
+      ],
+      "reference_line": 4
+    },
+    {
+      "reference": "data/present.csv",
+      "test": "module-a/src/test/java/FixtureTest.java",
+      "module_id": "module-a",
+      "status": "MISSING",
+      "ref_type": "LITERAL",
+      "candidates": [
+        "data/present.csv",
+        "module-a/data/present.csv",
+        "module-a/src/test/java/data/present.csv"
+      ],
+      "reference_line": 5
+    }
+  ],
+  "deletion_impacts": [
+    {
+      "deleted_path": "module-a/src/main/resources/data/present.csv",
+      "source": "committed",
+      "consumers": [],
+      "consumer_count": 0,
+      "tables": [],
+      "tables_status": "NOT_APPLICABLE",
+      "provenance": {
+        "source": "committed",
+        "recovered_from": null,
+        "delete_commit": null
+      },
+      "is_asset": true,
+      "table_owners": {}
+    }
+  ],
+  "ddl_ownership": {
+    "t_plain": {
+      "files": [
+        "module-a/src/main/resources/seed.sql"
+      ],
+      "owners": [
+        "module-a"
+      ],
+      "unknown_owner": false
+    },
+    "t_safe": {
+      "files": [
+        "module-a/src/main/resources/seed.sql"
+      ],
+      "owners": [
+        "module-a"
+      ],
+      "unknown_owner": false
+    }
+  },
+  "seed_issues": [
+    {
+      "file": "module-a/src/main/resources/seed.sql",
+      "line": 2,
+      "issue": "NO_IDEMPOTENCY_GENERIC",
+      "dialect_check": "SKIPPED",
+      "statement": "INSERT INTO t_plain VALUES (1)",
+      "reason": "dialect not configured; generic heuristic only"
+    }
+  ],
+  "ddl_issues": [
+    {
+      "file": "module-a/src/main/resources/seed.sql",
+      "line": 1,
+      "table": "t_plain",
+      "issue": "NO_IF_NOT_EXISTS_GENERIC",
+      "dialect_check": "SKIPPED",
+      "reason": "dialect not configured; generic heuristic only"
+    }
+  ],
+  "unsupported_details": [
+    {
+      "file": "module-a/src/test/java/legacy.rb",
+      "module_id": "module-a",
+      "extension": ".rb",
+      "reason": "unsupported test language"
+    }
+  ],
+  "reasons": [
+    "dialect not configured; dialect-specific checks SKIPPED (route B)",
+    "missing test_root: module-b (configured test_root missing)",
+    "missing test_root: module-c (configured test_root missing)",
+    "unsupported test language: module-a/src/test/java/legacy.rb (.rb)",
+    "asset out of scope: module-a/src/test/resources/data/dangling.csv (dangling_symlink)",
+    "asset out of scope: module-a/src/test/resources/data/external.csv (external_symlink)"
+  ],
+  "dialect_check_status": "SKIPPED",
+  "ambiguous_references": [],
+  "out_of_bounds": [
+    {
+      "reference": "/external/outside.csv",
+      "test": "module-a/src/test/java/FixtureTest.java",
+      "module_id": "module-a",
+      "targets": [
+        "/external/outside.csv"
+      ]
+    }
+  ],
+  "reverse_index": {
+    "module-a/src/test/resources/data/other.csv": [
+      "module-a/src/test/java/FixtureTest.java"
+    ]
+  },
+  "wildcard_consumers": [
+    {
+      "test": "module-a/src/test/java/FixtureTest.java",
+      "pattern": "data/*.csv",
+      "matches": [
+        "module-a/src/test/resources/data/other.csv"
+      ]
+    }
+  ],
+  "seed_uniqueness_issues": [
+    {
+      "file": "module-a/src/main/resources/seed.sql",
+      "line": 2,
+      "issue": "NO_IDEMPOTENCY_GENERIC",
+      "dialect_check": "SKIPPED",
+      "statement": "INSERT INTO t_plain VALUES (1)",
+      "reason": "dialect not configured; generic heuristic only"
+    }
+  ],
+  "ddl_idempotency_issues": [
+    {
+      "file": "module-a/src/main/resources/seed.sql",
+      "line": 1,
+      "table": "t_plain",
+      "issue": "NO_IF_NOT_EXISTS_GENERIC",
+      "dialect_check": "SKIPPED",
+      "reason": "dialect not configured; generic heuristic only"
+    }
+  ],
+  "out_of_scope": [
+    {
+      "path": "module-a/src/test/resources/data/dangling.csv",
+      "kind": "file",
+      "reason": "dangling_symlink"
+    },
+    {
+      "path": "module-a/src/test/resources/data/external.csv",
+      "kind": "file",
+      "reason": "external_symlink",
+      "target": "/external/outside.csv"
+    }
+  ],
+  "missing_test_roots": [
+    {
+      "module_id": "module-b",
+      "test_root": "module-b/src/test/java",
+      "reason": "configured test_root missing"
+    },
+    {
+      "module_id": "module-c",
+      "test_root": "module-c/src/test/resources",
+      "reason": "configured test_root missing"
+    }
+  ],
+  "references": [
+    {
+      "reference": "/external/outside.csv",
+      "ref_type": "LITERAL",
+      "test": "module-a/src/test/java/FixtureTest.java",
+      "module_id": "module-a",
+      "language": "java",
+      "original_reference": "/external/outside.csv",
+      "test_file": "module-a/src/test/java/FixtureTest.java",
+      "source_language": "java",
+      "reference_line": 7,
+      "status": "OUT_OF_BOUNDS",
+      "resolved": null,
+      "candidates": [
+        "/external/outside.csv"
+      ],
+      "candidate_paths": [
+        "/external/outside.csv"
+      ],
+      "candidate_resolution_basis": "external-real-path",
+      "resolution_status": "OUT_OF_BOUNDS"
+    },
+    {
+      "reference": "data/*.csv",
+      "ref_type": "WILDCARD",
+      "test": "module-a/src/test/java/FixtureTest.java",
+      "module_id": "module-a",
+      "language": "java",
+      "original_reference": "data/*.csv",
+      "test_file": "module-a/src/test/java/FixtureTest.java",
+      "source_language": "java",
+      "reference_line": 6,
+      "status": "WILDCARD",
+      "resolved": [
+        "module-a/src/test/resources/data/other.csv"
+      ],
+      "candidate_paths": [
+        "module-a/src/test/resources/data/other.csv"
+      ],
+      "candidate_resolution_basis": "wildcard-full-path",
+      "resolution_status": "WILDCARD"
+    },
+    {
+      "reference": "data/missing.csv",
+      "ref_type": "LITERAL",
+      "test": "module-a/src/test/java/FixtureTest.java",
+      "module_id": "module-a",
+      "language": "java",
+      "original_reference": "data/missing.csv",
+      "test_file": "module-a/src/test/java/FixtureTest.java",
+      "source_language": "java",
+      "reference_line": 4,
+      "status": "MISSING",
+      "resolved": null,
+      "candidates": [
+        "data/missing.csv",
+        "module-a/data/missing.csv",
+        "module-a/src/test/java/data/missing.csv"
+      ],
+      "candidate_paths": [
+        "data/missing.csv",
+        "module-a/data/missing.csv",
+        "module-a/src/test/java/data/missing.csv"
+      ],
+      "candidate_resolution_basis": "lexical-internal-candidates",
+      "resolution_status": "MISSING"
+    },
+    {
+      "reference": "data/present.csv",
+      "ref_type": "LITERAL",
+      "test": "module-a/src/test/java/FixtureTest.java",
+      "module_id": "module-a",
+      "language": "java",
+      "original_reference": "data/present.csv",
+      "test_file": "module-a/src/test/java/FixtureTest.java",
+      "source_language": "java",
+      "reference_line": 5,
+      "status": "MISSING",
+      "resolved": null,
+      "candidates": [
+        "data/present.csv",
+        "module-a/data/present.csv",
+        "module-a/src/test/java/data/present.csv"
+      ],
+      "candidate_paths": [
+        "data/present.csv",
+        "module-a/data/present.csv",
+        "module-a/src/test/java/data/present.csv"
+      ],
+      "candidate_resolution_basis": "lexical-internal-candidates",
+      "resolution_status": "MISSING"
+    }
+  ],
+  "deletion_disambiguation": {
+    "ambiguous": [],
+    "unknown": [],
+    "ref_results": [
+      {
+        "status": "NO_DELETION",
+        "target": null,
+        "candidates": [],
+        "evidence": {},
+        "consumer_evidence": {}
+      },
+      {
+        "status": "NO_DELETION",
+        "target": null,
+        "candidates": [],
+        "evidence": {},
+        "consumer_evidence": {}
+      }
+    ]
+  }
+}
