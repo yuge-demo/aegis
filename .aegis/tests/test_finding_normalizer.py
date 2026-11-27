@@ -1207,6 +1207,20 @@ class WindowsRelativePathIdentityTests(unittest.TestCase):
         finally:
             os.chdir(old)
 
+    # F-60 — Drive-relative paths depend on the process per-drive cwd and
+    # must never be treated as project-relative identity paths.
+    def test_f60_drive_relative_paths_rejected(self):
+        for path in ("C:foo", "C:foo/bar", "C:", "C:../x", "c:Foo\\bar"):
+            with self.subTest(path=path):
+                self.assertIsNone(self.N(path, "C:/proj"))
+        # The syntax is cwd-dependent even without a supplied root; do not
+        # let host OS or caller context turn it into a lexical project path.
+        self.assertIsNone(self.N("C:foo"))
+        self.assertIsNone(self.N("C:foo", "/project"))
+        # Drive-absolute and ordinary project-relative paths remain valid.
+        self.assertEqual(self.N("C:/proj/src/A.java", "C:/proj"), "src/A.java")
+        self.assertEqual(self.N("src/A.java", "C:/proj"), "src/A.java")
+
     # 12 — historical afid1 baseline unchanged; drive root yields the same ID
     def test_f59_afid1_baseline_consistency(self):
         # F-58 §6 historical baseline (POSIX) must remain byte-identical

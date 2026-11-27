@@ -257,6 +257,7 @@ def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None,
       * symlink (file/dir/nested) leaving the root      -> None
       * symlink loop                                    -> None
       * relative project_root with no verified anchor   -> None (never cwd-guessed)
+      * Windows Drive-relative path (``C:foo``)          -> None (cwd-dependent)
       * Windows drive path not under the root drive     -> None
       * UNC path (``\\\\server\\share``)                  -> None (external namespace)
       * absolute path with no project_root to anchor    -> None
@@ -281,6 +282,14 @@ def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None,
 
     # UNC path: //server/share/... — external namespace, containment unconfirmable.
     if slashed.startswith("//"):
+        return None
+
+    # Windows Drive-relative paths (for example ``C:foo``) are NOT ordinary
+    # project-relative paths. Their meaning depends on the process' per-drive
+    # current directory, so accepting them would make identity host/session
+    # dependent. Reject them before either the absolute-drive or relative-root
+    # routing branch. A drive-absolute path (``C:/foo``) remains valid.
+    if re.match(r"^[A-Za-z]:(?!/)", slashed):
         return None
 
     root = None
