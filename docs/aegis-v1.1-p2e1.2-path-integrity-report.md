@@ -182,7 +182,7 @@ POSIX 宿主（`os.name == "posix"`）无法执行 Windows 原生能力，以下
 独立提交：`fix(aegis): enforce cross-platform finding path boundaries`
 - 仅显式暂存本任务文件（identity.py、test_finding_normalizer.py、本报告）。
 - 不 amend `94f840a`；不修改 main；不合并；不推送；不创建 Tag。
-- Commit hash：见提交后回填（`git log -1`）。
+- Commit hash：`eb318013b0c27473e814e7414f3bcdf2fc02ff67`（`git log -1`；本行由后续 docs 提交回填，未 amend 修复提交）。
 
 ---
 
