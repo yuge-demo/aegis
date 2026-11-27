@@ -191,9 +191,64 @@ def _windows_drive_relative(path_slashed: str, root: Optional[str]) -> Optional[
     return _clean_relative(rel.as_posix())
 
 
+def _windows_contained(real_root: str, real_p: str) -> bool:
+    """Component-aware Windows containment after native realpath resolution
+    (F-59). Windows filesystem semantics are case-insensitive, so components are
+    compared case-folded and the drive letter case-insensitively; this is NOT a
+    bare string startswith (``C:/project-other`` is not inside ``C:/project``)
+    and different drives never match. Used ONLY on a native Windows host.
+    """
+    pr = PureWindowsPath(real_root)
+    pp = PureWindowsPath(real_p)
+    if pr.drive.lower() != pp.drive.lower():
+        return False
+    rparts = [c.casefold() for c in pr.parts]
+    pparts = [c.casefold() for c in pp.parts]
+    if pparts == rparts:
+        return False
+    return pparts[:len(rparts)] == rparts
+
+
+def _windows_root_relative(path_slashed: str, root: str) -> Optional[str]:
+    """Normalize a RELATIVE artifact path under a Windows-drive project_root
+    (F-59). The four checkers emit project-relative artifact paths, so a drive
+    root such as ``C:/work/project`` must contain ``src/A.java`` rather than be
+    unconditionally rejected.
+
+    Lexical containment uses PureWindowsPath: the drive letter compares
+    case-insensitively, components keep their case, ``relative_to`` (not a string
+    prefix) enforces containment, and a ``..`` escape above the root is rejected.
+    On a native Windows host (os.name == 'nt') the real symlink / Junction target
+    is resolved with Windows-native ``os.path.realpath`` and containment verified
+    with Windows component semantics — the POSIX ``_resolve_real_no_loop``
+    resolver is NEVER used for a drive root. On POSIX only lexical drive semantics
+    apply and real-target verification is NOT_VERIFIED (never claimed as native).
+    The returned identity path stays project-relative POSIX format.
+    """
+    pr = PureWindowsPath(root)
+    if not pr.drive or pr.drive.startswith("//"):
+        return None                              # not a drive root / UNC namespace
+    if path_slashed.startswith("/"):
+        return None                              # POSIX absolute cannot sit under a drive root
+    full = pr / path_slashed                     # PureWindowsPath join of a relative path
+    try:
+        rel = full.relative_to(pr)
+    except ValueError:
+        return None                              # not lexically under the root
+    relposix = _clean_relative(rel.as_posix())
+    if relposix is None:
+        return None                              # .. escape / empty
+    if os.name == "nt":                          # native: verify real symlink/Junction target
+        real_root = os.path.realpath(root)
+        real_full = os.path.realpath(str(full))
+        if not _windows_contained(real_root, real_full):
+            return None                          # external symlink / Junction escape
+    return relposix
+
+
 def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None,
                        *, root_anchor: Optional[str] = None) -> Optional[str]:
-    """Strict cross-platform project-relative POSIX normalization (F-53 / F-58).
+    """Strict cross-platform project-relative POSIX normalization (F-53 / F-58 / F-59).
 
     Returns a case-preserved, NFC, project-root-relative POSIX path, or None
     (UNKNOWN) whenever project containment cannot be CONFIRMED:
@@ -205,6 +260,12 @@ def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None,
       * Windows drive path not under the root drive     -> None
       * UNC path (``\\\\server\\share``)                  -> None (external namespace)
       * absolute path with no project_root to anchor    -> None
+
+    A RELATIVE artifact path under a Windows-drive project_root (e.g.
+    ``src/A.java`` under ``C:/work/project``) is contained via Windows path
+    semantics (F-59); real symlink / Junction targets are verified only on a
+    native Windows host, otherwise lexical PureWindowsPath semantics apply and
+    real-target verification is NOT_VERIFIED.
 
     Containment is component-aware (os.path.commonpath), never a bare string
     startswith, so ``/project-other`` is not mistaken for ``/project``. Legal
@@ -229,9 +290,13 @@ def normalize_rel_path(path: Optional[str], project_root: Optional[str] = None,
     # Windows drive absolute: C:/...
     if re.match(r"^[A-Za-z]:/", slashed):
         return _windows_drive_relative(slashed, root)
-    # A POSIX path cannot belong to a Windows-drive root (different namespace).
+    # Windows-drive project_root: a RELATIVE artifact path is contained via
+    # Windows path semantics (F-59), not unconditionally rejected. A POSIX
+    # absolute path cannot belong to a drive root (different namespace).
     if root and re.match(r"^[A-Za-z]:/", root):
-        return None
+        if slashed.startswith("/"):
+            return None
+        return _windows_root_relative(slashed, root)
 
     # POSIX absolute: /...
     if slashed.startswith("/"):

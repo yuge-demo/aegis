@@ -1076,5 +1076,154 @@ class CrossPlatformPathBoundaryTests(unittest.TestCase):
             self.assertNotIn(f.identity_quality, (cf.QUALITY_EXACT, cf.QUALITY_DERIVED))
 
 
+class WindowsRelativePathIdentityTests(unittest.TestCase):
+    """F-59: a RELATIVE artifact path under a Windows-drive project_root must be
+    contained (not unconditionally rejected). Lexical containment uses
+    PureWindowsPath and runs on POSIX as a PURE-LEXICAL test; real symlink /
+    Junction target verification runs ONLY on a native Windows runner and is
+    NOT_VERIFIED on POSIX. The four checkers' real relative fixture paths must
+    yield EXACT / DERIVED identities, and afid1 stays identical to the POSIX root
+    (the machine drive never enters logical_key). F-58 scenarios are preserved.
+    """
+
+    N = staticmethod(cf.normalize_rel_path)
+
+    def _win_tree(self, td):
+        base = Path(td)
+        proj = base / "project"; proj.mkdir()
+        (proj / "real").mkdir(); (proj / "real" / "f.txt").write_text("x")
+        (proj / "realfile.txt").write_text("x")
+        ext = base / "external"; ext.mkdir(); (ext / "f.txt").write_text("x")
+        return base, proj, ext
+
+    # 1 — Windows relative file path (lexical on POSIX; native real-check gated)
+    def test_f59_win_relative_file(self):
+        self.assertEqual(self.N("src/A.java", "C:/proj"), "src/A.java")
+        self.assertEqual(self.N("src\\A.java", "C:\\proj"), "src/A.java")
+        # lexical-only on POSIX: a link name is NOT resolved to a real target here
+        self.assertEqual(self.N("link/f.txt", "C:/proj"), "link/f.txt")
+
+    # 2 — Windows nested relative path
+    def test_f59_win_nested_relative(self):
+        self.assertEqual(self.N("a/b/c/D.java", "C:/work/project"), "a/b/c/D.java")
+        self.assertEqual(self.N("platform/core/src/main/resources/mapper/M.xml",
+                                "C:/work/project"),
+                         "platform/core/src/main/resources/mapper/M.xml")
+
+    # 3 — Windows relative parent-dir escape above the root
+    def test_f59_win_relative_parent_escape(self):
+        self.assertIsNone(self.N("../escape.txt", "C:/proj"))
+        self.assertIsNone(self.N("../../x.txt", "C:/proj"))
+        self.assertIsNone(self.N("a/../../x.txt", "C:/proj"))
+        self.assertIsNone(self.N("..", "C:/proj"))
+
+    # 4 — Windows internal file symlink (native only; lexical preserved)
+    def test_f59_win_internal_file_symlink_native(self):
+        if os.name != "nt":
+            self.skipTest("NOT_VERIFIED: Windows native file-symlink target check unavailable on POSIX")
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext = self._win_tree(td)
+            os.symlink(str(proj / "realfile.txt"), str(proj / "link.txt"))
+            self.assertEqual(self.N("link.txt", str(proj)), "link.txt")
+
+    # 5 — Windows external file symlink (native only; must be rejected)
+    def test_f59_win_external_file_symlink_native(self):
+        if os.name != "nt":
+            self.skipTest("NOT_VERIFIED: Windows native file-symlink target check unavailable on POSIX")
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext = self._win_tree(td)
+            os.symlink(str(ext / "f.txt"), str(proj / "extfile.txt"))
+            self.assertIsNone(self.N("extfile.txt", str(proj)))
+
+    # 6 — Windows internal directory link (native only; lexical preserved)
+    def test_f59_win_internal_dir_link_native(self):
+        if os.name != "nt":
+            self.skipTest("NOT_VERIFIED: Windows native directory-link target check unavailable on POSIX")
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext = self._win_tree(td)
+            os.symlink(str(proj / "real"), str(proj / "dirlink"), target_is_directory=True)
+            self.assertEqual(self.N("dirlink/f.txt", str(proj)), "dirlink/f.txt")
+
+    # 7 — Windows external Junction (native only; must be rejected)
+    def test_f59_win_external_junction_native(self):
+        if os.name != "nt":
+            self.skipTest("NOT_VERIFIED: Windows native Junction target check unavailable on POSIX")
+        with tempfile.TemporaryDirectory() as td:
+            base, proj, ext = self._win_tree(td)
+            os.symlink(str(ext), str(proj / "extdir"), target_is_directory=True)
+            self.assertIsNone(self.N("extdir/f.txt", str(proj)))
+
+    # 8 — Windows different drive (drive-absolute path rejected; relative joins root)
+    def test_f59_win_different_drive(self):
+        self.assertIsNone(self.N("D:/proj/A.java", "C:/proj"))
+        self.assertIsNone(self.N("D:/else/A.java", "C:/proj"))
+        # a drive-less relative path legitimately joins whatever drive root is given
+        self.assertEqual(self.N("src/A.java", "D:/proj"), "src/A.java")
+
+    # 9 — Windows UNC (external namespace, never contained)
+    def test_f59_win_unc(self):
+        self.assertIsNone(self.N("\\\\srv\\share\\a.java", "C:/proj"))
+        self.assertIsNone(self.N("//srv/share/a.java", "C:/proj"))
+
+    # 10 — four checkers' REAL relative fixture paths under a drive root
+    def test_f59_four_checker_real_relative_fixtures(self):
+        drive_root = "C:/work/project"
+        for checker in cf.CHECKER_IDS:
+            art = load(checker)
+            res = norm(checker, art, project_root=drive_root)
+            self.assertEqual(res.errors, (), f"{checker} produced errors under drive root")
+            scored = [f for f in res.findings
+                      if f.identity.identity_quality in (cf.QUALITY_EXACT, cf.QUALITY_DERIVED)
+                      and f.finding_id]
+            self.assertTrue(scored, f"{checker}: no EXACT/DERIVED under Windows drive root")
+            for f in scored:
+                rp = f.identity.logical_key.get("resource_path")
+                if rp is None:
+                    continue                     # module-level anchor, no file path
+                self.assertFalse(rp.startswith("/"), rp)
+                self.assertFalse(rp.startswith(".."), rp)
+                self.assertNotIn("C:", rp)
+                self.assertNotIn("\\", rp)
+            # identity is root-drive-independent: drive root == POSIX root == no root
+            d_ids = sorted(f.finding_id for f in res.findings if f.finding_id)
+            p_ids = sorted(f.finding_id for f in norm(checker, art, project_root="/work/project").findings if f.finding_id)
+            n_ids = sorted(f.finding_id for f in norm(checker, art).findings if f.finding_id)
+            self.assertEqual(d_ids, p_ids, f"{checker}: drive vs POSIX root identity drift")
+            self.assertEqual(d_ids, n_ids, f"{checker}: drive vs no-root identity drift")
+        # a real arch fixture file path appears verbatim as a project-relative POSIX path
+        arch = norm("arch", project_root=drive_root)
+        rps = {f.identity.logical_key.get("resource_path") for f in arch.findings}
+        self.assertIn("platform/core/src/main/java/com/example/core/CoreOther.java", rps)
+
+    # 11 — Windows path stability across cwd changes (no cwd inference)
+    def test_f59_win_cwd_stability(self):
+        a = self.N("src/A.java", "C:/work/project")
+        fa = norm("arch", project_root="C:/work/project").findings[0].finding_id
+        old = os.getcwd()
+        try:
+            os.chdir(tempfile.gettempdir())
+            self.assertEqual(self.N("src/A.java", "C:/work/project"), a)
+            self.assertEqual(norm("arch", project_root="C:/work/project").findings[0].finding_id, fa)
+        finally:
+            os.chdir(old)
+
+    # 12 — historical afid1 baseline unchanged; drive root yields the same ID
+    def test_f59_afid1_baseline_consistency(self):
+        # F-58 §6 historical baseline (POSIX) must remain byte-identical
+        arch = norm("arch", project_id="fixture-project", source_artifact="arch.json")
+        self.assertEqual(arch.findings[0].finding_id,
+                         "afid1:5c469bfb04b32af23602118b432db571d4cfe122182bd5fbf730113b8207e5bf")
+        # the SAME relative artifact under a drive root == under a POSIX root == historical ID
+        f0 = dict(load("arch")["findings"][0], file="m/src/main/java/com/example/biz/A.java")
+        art = {"findings": [f0], "structure_findings": []}
+        drive = norm("arch", art, project_id="fixture-project", project_root="C:/proj")
+        posix = norm("arch", art, project_id="fixture-project", project_root="/proj")
+        self.assertEqual(drive.findings[0].finding_id, posix.findings[0].finding_id)
+        self.assertEqual(drive.findings[0].finding_id,
+                         "afid1:3d6da32aa445bdff6d5aa169d46f1597ae841fac18840bb57d2942856472a9fd")
+        self.assertEqual(drive.findings[0].identity.logical_key["resource_path"],
+                         "m/src/main/java/com/example/biz/A.java")
+
+
 if __name__ == "__main__":
     unittest.main()
