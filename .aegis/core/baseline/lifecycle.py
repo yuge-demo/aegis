@@ -111,9 +111,13 @@ class ComparisonResult:
 
 
 def _resolved_guard(sf: SnapshotFinding, freshness: FreshnessResult, config: Any,
-                    baseline: BaselineSnapshot) -> tuple:
-    """The eight conjunctive RESOLVED guards (task §8). Returns (ok, reasons).
-    ALL must hold; any failure blocks RESOLVED for this finding's scope."""
+                    baseline: BaselineSnapshot, identity_incomplete: frozenset = frozenset()) -> tuple:
+    """The conjunctive RESOLVED guards (task §8 + Batch A BL-01/BL-02). Returns
+    (ok, reasons). ALL must hold; any failure blocks RESOLVED for this finding's
+    own checker/module/profile scope. ``identity_incomplete`` is the set of
+    checkers whose CURRENT normalization is not fully complete (BL-01): a checker
+    that produced UNKNOWN / ERROR / COLLISION findings or INCOMPLETE provenance
+    cannot prove a baseline finding absent — its scope is NOT_COMPARABLE."""
     reasons = []
     checker = sf.checker_id
     comp = freshness.checker_completeness.get(checker) or {}
@@ -126,6 +130,11 @@ def _resolved_guard(sf: SnapshotFinding, freshness: FreshnessResult, config: Any
                          and sf.identity_version == IDENTITY_VERSION)
     if not identity_reliable:
         reasons.append("IDENTITY_NOT_RELIABLE")
+    # BL-01: the current scan's normalization for this checker must be fully
+    # complete (no UNKNOWN/ERROR/COLLISION, provenance COMPLETE). Otherwise the
+    # absent baseline finding might correspond to a non-stable current finding.
+    if checker in identity_incomplete:
+        reasons.append("CURRENT_NORMALIZATION_INCOMPLETE")
     # 1 + 2. checker executed successfully with a complete-success execution_status
     if "CHECKER_MISSING" in comp_reasons:
         reasons.append("CHECKER_MISSING")
@@ -211,10 +220,11 @@ def _classify_current(cf: CanonicalFinding, baseline: BaselineSnapshot,
 
 
 def _classify_baseline_only(sf: SnapshotFinding, current_ids: set, freshness: FreshnessResult,
-                            config: Any, baseline: BaselineSnapshot) -> tuple:
+                            config: Any, baseline: BaselineSnapshot,
+                            identity_incomplete: frozenset = frozenset()) -> tuple:
     """Return (FindingTransition, Optional[UnresolvedScope]) for a baseline finding
     absent from the current reliable scan. RESOLVED only if all guards hold."""
-    ok, reasons = _resolved_guard(sf, freshness, config, baseline)
+    ok, reasons = _resolved_guard(sf, freshness, config, baseline, identity_incomplete)
     if ok:
         tr = FindingTransition(
             finding_id=sf.finding_id, checker_id=sf.checker_id, module_id=sf.module_id,
@@ -251,14 +261,54 @@ def _moved_candidates(baseline: BaselineSnapshot, current: tuple) -> tuple:
     return relocation_candidates(before, after)
 
 
+def _nonstable_transitions(current_normalization: Any, freshness: FreshnessResult) -> tuple:
+    """BL-01: surface every non-stable current finding (UNKNOWN / COLLISION / ERROR)
+    as an explicit UNKNOWN transition so it is NEVER silently discarded. These carry
+    no stable finding_id and are never auto-matched (AD-7); they also mark their
+    checker's normalization incomplete, blocking RESOLVED for that scope."""
+    out = []
+    for checker, nr in (current_normalization or {}).items():
+        for rec in getattr(nr, "unknowns", ()) or ():
+            out.append(FindingTransition(
+                finding_id=None, checker_id=checker, module_id=None, rule_id=None,
+                finding_kind=None, transition=TRANSITION_UNKNOWN, scan_state=freshness.status,
+                baseline_acceptance_state=ACCEPTANCE_READ_ONLY,
+                reason=f"current normalization UNKNOWN (not silently dropped): "
+                       f"{getattr(rec, 'reason', 'unrecognized finding')}"))
+        for rec in getattr(nr, "collisions", ()) or ():
+            out.append(FindingTransition(
+                finding_id=None, checker_id=checker, module_id=None, rule_id=None,
+                finding_kind=None, transition=TRANSITION_UNKNOWN, scan_state=freshness.status,
+                baseline_acceptance_state=ACCEPTANCE_READ_ONLY,
+                reason=f"current normalization COLLISION (not silently dropped): "
+                       f"{getattr(rec, 'collision_type', 'identity collision')}"))
+        for rec in getattr(nr, "errors", ()) or ():
+            out.append(FindingTransition(
+                finding_id=None, checker_id=checker, module_id=None, rule_id=None,
+                finding_kind=None, transition=TRANSITION_UNKNOWN, scan_state=freshness.status,
+                baseline_acceptance_state=ACCEPTANCE_READ_ONLY,
+                reason=f"current normalization ERROR (not silently dropped): "
+                       f"{getattr(rec, 'code', 'error')}"))
+    return tuple(out)
+
+
 def compare(baseline: BaselineSnapshot, current: tuple, *, freshness: FreshnessResult,
-            config: Any = None) -> ComparisonResult:
+            config: Any = None, current_normalization: Any = None) -> ComparisonResult:
     """Read-only lifecycle compare. ``current`` is a tuple of CanonicalFinding from
-    the trusted scan bundle. The formal baseline is never mutated (task §9)."""
+    the trusted scan bundle. The formal baseline is never mutated (task §9).
+
+    BL-01: ``current_normalization`` (mapping checker_id -> NormalizationResult)
+    carries the FULL normalization outcome — including UNKNOWN / ERROR / COLLISION
+    findings and INCOMPLETE provenance — so non-stable findings are surfaced (never
+    silently dropped) and a checker whose normalization is not fully complete cannot
+    yield RESOLVED for its baseline findings."""
     current = tuple(current)
     transitions = []
     unresolved = []
     warnings = []
+
+    identity_incomplete = frozenset(
+        c for c, nr in (current_normalization or {}).items() if not nr.is_complete)
 
     current_ids = {cf.identity.finding_id for cf in current if cf.identity.finding_id is not None}
     for cf in current:
@@ -266,10 +316,21 @@ def compare(baseline: BaselineSnapshot, current: tuple, *, freshness: FreshnessR
     for sf in baseline.findings:
         if sf.finding_id is not None and sf.finding_id in current_ids:
             continue
-        tr, scope = _classify_baseline_only(sf, current_ids, freshness, config, baseline)
+        tr, scope = _classify_baseline_only(sf, current_ids, freshness, config, baseline,
+                                            identity_incomplete)
         transitions.append(tr)
         if scope is not None:
             unresolved.append(scope)
+
+    # BL-01: non-stable current findings are reported, not discarded.
+    nonstable = _nonstable_transitions(current_normalization, freshness)
+    transitions.extend(nonstable)
+    if nonstable:
+        warnings.append(f"{len(nonstable)} current non-stable finding(s) "
+                        f"(UNKNOWN/COLLISION/ERROR) surfaced; their checker scope cannot RESOLVE")
+    if identity_incomplete:
+        warnings.append("current normalization incomplete for checker(s): "
+                        f"{sorted(identity_incomplete)}; RESOLVED withheld for those scopes")
 
     moved = _moved_candidates(baseline, current)
     if freshness.status != SCAN_COMPLETE:

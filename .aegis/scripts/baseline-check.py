@@ -244,12 +244,18 @@ def compare_baseline(config_path=None, manifest_path=None):
                "freshness": fr.to_dict(), "manifest_issues": [i.to_dict() for i in missues]})
         return 2
     current = []
+    norm_results = {}
     for checker, artifact in bundle.artifacts.items():
         nr = normalize_artifact(checker, thaw(artifact), project_id=cfg.project_id,
                                 project_root=str(cfg.project_root),
                                 scan_id=bundle.scan_id, source_commit=bundle.source_commit)
+        norm_results[checker] = nr
         current.extend(nr.findings)
-    cmp = B.compare(bres.snapshot, tuple(current), freshness=fr, config=cfg)
+    # BL-01: pass the FULL normalization outcome (incl. UNKNOWN/COLLISION/ERROR and
+    # INCOMPLETE provenance) so non-stable findings are not silently dropped and an
+    # incomplete checker cannot drive RESOLVED.
+    cmp = B.compare(bres.snapshot, tuple(current), freshness=fr, config=cfg,
+                    current_normalization=norm_results)
     # Legacy gate-check REVIEW tokens (gate-check.py is unchanged; it scans stdout).
     if cmp.counts.get("NEW", 0):
         print(f"NEW_BROKEN_REFERENCE: {cmp.counts['NEW']} new finding(s) vs formal baseline")

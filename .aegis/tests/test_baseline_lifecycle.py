@@ -884,5 +884,125 @@ class CliCompatTests(unittest.TestCase):
             self.assertTrue(hasattr(mod, name), name)
 
 
+# ---------------------------------------------------------------------------
+# 8. Batch A / BL-01 — Normalizer completeness (non-stable findings not dropped)
+# ---------------------------------------------------------------------------
+from core.finding.model import (  # noqa: E402
+    NormalizationResult, UnknownRecord, CollisionRecord, NormalizationError,
+    FindingProvenance, PROVENANCE_COMPLETE, PROVENANCE_INCOMPLETE,
+    NORM_OK, NORM_UNKNOWN, NORM_COLLISION, NORM_ERROR,
+)
+
+
+def make_nr(checker="arch", status=NORM_OK, unknowns=(), collisions=(), errors=(),
+            prov_status=PROVENANCE_COMPLETE):
+    """Build a NormalizationResult with a controlled completeness outcome (BL-01)."""
+    prov = FindingProvenance(
+        project_id=PID, scan_id="scan-1", source_commit="c1", checker_version="1.0",
+        artifact_digest="aart1:" + "0" * 64, artifact_timestamp=None,
+        execution_status="COMPLETED_WITH_FINDINGS", coverage_complete=True,
+        provenance_status=prov_status, normalization_status=status)
+    return NormalizationResult(
+        checker_id=checker, project_id=PID, findings=(), collisions=tuple(collisions),
+        unknowns=tuple(unknowns), errors=tuple(errors), provenance=prov,
+        normalization_status=status)
+
+
+def _unknown_rec(checker="arch"):
+    return UnknownRecord(checker_id=checker, project_id=PID, reason="unrecognized",
+                         source_code=None, raw={"x": 1})
+
+
+def _collision_rec(checker="arch"):
+    return CollisionRecord(logical_key={"k": 1}, finding_id_attempted=None,
+                           collision_type="SEMANTIC_ANCHOR_COLLISION", members=(),
+                           checker_id=checker, project_id=PID)
+
+
+def _error_rec(checker="arch"):
+    return NormalizationError(checker_id=checker, code="MALFORMED_ARTIFACT", detail="bad")
+
+
+class NormalizerCompletenessTests(unittest.TestCase):
+    """BL-01: UNKNOWN/ERROR/COLLISION/INCOMPLETE-provenance current findings are
+    never silently dropped, and an incomplete checker cannot drive RESOLVED."""
+
+    def setUp(self):
+        self.f = one_finding()
+        self.snap = make_snapshot([self.f])
+
+    def _baseline_only(self, current_normalization, current=()):
+        res = B.compare(self.snap, current, freshness=complete_freshness(),
+                        current_normalization=current_normalization)
+        return transitions_by_id(res)[self.f.finding_id], res
+
+    def test_incomplete_provenance_blocks_resolved(self):
+        art = {"version": "1.0", "execution_status": "COMPLETED_WITH_FINDINGS",
+               "coverage_complete": True, "findings": [arch_raw(file="mod-a/src/Other.java")]}
+        nr = normalize_artifact("arch", art, project_id=PID, project_root=ROOT)  # no scan_id/commit
+        self.assertFalse(nr.is_complete)            # provenance INCOMPLETE
+        t, _ = self._baseline_only({"arch": nr})
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_NORMALIZATION_INCOMPLETE", t.reason)
+
+    def test_unknown_normalization_blocks_resolved(self):
+        nr = make_nr("arch", NORM_UNKNOWN, unknowns=[_unknown_rec()])
+        self.assertFalse(nr.is_complete)
+        t, _ = self._baseline_only({"arch": nr})
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_NORMALIZATION_INCOMPLETE", t.reason)
+
+    def test_collision_normalization_blocks_resolved(self):
+        nr = make_nr("arch", NORM_COLLISION, collisions=[_collision_rec()])
+        t, _ = self._baseline_only({"arch": nr})
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_NORMALIZATION_INCOMPLETE", t.reason)
+
+    def test_error_normalization_blocks_resolved(self):
+        nr = make_nr("arch", NORM_ERROR, errors=[_error_rec()])
+        t, _ = self._baseline_only({"arch": nr})
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_NORMALIZATION_INCOMPLETE", t.reason)
+
+    def test_nonstable_findings_surfaced_not_dropped(self):
+        nr = make_nr("arch", NORM_UNKNOWN, unknowns=[_unknown_rec()],
+                     collisions=[_collision_rec()], errors=[_error_rec()])
+        _, res = self._baseline_only({"arch": nr})
+        # the three non-stable records appear as explicit UNKNOWN transitions
+        nonstable = [t for t in res.finding_transition
+                     if t.finding_id is None and "not silently dropped" in t.reason]
+        self.assertEqual(len(nonstable), 3)
+        self.assertGreaterEqual(res.counts.get(B.TRANSITION_UNKNOWN, 0), 3)
+        self.assertTrue(any("non-stable" in w for w in res.comparison_warnings))
+
+    def test_complete_normalization_still_resolved(self):
+        art = {"version": "1.0", "execution_status": "COMPLETED_WITH_FINDINGS",
+               "coverage_complete": True, "scan_id": "scan-1", "source_commit": "c1",
+               "findings": [arch_raw(file="mod-a/src/Other.java")]}
+        nr = normalize_artifact("arch", art, project_id=PID, project_root=ROOT,
+                                scan_id="scan-1", source_commit="c1")
+        self.assertTrue(nr.is_complete)
+        t, _ = self._baseline_only({"arch": nr})
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)   # complete => not over-blocked
+
+    def test_per_checker_isolation_incomplete_mapper_not_block_arch(self):
+        fa = one_finding()
+        mapper_art = {"version": "1.0", "execution_status": "COMPLETED_WITH_FINDINGS",
+                      "coverage_complete": True,
+                      "findings": [{"rule_id": "MAP-001", "sql_id": "com.x.M.sel", "table": "t_user",
+                                    "operation": "READ", "file": "mod-a/src/M.xml", "line": 3,
+                                    "classification": "VIOLATION", "evidence": "select * from t_user"}]}
+        fm = normalize_artifact("mapper", mapper_art, project_id=PID, project_root=ROOT,
+                                scan_id="scan-1", source_commit="c1").findings[0]
+        snap = make_snapshot([fa, fm], checkers=("arch", "mapper"))
+        cn = {"arch": make_nr("arch", NORM_OK),
+              "mapper": make_nr("mapper", NORM_UNKNOWN, unknowns=[_unknown_rec("mapper")])}
+        res = B.compare(snap, (), freshness=complete_freshness(), current_normalization=cn)
+        by_id = transitions_by_id(res)
+        self.assertEqual(by_id[fa.finding_id].transition, B.TRANSITION_RESOLVED)
+        self.assertEqual(by_id[fm.finding_id].transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_NORMALIZATION_INCOMPLETE", by_id[fm.finding_id].reason)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
