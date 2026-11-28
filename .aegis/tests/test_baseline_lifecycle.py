@@ -1187,5 +1187,158 @@ class BaselineDigestIntegrityTests(unittest.TestCase):
         self.assertEqual(p.read_text(encoding="utf-8"), text)   # not rewritten with a digest
 
 
+# ---------------------------------------------------------------------------
+# 11. Batch A / BL-04 — ScanManifest security + per-artifact failure isolation
+# ---------------------------------------------------------------------------
+class ScanManifestSecurityTests(unittest.TestCase):
+    """BL-04: safe YAML (recursive alias / duplicate key / python tag), manifest
+    structure validation, artifact path containment, external-symlink rejection,
+    JSON root mapping, structured exceptions, and single-artifact failure isolation."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aegis-bl04-")
+        self.tmp = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+        self.arch_art = norm_arch([arch_raw()])[1]
+
+    def _base(self):
+        return {"format": "aegis-scan-manifest", "schema_version": 1, "project_id": PID,
+                "scan_id": "scan-1", "source_commit": "c1", "working_tree_fingerprint": "wt1",
+                "coverage_complete": True, "profiles": ["java-spring"], "module_coverage": ["mod-a"],
+                "required_checkers": list(ALL_CHECKERS),
+                "checker_versions": {c: "1.0" for c in ALL_CHECKERS},
+                "checker_execution_status": {c: "COMPLETED_WITH_FINDINGS" for c in ALL_CHECKERS},
+                "artifact_digests": {}, "artifacts": {}}
+
+    def _write(self, manifest):
+        mp = Path(self.tmp) / "manifest.yaml"
+        mp.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+        return mp
+
+    def _write_text(self, text):
+        mp = Path(self.tmp) / "manifest.yaml"
+        mp.write_text(text, encoding="utf-8")
+        return mp
+
+    def _artifact(self, name, content):
+        adir = Path(self.tmp) / "artifacts"
+        adir.mkdir(parents=True, exist_ok=True)
+        fp = adir / name
+        fp.write_text(content, encoding="utf-8")
+        return fp
+
+    def _codes(self, issues):
+        return {i.code for i in issues}
+
+    def test_recursive_alias_rejected(self):
+        bundle, issues = B.load_scan_bundle(self._write_text("a: &a\n  b: *a\n"))
+        self.assertIsNone(bundle)
+        self.assertIn("RECURSIVE_YAML_ALIAS", self._codes(issues))
+
+    def test_duplicate_key_rejected(self):
+        m = self._base()
+        text = yaml.safe_dump(m, sort_keys=False) + "\nproject_id: other\n"
+        bundle, issues = B.load_scan_bundle(self._write_text(text))
+        self.assertIsNone(bundle)
+        self.assertIn("DUPLICATE_YAML_KEY", self._codes(issues))
+
+    def test_python_tag_rejected(self):
+        bundle, issues = B.load_scan_bundle(
+            self._write_text("!!python/object/apply:os.system ['echo x']"))
+        self.assertIsNone(bundle)
+        self.assertIn("PYTHON_TAG_REJECTED", self._codes(issues))
+
+    def test_manifest_root_not_mapping(self):
+        bundle, issues = B.load_scan_bundle(self._write_text("- a\n- b\n"))
+        self.assertIsNone(bundle)
+        self.assertIn("NOT_A_MAPPING", self._codes(issues))
+
+    def test_manifest_artifacts_not_mapping(self):
+        m = self._base(); m["artifacts"] = [1, 2]
+        bundle, issues = B.load_scan_bundle(self._write(m))
+        self.assertIsNone(bundle)
+        self.assertIn("TYPE_MISMATCH", self._codes(issues))
+
+    def test_manifest_artifact_path_not_string(self):
+        m = self._base(); m["artifacts"] = {"arch": 123}
+        bundle, issues = B.load_scan_bundle(self._write(m))
+        self.assertIsNone(bundle)
+        self.assertIn("TYPE_MISMATCH", self._codes(issues))
+
+    def test_manifest_checker_versions_not_mapping(self):
+        m = self._base(); m["checker_versions"] = "1.0"
+        bundle, issues = B.load_scan_bundle(self._write(m))
+        self.assertIsNone(bundle)
+        self.assertIn("TYPE_MISMATCH", self._codes(issues))
+
+    def test_absolute_artifact_path_rejected(self):
+        m = self._base(); m["artifacts"] = {"arch": "/etc/passwd"}
+        bundle, issues = B.load_scan_bundle(self._write(m))
+        self.assertIsNotNone(bundle)            # global manifest still trusted
+        self.assertNotIn("arch", bundle.artifacts)
+        self.assertIn("ARTIFACT_PATH_ESCAPE", self._codes(issues))
+
+    def test_parent_escape_artifact_path_rejected(self):
+        m = self._base(); m["artifacts"] = {"arch": "../evil.json"}
+        bundle, issues = B.load_scan_bundle(self._write(m))
+        self.assertNotIn("arch", bundle.artifacts)
+        self.assertIn("ARTIFACT_PATH_ESCAPE", self._codes(issues))
+
+    def test_drive_relative_path_rejected(self):
+        m = self._base(); m["artifacts"] = {"arch": "C:foo.json"}
+        bundle, issues = B.load_scan_bundle(self._write(m))
+        self.assertNotIn("arch", bundle.artifacts)
+        self.assertIn("ARTIFACT_PATH_ESCAPE", self._codes(issues))
+
+    def test_external_symlink_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="aegis-bl04-out-") as outside:
+            target = Path(outside) / "secret.json"
+            target.write_text(json.dumps(self.arch_art), encoding="utf-8")
+            adir = Path(self.tmp) / "artifacts"; adir.mkdir(parents=True, exist_ok=True)
+            link = adir / "evil.json"
+            link.symlink_to(target)
+            m = self._base(); m["artifacts"] = {"arch": "artifacts/evil.json"}
+            bundle, issues = B.load_scan_bundle(self._write(m))
+            self.assertNotIn("arch", bundle.artifacts)
+            self.assertIn("ARTIFACT_EXTERNAL_SYMLINK", self._codes(issues))
+
+    def test_json_root_not_mapping(self):
+        self._artifact("arch.json", "[1, 2, 3]")
+        m = self._base(); m["artifacts"] = {"arch": "artifacts/arch.json"}
+        bundle, issues = B.load_scan_bundle(self._write(m))
+        self.assertNotIn("arch", bundle.artifacts)
+        self.assertIn("ARTIFACT_ROOT_NOT_MAPPING", self._codes(issues))
+
+    def test_json_parse_error_structured(self):
+        self._artifact("arch.json", "{bad json")
+        m = self._base(); m["artifacts"] = {"arch": "artifacts/arch.json"}
+        bundle, issues = B.load_scan_bundle(self._write(m))
+        self.assertNotIn("arch", bundle.artifacts)
+        self.assertIn("ARTIFACT_PARSE_ERROR", self._codes(issues))
+
+    def test_single_artifact_failure_isolated(self):
+        self._artifact("arch.json", json.dumps(self.arch_art))
+        self._artifact("mapper.json", "{bad json")           # only mapper fails
+        self._artifact("health.json", json.dumps({"version": "1.0", "findings": []}))
+        m = self._base()
+        m["artifacts"] = {"arch": "artifacts/arch.json", "mapper": "artifacts/mapper.json",
+                          "health": "artifacts/health.json"}
+        bundle, issues = B.load_scan_bundle(self._write(m))
+        self.assertIsNotNone(bundle)
+        self.assertIn("arch", bundle.artifacts)              # valid artifacts kept
+        self.assertIn("health", bundle.artifacts)
+        self.assertNotIn("mapper", bundle.artifacts)         # failed one excluded
+        self.assertEqual(self._codes(issues), {"ARTIFACT_PARSE_ERROR"})
+        self.assertTrue(all(i.field == "artifacts.mapper" for i in issues))
+
+    def test_valid_manifest_loads_all_artifacts(self):
+        arts = {c: norm_arch([arch_raw()])[1] for c in ALL_CHECKERS}
+        mp = write_manifest(self.tmp, arts)
+        bundle, issues = B.load_scan_bundle(mp)
+        self.assertIsNotNone(bundle)
+        self.assertEqual(issues, ())
+        self.assertEqual(set(bundle.artifacts), set(ALL_CHECKERS))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

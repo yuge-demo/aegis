@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 import json
+import os
+import re
 
 from .. import loader as loader_mod
 from ..models import _freeze_container_fields, thaw
@@ -51,6 +53,7 @@ COMPLETE_SUCCESS_STATUSES = frozenset({
 
 STRUCTURE = "STRUCTURE"
 ENVIRONMENT = "ENVIRONMENT"
+PATH = "PATH"
 
 
 def _issue(code: str, field: str, message: str, category: str = STRUCTURE) -> BaselineIssue:
@@ -254,14 +257,66 @@ def validate_scan_bundle(bundle: ScanBundle, *, expected_project_id: Optional[st
                            provenance_complete=provenance_complete)
 
 
+def _manifest_yaml_issue(exc: Exception) -> BaselineIssue:
+    """Distinguish an unsafe Python object tag from a generic YAML parse failure."""
+    m = str(exc)
+    if ("tag:yaml.org,2002:python" in m or "python/object" in m
+            or "python/name" in m or "python/module" in m):
+        return _issue("PYTHON_TAG_REJECTED", "$", f"unsafe Python object tag rejected: {exc}")
+    return _issue("YAML_PARSE_ERROR", "$", f"manifest YAML parse failed: {exc}")
+
+
+def _validate_manifest_structure(raw: dict) -> list:
+    """BL-04: type/structure contract for the manifest containers. Provenance fields
+    (scan_id/source_commit/...) may be absent — validate_scan_bundle marks that
+    INCOMPLETE; here we only reject ill-typed structure (never silently coerced)."""
+    issues: list = []
+    arts = raw.get("artifacts")
+    if arts is not None:
+        if not isinstance(arts, dict):
+            issues.append(_issue("TYPE_MISMATCH", "artifacts",
+                                 "artifacts must be a mapping checker_id -> path"))
+        else:
+            for c, rel in arts.items():
+                if not isinstance(rel, str):
+                    issues.append(_issue("TYPE_MISMATCH", f"artifacts.{c}",
+                                         "artifact path must be a string"))
+    for mf in ("checker_versions", "checker_execution_status", "artifact_digests"):
+        v = raw.get(mf)
+        if v is not None and not isinstance(v, dict):
+            issues.append(_issue("TYPE_MISMATCH", mf, f"{mf} must be a mapping keyed by checker_id"))
+    for lf in ("profiles", "module_coverage", "required_checkers"):
+        v = raw.get(lf)
+        if v is not None and (not isinstance(v, list) or not all(isinstance(x, str) for x in v)):
+            issues.append(_issue("TYPE_MISMATCH", lf, f"{lf} must be a list of strings"))
+    pid = raw.get("project_id")
+    if pid is not None and not isinstance(pid, str):
+        issues.append(_issue("TYPE_MISMATCH", "project_id", "project_id must be a string"))
+    cc = raw.get("coverage_complete")
+    if cc is not None and not isinstance(cc, bool):
+        issues.append(_issue("TYPE_MISMATCH", "coverage_complete", "coverage_complete must be a boolean"))
+    return issues
+
+
+def _artifact_path_escape(rel: str) -> bool:
+    """Lexical rejection of absolute / drive / UNC / parent-escape artifact paths."""
+    return (rel == "" or rel.startswith("/") or rel.startswith("//") or "\\" in rel
+            or bool(re.match(r"^[A-Za-z]:", rel)) or rel == ".." or rel.startswith("../")
+            or "/../" in rel)
+
+
 def load_scan_bundle(manifest_path: Any, *, artifact_dir: Any = None) -> tuple:
     """Load a ScanManifest YAML + its referenced checker artifacts into a ScanBundle.
-    Returns (bundle_or_None, issues). The manifest is parsed with the same safe-YAML
-    hardening as the baseline (safe_load + duplicate-key rejection). Artifacts are the
-    checkers' persisted JSON reports. A missing/corrupt manifest yields structured
-    issues and a None bundle — never a fabricated scan context (task §6)."""
+    Returns (bundle_or_None, issues).
+
+    BL-04 hardening: safe YAML (safe_load + recursive-alias + duplicate-key + python-tag
+    rejection), manifest structure validation, artifact path containment (no absolute /
+    drive / UNC / parent-escape), external-symlink rejection, JSON root must be a mapping,
+    and every failure is a structured issue. A GLOBAL manifest failure (unparseable /
+    ill-structured) yields a None bundle (no trusted lifecycle conclusion). A SINGLE
+    artifact failure only affects that checker — other valid artifacts are still loaded
+    (never discarded). A scan_id is never fabricated (task §6)."""
     yaml = loader_mod.yaml
-    issues: list = []
     p = Path(str(manifest_path))
     if yaml is None:
         return None, (_issue("YAML_DEPENDENCY_MISSING", "$", "PyYAML is required"),)
@@ -271,30 +326,73 @@ def load_scan_bundle(manifest_path: Any, *, artifact_dir: Any = None) -> tuple:
         text = p.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         return None, (_issue("MANIFEST_READ_ERROR", "$", f"cannot read manifest: {exc}", ENVIRONMENT),)
+    # Safe-YAML pre-passes (reuse core.loader; same hardening as the baseline io).
+    try:
+        loader_mod._check_recursive_aliases(text)
+    except loader_mod._RecursiveAliasError as exc:
+        return None, (_issue("RECURSIVE_YAML_ALIAS", "$", str(exc)),)
+    except yaml.YAMLError as exc:
+        return None, (_manifest_yaml_issue(exc),)
     try:
         loader_mod._check_duplicate_keys(text)
-        raw = yaml.safe_load(text)
     except loader_mod._DuplicateKeyError as exc:
         return None, (_issue("DUPLICATE_YAML_KEY", "$", str(exc)),)
     except yaml.YAMLError as exc:
-        return None, (_issue("YAML_PARSE_ERROR", "$", f"manifest YAML parse failed: {exc}"),)
+        return None, (_manifest_yaml_issue(exc),)
+    try:
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        return None, (_manifest_yaml_issue(exc),)
+    if raw is None:
+        return None, (_issue("MANIFEST_EMPTY", "$", "scan manifest document is null"),)
     if not isinstance(raw, dict):
         return None, (_issue("NOT_A_MAPPING", "$", "scan manifest must be a YAML mapping"),)
-    base = Path(str(artifact_dir)) if artifact_dir is not None else p.parent
+    struct_issues = _validate_manifest_structure(raw)
+    if struct_issues:
+        return None, tuple(struct_issues)
+
+    base = Path(os.path.abspath(str(artifact_dir if artifact_dir is not None else p.parent)))
+    try:
+        base_real = base.resolve()
+    except OSError as exc:
+        return None, (_issue("ARTIFACT_DIR_ERROR", "$", f"cannot resolve artifact dir: {exc}", ENVIRONMENT),)
     artifacts: dict = {}
+    issues: list = []
     for checker, rel in (raw.get("artifacts") or {}).items():
-        ap = Path(str(rel))
-        if not ap.is_absolute():
-            ap = base / ap
-        if not ap.is_file():
+        # rel is a string (guaranteed by structure validation).
+        if _artifact_path_escape(rel):
+            issues.append(_issue("ARTIFACT_PATH_ESCAPE", f"artifacts.{checker}",
+                                 f"artifact path '{rel}' must be relative inside the artifact dir "
+                                 f"(no absolute/drive/UNC/parent-escape)", PATH))
+            continue
+        ap = base / rel
+        try:
+            real = ap.resolve()
+        except OSError as exc:
+            issues.append(_issue("ARTIFACT_PATH_ERROR", f"artifacts.{checker}",
+                                 f"cannot resolve artifact path: {exc}", ENVIRONMENT))
+            continue
+        if not real.is_relative_to(base_real):
+            code = "ARTIFACT_EXTERNAL_SYMLINK" if ap.is_symlink() else "ARTIFACT_PATH_ESCAPE"
+            issues.append(_issue(code, f"artifacts.{checker}",
+                                 f"artifact '{rel}' resolves outside the artifact dir '{base_real}' "
+                                 f"(external symlink / path escape rejected)", PATH))
+            continue
+        if not real.is_file():
             issues.append(_issue("ARTIFACT_NOT_FOUND", f"artifacts.{checker}",
                                  f"artifact file not found: {ap}", ENVIRONMENT))
             continue
         try:
-            artifacts[checker] = json.loads(ap.read_text(encoding="utf-8-sig"))
+            data = json.loads(real.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
             issues.append(_issue("ARTIFACT_PARSE_ERROR", f"artifacts.{checker}",
                                  f"cannot parse artifact JSON: {exc}"))
+            continue
+        if not isinstance(data, dict):
+            issues.append(_issue("ARTIFACT_ROOT_NOT_MAPPING", f"artifacts.{checker}",
+                                 "artifact JSON root must be a mapping"))
+            continue
+        artifacts[checker] = data
     bundle = ScanBundle(
         project_id=raw.get("project_id"), scan_id=raw.get("scan_id"),
         source_commit=raw.get("source_commit"),
