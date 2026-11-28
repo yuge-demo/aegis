@@ -43,6 +43,7 @@ from .model import (
     LOAD_OK, LOAD_MISSING, LOAD_EMPTY, LOAD_CORRUPT, LOAD_DUPLICATE_KEY,
     LOAD_PYTHON_TAG, LOAD_RECURSIVE_ALIAS, LOAD_INCOMPATIBLE_VERSION, LOAD_LEGACY,
     LOAD_PROJECT_MISMATCH, LOAD_INVALID_STRUCTURE, LOAD_DIGEST_MISMATCH,
+    LOAD_DIGEST_MISSING, LOAD_DIGEST_MALFORMED,
     LOAD_PATH_ESCAPE, LOAD_READ_ERROR,
 )
 
@@ -162,6 +163,17 @@ def load_baseline(path: Any, *, expected_project_id: Optional[str] = None,
             "INCOMPATIBLE_VERSION", "schema_version",
             f"expected format '{BASELINE_FORMAT}' schema_version {BASELINE_SCHEMA_VERSION}, "
             f"got format {fmt!r} schema_version {sv!r}"),))
+    # BL-03: content_digest MUST be present and well-formed (64 lowercase hex).
+    # Distinct structured failures; the baseline is never auto-repaired/overwritten.
+    stored = raw.get("content_digest")
+    if stored is None or (isinstance(stored, str) and stored.strip() == ""):
+        return _result(LOAD_DIGEST_MISSING, (_issue(
+            "DIGEST_MISSING", "content_digest",
+            "content_digest is required; a baseline without an integrity seal is not trusted"),))
+    if not isinstance(stored, str) or not bschema._DIGEST_RE.fullmatch(stored):
+        return _result(LOAD_DIGEST_MALFORMED, (_issue(
+            "DIGEST_MALFORMED", "content_digest",
+            f"content_digest '{stored}' must be 64 lowercase hex chars"),))
     # Structural validation (required/unknown/types/finding_id/identity_version/digest form).
     issues = bschema.validate_baseline_structure(raw)
     if issues:
@@ -172,14 +184,14 @@ def load_baseline(path: Any, *, expected_project_id: Optional[str] = None,
         return _result(LOAD_PROJECT_MISMATCH, (_issue(
             "PROJECT_MISMATCH", "metadata.project_id",
             f"baseline project_id '{md.get('project_id')}' != expected '{expected_project_id}'"),))
-    # Content integrity (task §5): recompute the body digest and compare.
-    stored = raw.get("content_digest")
+    # Content integrity (BL-03): stored is present + well-formed (checked above);
+    # recompute the body digest and require an exact match. Never auto-repair.
     recomputed = compute_content_digest(_body_from_raw(raw))
-    if stored is not None and stored != recomputed:
+    if stored != recomputed:
         return _result(LOAD_DIGEST_MISMATCH, (_issue(
             "DIGEST_MISMATCH", "content_digest",
             f"content_digest '{stored}' does not match recomputed body digest '{recomputed}'"),))
-    snapshot = _snapshot_from_raw(raw, content_digest=stored or recomputed)
+    snapshot = _snapshot_from_raw(raw, content_digest=stored)
     return _result(LOAD_OK, (), snapshot)
 
 

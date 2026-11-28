@@ -1110,5 +1110,82 @@ class ResolvedGuardHistoryTests(unittest.TestCase):
         self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
 
 
+# ---------------------------------------------------------------------------
+# 10. Batch A / BL-03 — content_digest must exist, be well-formed, and match
+# ---------------------------------------------------------------------------
+class BaselineDigestIntegrityTests(unittest.TestCase):
+    """BL-03: missing / malformed / mismatched content_digest each return a DISTINCT
+    structured error; a corrupt baseline is never auto-repaired or overwritten."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aegis-bl03-")
+        self.tmp = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+        self.snap = make_snapshot([one_finding()])
+        self.valid_yaml = B.snapshot_to_yaml(self.snap)
+
+    def _load(self, text):
+        p = Path(self.tmp) / "b.yaml"
+        p.write_text(text, encoding="utf-8")
+        return B.load_baseline(p, expected_project_id=PID, project_root=self.tmp), p
+
+    def _mutated(self, fn):
+        raw = yaml.safe_load(self.valid_yaml)
+        fn(raw)
+        return yaml.safe_dump(raw, sort_keys=False)
+
+    def test_missing_digest_rejected(self):
+        res, _ = self._load(self._mutated(lambda r: r.pop("content_digest")))
+        self.assertEqual(res.status, B.LOAD_DIGEST_MISSING)
+        self.assertFalse(res.ok)
+        self.assertIsNone(res.snapshot)
+        self.assertIn("DIGEST_MISSING", {i.code for i in res.issues})
+
+    def test_empty_string_digest_rejected_as_missing(self):
+        res, _ = self._load(self._mutated(lambda r: r.update(content_digest="")))
+        self.assertEqual(res.status, B.LOAD_DIGEST_MISSING)
+
+    def test_malformed_digest_rejected(self):
+        res, _ = self._load(self._mutated(lambda r: r.update(content_digest="xyz")))
+        self.assertEqual(res.status, B.LOAD_DIGEST_MALFORMED)
+        self.assertIn("DIGEST_MALFORMED", {i.code for i in res.issues})
+
+    def test_uppercase_digest_malformed(self):
+        res, _ = self._load(self._mutated(lambda r: r.update(content_digest="A" * 64)))
+        self.assertEqual(res.status, B.LOAD_DIGEST_MALFORMED)
+
+    def test_short_digest_malformed(self):
+        res, _ = self._load(self._mutated(lambda r: r.update(content_digest="a" * 63)))
+        self.assertEqual(res.status, B.LOAD_DIGEST_MALFORMED)
+
+    def test_non_string_digest_malformed(self):
+        res, _ = self._load(self._mutated(lambda r: r.update(content_digest=12345)))
+        self.assertEqual(res.status, B.LOAD_DIGEST_MALFORMED)
+
+    def test_wellformed_but_wrong_digest_is_mismatch_not_malformed(self):
+        res, _ = self._load(self._mutated(lambda r: r.update(content_digest="0" * 64)))
+        self.assertEqual(res.status, B.LOAD_DIGEST_MISMATCH)
+        self.assertIn("DIGEST_MISMATCH", {i.code for i in res.issues})
+
+    def test_valid_digest_ok(self):
+        res, _ = self._load(self.valid_yaml)
+        self.assertEqual(res.status, B.LOAD_OK)
+        self.assertEqual(res.snapshot.content_digest, self.snap.content_digest)
+
+    def test_mismatch_not_auto_repaired_or_overwritten(self):
+        text = self._mutated(lambda r: r.update(content_digest="0" * 64))
+        res, p = self._load(text)
+        self.assertEqual(res.status, B.LOAD_DIGEST_MISMATCH)
+        self.assertIsNone(res.snapshot)
+        self.assertEqual(p.read_text(encoding="utf-8"), text)   # file untouched
+
+    def test_missing_digest_not_auto_filled(self):
+        text = self._mutated(lambda r: r.pop("content_digest"))
+        res, p = self._load(text)
+        self.assertEqual(res.status, B.LOAD_DIGEST_MISSING)
+        self.assertIsNone(res.snapshot)
+        self.assertEqual(p.read_text(encoding="utf-8"), text)   # not rewritten with a digest
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

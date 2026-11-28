@@ -17,7 +17,8 @@ not re-implemented here (see io.py). This module validates the parsed structure:
   * project_id checked (against the expected project, in io.py);
   * finding_id format (afid1: + 64 hex, or None for AMBIGUOUS/UNKNOWN);
   * identity_version == aegis-finding-id/1;
-  * parent_digest / content_digest format (64 hex);
+  * parent_digest format (64 hex); content_digest integrity (presence / format /
+    match) is owned by io.load_baseline (BL-03), not re-checked here;
   * finding file is a project-relative POSIX path (never a machine absolute path).
 
 Every problem is a structured BaselineIssue; nothing is silently ignored (EQ-08).
@@ -294,5 +295,6 @@ def validate_baseline_structure(raw: Any) -> List[BaselineIssue]:
     # Resolved history entries always had a reliable identity (finding_id required).
     _validate_finding_list(raw.get("finding_history"), "finding_history",
                            _HISTORY_ENTRY_FIELDS, issues, allow_none_id=False)
-    _check_digest(raw.get("content_digest"), "content_digest", issues)
+    # content_digest presence/format/match integrity is owned by io.load_baseline
+    # (BL-03: distinct DIGEST_MISSING / DIGEST_MALFORMED / DIGEST_MISMATCH), not here.
     return issues
