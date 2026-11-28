@@ -254,8 +254,13 @@ def compare_baseline(config_path=None, manifest_path=None):
     # BL-01: pass the FULL normalization outcome (incl. UNKNOWN/COLLISION/ERROR and
     # INCOMPLETE provenance) so non-stable findings are not silently dropped and an
     # incomplete checker cannot drive RESOLVED.
+    # BL-02: pass the current per-checker artifact digests so the Core verifies
+    # historical-vs-current continuity. config/ruleset digests are supplied by the
+    # P2-F orchestration layer (not fabricated here); None => Core skips that check
+    # only when the baseline also recorded none.
     cmp = B.compare(bres.snapshot, tuple(current), freshness=fr, config=cfg,
-                    current_normalization=norm_results)
+                    current_normalization=norm_results,
+                    current_artifact_digests=thaw(bundle.artifact_digests))
     # Legacy gate-check REVIEW tokens (gate-check.py is unchanged; it scans stdout).
     if cmp.counts.get("NEW", 0):
         print(f"NEW_BROKEN_REFERENCE: {cmp.counts['NEW']} new finding(s) vs formal baseline")

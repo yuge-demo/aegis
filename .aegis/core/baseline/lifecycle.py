@@ -111,7 +111,10 @@ class ComparisonResult:
 
 
 def _resolved_guard(sf: SnapshotFinding, freshness: FreshnessResult, config: Any,
-                    baseline: BaselineSnapshot, identity_incomplete: frozenset = frozenset()) -> tuple:
+                    baseline: BaselineSnapshot, identity_incomplete: frozenset = frozenset(),
+                    current_config_digest: Optional[str] = None,
+                    current_ruleset_digest: Optional[str] = None,
+                    current_artifact_digests: Any = None) -> tuple:
     """The conjunctive RESOLVED guards (task §8 + Batch A BL-01/BL-02). Returns
     (ok, reasons). ALL must hold; any failure blocks RESOLVED for this finding's
     own checker/module/profile scope. ``identity_incomplete`` is the set of
@@ -155,12 +158,53 @@ def _resolved_guard(sf: SnapshotFinding, freshness: FreshnessResult, config: Any
     # 7. artifact digest verified
     if "ARTIFACT_DIGEST_UNVERIFIED" in comp_reasons:
         reasons.append("ARTIFACT_DIGEST_UNVERIFIED")
-    # Scope-change / new-checker / unknown-historical-coverage guards (task §8 negatives).
+    # --- BL-02: verify BOTH the historical (baseline) and current scan side for
+    # every dimension. A mismatch / unverifiable continuity blocks RESOLVED. ---
     base_prov = baseline.scan_provenance
+    base_md = baseline.metadata
+    # (1) checker execution status — historical must also be complete-success.
+    hist_exec = (base_prov.checker_execution_status or {}).get(checker)
     if checker not in (base_prov.checker_execution_status or {}):
         reasons.append("NEW_CHECKER_FIRST_ONBOARDING")
+    elif hist_exec not in COMPLETE_SUCCESS_STATUSES:
+        reasons.append(f"HISTORICAL_EXECUTION_NOT_COMPLETE:{hist_exec}")
+    # (2) checker version — historical present and continuous with the current.
+    hist_version = (base_prov.checker_versions or {}).get(checker)
+    cur_version = comp.get("checker_version")
+    if not hist_version or not isinstance(hist_version, str):
+        reasons.append("HISTORICAL_CHECKER_VERSION_UNKNOWN")
+    elif cur_version and hist_version != cur_version:
+        reasons.append("CHECKER_VERSION_CHANGED")
+    # (3) module coverage — historical coverage must include the finding's module.
     if not base_prov.module_coverage:
         reasons.append("BASELINE_COVERAGE_UNKNOWN")
+    elif sf.module_id is not None and sf.module_id not in base_prov.module_coverage:
+        reasons.append("HISTORICAL_MODULE_NOT_COVERED")
+    # (4) profile coverage — historical profiles must include the finding's profile.
+    if sf.profile is not None and base_prov.profiles and sf.profile not in base_prov.profiles:
+        reasons.append("HISTORICAL_PROFILE_NOT_COVERED")
+    # (5) config_digest continuity (verified when the baseline recorded one).
+    if base_md.config_digest is not None:
+        if current_config_digest is None:
+            reasons.append("CONFIG_DIGEST_UNVERIFIED")
+        elif base_md.config_digest != current_config_digest:
+            reasons.append("CONFIG_DIGEST_CHANGED")
+    # (6) ruleset_digest continuity.
+    if base_md.ruleset_digest is not None:
+        if current_ruleset_digest is None:
+            reasons.append("RULESET_DIGEST_UNVERIFIED")
+        elif base_md.ruleset_digest != current_ruleset_digest:
+            reasons.append("RULESET_DIGEST_CHANGED")
+    # (7) artifact_digest continuity for this checker (historical vs current).
+    base_ad = (base_prov.artifact_digests or {}).get(checker)
+    if base_ad is not None:
+        cur_ad = (current_artifact_digests or {}).get(checker)
+        if cur_ad is None:
+            reasons.append("HISTORICAL_ARTIFACT_DIGEST_UNVERIFIED")
+        elif base_ad != cur_ad:
+            reasons.append("ARTIFACT_DIGEST_CHANGED")
+    # (8) finding identity quality is guard #8 above (IDENTITY_NOT_RELIABLE).
+    # Scan-scope change vs the project config (task §8 negative).
     if config is not None:
         current_modules = {m.module_id for m in config.modules}
         baseline_modules = set(base_prov.module_coverage)
@@ -221,10 +265,15 @@ def _classify_current(cf: CanonicalFinding, baseline: BaselineSnapshot,
 
 def _classify_baseline_only(sf: SnapshotFinding, current_ids: set, freshness: FreshnessResult,
                             config: Any, baseline: BaselineSnapshot,
-                            identity_incomplete: frozenset = frozenset()) -> tuple:
+                            identity_incomplete: frozenset = frozenset(),
+                            current_config_digest: Optional[str] = None,
+                            current_ruleset_digest: Optional[str] = None,
+                            current_artifact_digests: Any = None) -> tuple:
     """Return (FindingTransition, Optional[UnresolvedScope]) for a baseline finding
     absent from the current reliable scan. RESOLVED only if all guards hold."""
-    ok, reasons = _resolved_guard(sf, freshness, config, baseline, identity_incomplete)
+    ok, reasons = _resolved_guard(sf, freshness, config, baseline, identity_incomplete,
+                                  current_config_digest, current_ruleset_digest,
+                                  current_artifact_digests)
     if ok:
         tr = FindingTransition(
             finding_id=sf.finding_id, checker_id=sf.checker_id, module_id=sf.module_id,
@@ -293,7 +342,10 @@ def _nonstable_transitions(current_normalization: Any, freshness: FreshnessResul
 
 
 def compare(baseline: BaselineSnapshot, current: tuple, *, freshness: FreshnessResult,
-            config: Any = None, current_normalization: Any = None) -> ComparisonResult:
+            config: Any = None, current_normalization: Any = None,
+            current_config_digest: Optional[str] = None,
+            current_ruleset_digest: Optional[str] = None,
+            current_artifact_digests: Any = None) -> ComparisonResult:
     """Read-only lifecycle compare. ``current`` is a tuple of CanonicalFinding from
     the trusted scan bundle. The formal baseline is never mutated (task §9).
 
@@ -317,7 +369,8 @@ def compare(baseline: BaselineSnapshot, current: tuple, *, freshness: FreshnessR
         if sf.finding_id is not None and sf.finding_id in current_ids:
             continue
         tr, scope = _classify_baseline_only(sf, current_ids, freshness, config, baseline,
-                                            identity_incomplete)
+                                            identity_incomplete, current_config_digest,
+                                            current_ruleset_digest, current_artifact_digests)
         transitions.append(tr)
         if scope is not None:
             unresolved.append(scope)

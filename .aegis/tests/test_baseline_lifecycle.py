@@ -1004,5 +1004,111 @@ class NormalizerCompletenessTests(unittest.TestCase):
         self.assertIn("CURRENT_NORMALIZATION_INCOMPLETE", by_id[fm.finding_id].reason)
 
 
+# ---------------------------------------------------------------------------
+# 9. Batch A / BL-02 — RESOLVED guards verify historical AND current side
+# ---------------------------------------------------------------------------
+class ResolvedGuardHistoryTests(unittest.TestCase):
+    """BL-02: the Core (not just the CLI) verifies both the historical baseline and
+    the current scan for execution status / version / module / profile coverage /
+    config_digest / ruleset_digest / artifact_digest / identity quality. Any
+    mismatch or unverifiable continuity => NOT_COMPARABLE, never RESOLVED."""
+
+    def setUp(self):
+        self.f = one_finding()
+
+    def _snap(self, *, config_digest=None, ruleset_digest=None, artifact_digests=None,
+              checker_versions=None, checker_execution_status=None, modules=("mod-a",),
+              profiles=("java-spring",), hist_profiles=None):
+        snap = make_snapshot([self.f], modules=modules, profiles=profiles)
+        md = snap.metadata
+        prov = snap.scan_provenance
+        md = dataclasses.replace(md, config_digest=config_digest, ruleset_digest=ruleset_digest)
+        over = {}
+        if artifact_digests is not None:
+            over["artifact_digests"] = artifact_digests
+        if checker_versions is not None:
+            over["checker_versions"] = checker_versions
+        if checker_execution_status is not None:
+            over["checker_execution_status"] = checker_execution_status
+        if hist_profiles is not None:
+            over["profiles"] = tuple(hist_profiles)
+        if over:
+            prov = dataclasses.replace(prov, **over)
+        return B.finalize_snapshot(dataclasses.replace(snap, metadata=md, scan_provenance=prov))
+
+    def _t(self, snap, fr=None, **kw):
+        fr = fr if fr is not None else complete_freshness()
+        res = B.compare(snap, (), freshness=fr, **kw)
+        return transitions_by_id(res)[self.f.finding_id]
+
+    def test_historical_execution_not_complete_blocks(self):
+        t = self._t(self._snap(checker_execution_status={"arch": "FAILED"}))
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("HISTORICAL_EXECUTION_NOT_COMPLETE:FAILED", t.reason)
+
+    def test_historical_version_unknown_blocks(self):
+        t = self._t(self._snap(checker_versions={}))
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("HISTORICAL_CHECKER_VERSION_UNKNOWN", t.reason)
+
+    def test_checker_version_changed_blocks(self):
+        fr = with_checker(complete_freshness(), "arch", checker_version="2.0")
+        t = self._t(self._snap(checker_versions={"arch": "1.0"}), fr)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CHECKER_VERSION_CHANGED", t.reason)
+
+    def test_historical_module_not_covered_blocks(self):
+        t = self._t(self._snap(modules=("mod-b",)))   # finding module is mod-a
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("HISTORICAL_MODULE_NOT_COVERED", t.reason)
+
+    def test_historical_profile_not_covered_blocks(self):
+        t = self._t(self._snap(hist_profiles=("other-profile",)))  # finding profile java-spring
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("HISTORICAL_PROFILE_NOT_COVERED", t.reason)
+
+    def test_config_digest_changed_blocks(self):
+        t = self._t(self._snap(config_digest="cfg-A"), current_config_digest="cfg-B")
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CONFIG_DIGEST_CHANGED", t.reason)
+
+    def test_config_digest_unverified_blocks(self):
+        t = self._t(self._snap(config_digest="cfg-A"), current_config_digest=None)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CONFIG_DIGEST_UNVERIFIED", t.reason)
+
+    def test_config_digest_match_resolved(self):
+        t = self._t(self._snap(config_digest="cfg-A"), current_config_digest="cfg-A")
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_ruleset_digest_changed_blocks(self):
+        t = self._t(self._snap(ruleset_digest="rs-A"), current_ruleset_digest="rs-B")
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("RULESET_DIGEST_CHANGED", t.reason)
+
+    def test_artifact_digest_changed_blocks(self):
+        t = self._t(self._snap(artifact_digests={"arch": "aart1:" + "a" * 64}),
+                    current_artifact_digests={"arch": "aart1:" + "b" * 64})
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("ARTIFACT_DIGEST_CHANGED", t.reason)
+
+    def test_artifact_digest_unverified_blocks(self):
+        t = self._t(self._snap(artifact_digests={"arch": "aart1:" + "a" * 64}),
+                    current_artifact_digests=None)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("HISTORICAL_ARTIFACT_DIGEST_UNVERIFIED", t.reason)
+
+    def test_artifact_digest_match_resolved(self):
+        d = {"arch": "aart1:" + "a" * 64}
+        t = self._t(self._snap(artifact_digests=d), current_artifact_digests=d)
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_no_digests_recorded_still_resolved_backward_compat(self):
+        # make_snapshot records config/ruleset=None, artifact_digests={} => nothing to
+        # verify => RESOLVED preserved (the 80 prior tests rely on this).
+        t = self._t(make_snapshot([self.f]))
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
