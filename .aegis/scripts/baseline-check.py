@@ -239,10 +239,25 @@ def compare_baseline(config_path=None, manifest_path=None):
                "reason": "MANIFEST_UNREADABLE", "issues": [i.to_dict() for i in missues]})
         return 2
     fr = B.validate_scan_bundle(bundle, expected_project_id=cfg.project_id, config=cfg)
-    if not fr.ok:
-        _emit({"command": "compare", "status": fr.status, "reason": "SCAN_NOT_TRUSTED_OR_INCOMPLETE",
-               "freshness": fr.to_dict(), "manifest_issues": [i.to_dict() for i in missues]})
+    # BL-05: a GLOBALLY untrusted manifest yields NO trusted lifecycle conclusion.
+    # NOT_COMPARABLE (project mismatch / mixed scan round / stale-tampered artifact)
+    # and missing trusted provenance both abort before any comparison is emitted.
+    if fr.status == B.SCAN_NOT_COMPARABLE:
+        _emit({"command": "compare", "status": fr.status, "reason": "MANIFEST_UNTRUSTED",
+               "freshness": fr.to_dict(), "manifest_issues": [i.to_dict() for i in missues],
+               "note": "global ScanManifest untrusted; no trusted lifecycle conclusion is produced"})
         return 2
+    if not fr.provenance_complete:
+        _emit({"command": "compare", "status": fr.status, "reason": "PROVENANCE_UNTRUSTED",
+               "freshness": fr.to_dict(), "manifest_issues": [i.to_dict() for i in missues],
+               "note": "no trusted scan provenance (scan_id/source_commit/working_tree_fingerprint); "
+                       "no trusted lifecycle conclusion is produced"})
+        return 2
+    # Provenance is trusted: compare PER-CHECKER. Complete checkers compare normally
+    # (their absent baseline findings may RESOLVE); an incomplete/BLOCKED checker's
+    # baseline findings are withheld as NOT_COMPARABLE by the Core RESOLVED guard.
+    # A single artifact failure (missues) only affects its own checker — other valid
+    # artifacts are still compared (BL-04 isolation). Overall stays INCOMPLETE.
     current = []
     norm_results = {}
     for checker, artifact in bundle.artifacts.items():
@@ -266,8 +281,18 @@ def compare_baseline(config_path=None, manifest_path=None):
         print(f"NEW_BROKEN_REFERENCE: {cmp.counts['NEW']} new finding(s) vs formal baseline")
     if cmp.counts.get("MODIFIED", 0):
         print(f"EXISTING_EXPANDED: {cmp.counts['MODIFIED']} modified finding(s) vs formal baseline")
-    _emit({"command": "compare", "status": "OK", "comparison": cmp.to_dict()})
-    return 0
+    if fr.ok and not missues:
+        _emit({"command": "compare", "status": "OK", "comparison": cmp.to_dict()})
+        return 0
+    # BL-05 partial comparison: overall INCOMPLETE, exit 2 (never PASS), but the
+    # per-checker comparison IS emitted so complete scopes remain observable and
+    # incomplete scopes are explicitly NOT_COMPARABLE (never silently dropped).
+    _emit({"command": "compare", "status": fr.status, "reason": "CHECKER_INCOMPLETE",
+           "comparison": cmp.to_dict(), "freshness": fr.to_dict(),
+           "manifest_issues": [i.to_dict() for i in missues],
+           "note": "partial comparison: complete checkers compared; incomplete checker scopes "
+                   "NOT_COMPARABLE; overall INCOMPLETE; compare cannot PASS"})
+    return 2
 
 
 # ---- 3. Eight-Scenario Test Matrix ----

@@ -1340,5 +1340,137 @@ class ScanManifestSecurityTests(unittest.TestCase):
         self.assertEqual(set(bundle.artifacts), set(ALL_CHECKERS))
 
 
+# ---------------------------------------------------------------------------
+# 12. Batch A / BL-05 — checker-level independent completeness (Core)
+# ---------------------------------------------------------------------------
+class PartialCheckerComparisonTests(unittest.TestCase):
+    """BL-05: complete checkers compare (RESOLVED) while a BLOCKED/missing checker's
+    historical findings stay NOT_COMPARABLE; overall INCOMPLETE. A globally untrusted
+    manifest (NOT_COMPARABLE / provenance incomplete) withholds ALL RESOLVED."""
+
+    def _mixed_baseline(self):
+        base = make_snapshot([one_finding()], checkers=ALL_CHECKERS)
+        sf_arch = base.findings[0]
+        extra = tuple(dataclasses.replace(sf_arch, checker_id=c, finding_id="afid1:" + h * 64)
+                      for c, h in (("mapper", "b"), ("health", "c"), ("asset", "d")))
+        return B.finalize_snapshot(dataclasses.replace(base, findings=(sf_arch,) + extra))
+
+    def _blocked_mapper_freshness(self):
+        fr = with_checker(complete_freshness(), "mapper", execution_status="BLOCKED",
+                          reasons=("EXECUTION_NOT_COMPLETE:BLOCKED",), complete=False)
+        return dataclasses.replace(fr, status=B.SCAN_INCOMPLETE)
+
+    def test_complete_checkers_resolved_blocked_mapper_not_comparable(self):
+        res = B.compare(self._mixed_baseline(), (), freshness=self._blocked_mapper_freshness())
+        by_checker = {t.checker_id: t for t in res.finding_transition if t.finding_id}
+        self.assertEqual(res.scan_state, B.SCAN_INCOMPLETE)
+        for c in ("arch", "health", "asset"):
+            self.assertEqual(by_checker[c].transition, B.TRANSITION_RESOLVED, c)
+        self.assertEqual(by_checker["mapper"].transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("EXECUTION_NOT_COMPLETE:BLOCKED", by_checker["mapper"].reason)
+        self.assertEqual(res.counts.get(B.TRANSITION_RESOLVED), 3)
+        self.assertEqual(res.counts.get(B.TRANSITION_NOT_COMPARABLE), 1)
+        self.assertTrue(any(u.checker_id == "mapper" for u in res.unresolved_scope))
+        self.assertFalse(any(u.checker_id in ("arch", "health", "asset") for u in res.unresolved_scope))
+
+    def test_missing_checker_not_comparable_others_resolved(self):
+        fr = with_checker(complete_freshness(), "mapper", reasons=("CHECKER_MISSING",),
+                          complete=False, execution_status=None)
+        fr = dataclasses.replace(fr, status=B.SCAN_INCOMPLETE)
+        res = B.compare(self._mixed_baseline(), (), freshness=fr)
+        by_checker = {t.checker_id: t for t in res.finding_transition if t.finding_id}
+        self.assertEqual(by_checker["mapper"].transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CHECKER_MISSING", by_checker["mapper"].reason)
+        self.assertEqual(by_checker["arch"].transition, B.TRANSITION_RESOLVED)
+
+    def test_global_not_comparable_withholds_all_resolved(self):
+        fr = dataclasses.replace(complete_freshness(), status=B.SCAN_NOT_COMPARABLE)
+        res = B.compare(self._mixed_baseline(), (), freshness=fr)
+        self.assertEqual(res.scan_state, B.SCAN_NOT_COMPARABLE)
+        self.assertEqual(res.counts.get(B.TRANSITION_RESOLVED, 0), 0)
+        for t in res.finding_transition:
+            if t.finding_id:
+                self.assertNotEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_provenance_incomplete_withholds_all_resolved(self):
+        fr = dataclasses.replace(complete_freshness(), provenance_complete=False,
+                                 status=B.SCAN_INCOMPLETE)
+        res = B.compare(self._mixed_baseline(), (), freshness=fr)
+        self.assertEqual(res.counts.get(B.TRANSITION_RESOLVED, 0), 0)
+
+
+# ---------------------------------------------------------------------------
+# 13. Batch A / BL-05 — partial checker comparison via the real CLI subprocess
+# ---------------------------------------------------------------------------
+class PartialCheckerCliTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aegis-bl05-cli-")
+        self.tmp = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+
+    def _mixed_baseline(self):
+        base = make_snapshot([one_finding()], checkers=ALL_CHECKERS)
+        sf_arch = base.findings[0]
+        extra = tuple(dataclasses.replace(sf_arch, checker_id=c, finding_id="afid1:" + h * 64)
+                      for c, h in (("mapper", "b"), ("health", "c"), ("asset", "d")))
+        return B.finalize_snapshot(dataclasses.replace(base, findings=(sf_arch,) + extra))
+
+    def _blocked_mapper_manifest(self):
+        mp = write_manifest(self.tmp, full_artifacts([]))
+        raw = yaml.safe_load(mp.read_text())
+        raw["checker_execution_status"]["mapper"] = "BLOCKED"
+        mp.write_text(yaml.safe_dump(raw, sort_keys=False))
+        return mp
+
+    def test_partial_comparison_exit2_incomplete_with_per_checker_result(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, self._mixed_baseline())
+        self._blocked_mapper_manifest()
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        out = cli_json(proc.stdout)
+        self.assertEqual(out["status"], B.SCAN_INCOMPLETE)
+        self.assertEqual(out["reason"], "CHECKER_INCOMPLETE")
+        self.assertIn("comparison", out)
+        comp = out["comparison"]
+        self.assertEqual(comp["scan_state"], B.SCAN_INCOMPLETE)
+        by_checker = {t["checker_id"]: t for t in comp["finding_transition"] if t["finding_id"]}
+        for c in ("arch", "health", "asset"):
+            self.assertEqual(by_checker[c]["transition"], B.TRANSITION_RESOLVED, c)
+        self.assertEqual(by_checker["mapper"]["transition"], B.TRANSITION_NOT_COMPARABLE)
+        self.assertFalse(out["freshness"]["checker_completeness"]["mapper"]["complete"])
+        self.assertTrue(out["freshness"]["checker_completeness"]["arch"]["complete"])
+
+    def test_global_untrusted_manifest_no_comparison(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, self._mixed_baseline())
+        mp = write_manifest(self.tmp, full_artifacts([]))
+        raw = yaml.safe_load(mp.read_text())
+        raw["artifact_digests"]["arch"] = "aart1:" + "0" * 64   # stale => NOT_COMPARABLE
+        mp.write_text(yaml.safe_dump(raw, sort_keys=False))
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2)
+        out = cli_json(proc.stdout)
+        self.assertEqual(out["status"], B.SCAN_NOT_COMPARABLE)
+        self.assertEqual(out["reason"], "MANIFEST_UNTRUSTED")
+        self.assertNotIn("comparison", out)
+
+    def test_untrusted_provenance_no_comparison(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, self._mixed_baseline())
+        mp = write_manifest(self.tmp, full_artifacts([]))
+        raw = yaml.safe_load(mp.read_text())
+        raw["scan_id"] = None                       # provenance missing => untrusted
+        mp.write_text(yaml.safe_dump(raw, sort_keys=False))
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2)
+        out = cli_json(proc.stdout)
+        self.assertEqual(out["reason"], "PROVENANCE_UNTRUSTED")
+        self.assertNotIn("comparison", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
