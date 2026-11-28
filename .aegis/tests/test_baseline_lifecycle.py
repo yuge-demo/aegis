@@ -1409,11 +1409,25 @@ class PartialCheckerCliTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
 
     def _mixed_baseline(self):
+        # AD-10: the CLI now computes current config/ruleset digests locally, so a
+        # baseline expected to RESOLVE must carry COMPLETE provenance (AD-09):
+        # matching config/ruleset digests + per-checker artifact digests. Only the
+        # fixture gains complete provenance; every assertion below is unchanged.
+        cfg = load_config(Path(self.tmp) / ".aegis" / "aegis-project.yaml").config
+        assert cfg is not None
+        arts = full_artifacts([])
+        adigests = {c: _artifact_digest(arts[c]) for c in ALL_CHECKERS}
         base = make_snapshot([one_finding()], checkers=ALL_CHECKERS)
         sf_arch = base.findings[0]
         extra = tuple(dataclasses.replace(sf_arch, checker_id=c, finding_id="afid1:" + h * 64)
                       for c, h in (("mapper", "b"), ("health", "c"), ("asset", "d")))
-        return B.finalize_snapshot(dataclasses.replace(base, findings=(sf_arch,) + extra))
+        md = dataclasses.replace(
+            base.metadata, config_digest=B.compute_config_digest(cfg),
+            ruleset_digest=B.compute_ruleset_digest(
+                cfg.governance.applicable_profiles, aegis_dir=_AEGIS_DIR))
+        prov = dataclasses.replace(base.scan_provenance, artifact_digests=adigests)
+        return B.finalize_snapshot(dataclasses.replace(
+            base, findings=(sf_arch,) + extra, metadata=md, scan_provenance=prov))
 
     def _blocked_mapper_manifest(self):
         mp = write_manifest(self.tmp, full_artifacts([]))
@@ -1470,6 +1484,302 @@ class PartialCheckerCliTests(unittest.TestCase):
         out = cli_json(proc.stdout)
         self.assertEqual(out["reason"], "PROVENANCE_UNTRUSTED")
         self.assertNotIn("comparison", out)
+
+
+# ---------------------------------------------------------------------------
+# 14. P2-E.2.2 — BL-06 / BL-07 / BL-08 + AD-09 historical provenance strictness
+# ---------------------------------------------------------------------------
+CFG_A, CFG_B = "a" * 64, "b" * 64
+RS_A, RS_B = "c" * 64, "d" * 64
+ART_A, ART_B = "aart1:" + "e" * 64, "aart1:" + "f" * 64
+
+
+def _is_hex64(d):
+    return isinstance(d, str) and len(d) == 64 and all(c in "0123456789abcdef" for c in d)
+
+
+class ProvenanceStrictnessTests(unittest.TestCase):
+    """BL-06 (current checker version), BL-07 (provable historical profile
+    coverage), BL-08/AD-09 (digest continuity + Legacy Compatibility Path). The
+    Lifecycle Core must block independently of the CLI / freshness 'complete' flag."""
+
+    def setUp(self):
+        self.f = one_finding()
+        self.base = make_snapshot([self.f])
+
+    def _snap(self, config_digest=None, ruleset_digest=None, artifact_digests=None,
+              checker_versions=None, hist_profiles=None):
+        snap = make_snapshot([self.f])
+        md = dataclasses.replace(snap.metadata, config_digest=config_digest,
+                                 ruleset_digest=ruleset_digest)
+        over = {}
+        if artifact_digests is not None:
+            over["artifact_digests"] = artifact_digests
+        if checker_versions is not None:
+            over["checker_versions"] = checker_versions
+        if hist_profiles is not None:
+            over["profiles"] = hist_profiles
+        prov = dataclasses.replace(snap.scan_provenance, **over) if over else snap.scan_provenance
+        return B.finalize_snapshot(dataclasses.replace(snap, metadata=md, scan_provenance=prov))
+
+    def _t(self, snap=None, fr=None, **kw):
+        res = B.compare(snap if snap is not None else self.base, (),
+                        freshness=fr if fr is not None else complete_freshness(), **kw)
+        return transitions_by_id(res)[self.f.finding_id]
+
+    # --- BL-06: current checker version must be valid (not only historical) ---
+    def test_current_checker_version_missing_blocks(self):           # §7.1
+        fr = complete_freshness()
+        comp = {c: dict(v) for c, v in fr.checker_completeness.items()}
+        del comp["arch"]["checker_version"]
+        fr = dataclasses.replace(fr, checker_completeness=comp)
+        t = self._t(fr=fr)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_CHECKER_VERSION_UNKNOWN", t.reason)
+
+    def test_current_checker_version_none_blocks(self):              # §7.2
+        t = self._t(fr=with_checker(complete_freshness(), "arch", checker_version=None))
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_CHECKER_VERSION_UNKNOWN", t.reason)
+
+    def test_current_checker_version_wrong_type_blocks(self):        # §7.3
+        t = self._t(fr=with_checker(complete_freshness(), "arch", checker_version=123))
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CHECKER_VERSION_INVALID", t.reason)
+
+    def test_current_checker_version_blank_blocks(self):
+        t = self._t(fr=with_checker(complete_freshness(), "arch", checker_version="   "))
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CHECKER_VERSION_INVALID", t.reason)
+
+    # --- BL-07: historical profile coverage must be provable ---
+    def test_historical_profiles_missing_blocks(self):               # §7.4
+        snap = make_snapshot([self.f])
+        prov = dataclasses.replace(snap.scan_provenance, profiles=None)
+        snap = B.finalize_snapshot(dataclasses.replace(snap, scan_provenance=prov))
+        t = self._t(snap)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("BASELINE_PROFILE_COVERAGE_UNKNOWN", t.reason)
+
+    def test_historical_profiles_empty_blocks(self):                 # §7.5
+        t = self._t(self._snap(hist_profiles=()))
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("BASELINE_PROFILE_COVERAGE_UNKNOWN", t.reason)
+
+    def test_historical_profiles_wrong_type_blocks(self):
+        t = self._t(self._snap(hist_profiles="java-spring"))         # str, not a list
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("BASELINE_PROFILE_COVERAGE_UNKNOWN", t.reason)
+
+    def test_historical_profile_not_covered_blocks(self):            # §7.6
+        t = self._t(self._snap(hist_profiles=("other-profile",)))
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("HISTORICAL_PROFILE_NOT_COVERED", t.reason)
+
+    def test_current_profile_coverage_empty_blocks(self):
+        t = self._t(fr=complete_freshness(profiles=()))
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("PROFILE_NOT_COVERED", t.reason)
+
+    # --- BL-08 / AD-09: digest continuity per dimension ---
+    def test_config_digest_both_absent_legacy_resolved(self):        # §7.7
+        snap = self._snap(ruleset_digest=RS_A, artifact_digests={"arch": ART_A})
+        t = self._t(snap, current_ruleset_digest=RS_A, current_artifact_digests={"arch": ART_A})
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_ruleset_digest_both_absent_legacy_resolved(self):       # §7.8
+        snap = self._snap(config_digest=CFG_A, artifact_digests={"arch": ART_A})
+        t = self._t(snap, current_config_digest=CFG_A, current_artifact_digests={"arch": ART_A})
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_artifact_digest_both_absent_legacy_resolved(self):      # §7.9
+        snap = self._snap(config_digest=CFG_A, ruleset_digest=RS_A)
+        t = self._t(snap, current_config_digest=CFG_A, current_ruleset_digest=RS_A)
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_all_digests_absent_legacy_compat_resolved(self):        # AD-09 test 1
+        t = self._t(self._snap())                                    # nothing recorded, none current
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_legacy_compat_does_not_bypass_other_guards(self):       # AD-09: not auto-success
+        # both digests absent (legacy) BUT current version invalid => still blocked
+        t = self._t(self._snap(), fr=with_checker(complete_freshness(), "arch", checker_version=None))
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_CHECKER_VERSION_UNKNOWN", t.reason)
+
+    def test_historical_digest_missing_current_present_blocks(self):  # §7.10 / AD-09 test 2
+        t = self._t(self._snap(config_digest=None), current_config_digest=CFG_A)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("HISTORICAL_PROVENANCE_INCOMPLETE", t.reason)
+
+    def test_current_digest_missing_historical_present_blocks(self):  # §7.11 / AD-09 test 3
+        t = self._t(self._snap(config_digest=CFG_A), current_config_digest=None)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_PROVENANCE_INCOMPLETE", t.reason)
+
+    def test_digest_malformed_blocks(self):                          # §7.12
+        t = self._t(self._snap(config_digest=123), current_config_digest=CFG_A)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("PROVENANCE_INVALID", t.reason)
+
+    def test_digest_blank_malformed_blocks(self):
+        t = self._t(self._snap(ruleset_digest="  "), current_ruleset_digest=RS_A)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("PROVENANCE_INVALID", t.reason)
+
+    def test_config_digest_mismatch_blocks(self):                    # §7.13 / AD-09 test 5
+        t = self._t(self._snap(config_digest=CFG_A), current_config_digest=CFG_B)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CONFIG_DIGEST_CHANGED", t.reason)
+
+    def test_ruleset_digest_mismatch_blocks(self):
+        t = self._t(self._snap(ruleset_digest=RS_A), current_ruleset_digest=RS_B)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("RULESET_DIGEST_CHANGED", t.reason)
+
+    def test_artifact_digest_mismatch_blocks(self):
+        t = self._t(self._snap(artifact_digests={"arch": ART_A}),
+                    current_artifact_digests={"arch": ART_B})
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("ARTIFACT_DIGEST_CHANGED", t.reason)
+
+    def test_all_provenance_complete_resolved(self):                 # §7.14 / AD-09 test 4
+        snap = self._snap(config_digest=CFG_A, ruleset_digest=RS_A, artifact_digests={"arch": ART_A})
+        t = self._t(snap, current_config_digest=CFG_A, current_ruleset_digest=RS_A,
+                    current_artifact_digests={"arch": ART_A})
+        self.assertEqual(t.transition, B.TRANSITION_RESOLVED)
+
+    def test_mapper_incomplete_others_resolved_with_digests(self):   # §7.15
+        base = make_snapshot([one_finding()], checkers=ALL_CHECKERS)
+        sf_arch = base.findings[0]
+        extra = tuple(dataclasses.replace(sf_arch, checker_id=c, finding_id="afid1:" + h * 64)
+                      for c, h in (("mapper", "b"), ("health", "c"), ("asset", "d")))
+        md = dataclasses.replace(base.metadata, config_digest=CFG_A, ruleset_digest=RS_A)
+        prov = dataclasses.replace(base.scan_provenance,
+                                   artifact_digests={c: ART_A for c in ALL_CHECKERS})
+        snap = B.finalize_snapshot(dataclasses.replace(
+            base, findings=(sf_arch,) + extra, metadata=md, scan_provenance=prov))
+        fr = with_checker(complete_freshness(), "mapper", execution_status="BLOCKED",
+                          reasons=("EXECUTION_NOT_COMPLETE:BLOCKED",), complete=False)
+        fr = dataclasses.replace(fr, status=B.SCAN_INCOMPLETE)
+        res = B.compare(snap, (), freshness=fr, current_config_digest=CFG_A,
+                        current_ruleset_digest=RS_A,
+                        current_artifact_digests={c: ART_A for c in ALL_CHECKERS})
+        by_checker = {t.checker_id: t for t in res.finding_transition if t.finding_id}
+        for c in ("arch", "health", "asset"):
+            self.assertEqual(by_checker[c].transition, B.TRANSITION_RESOLVED, c)
+        self.assertEqual(by_checker["mapper"].transition, B.TRANSITION_NOT_COMPARABLE)
+
+    def test_old_incomplete_baseline_not_auto_backfilled(self):      # §7.16
+        snap = self._snap()                                          # legacy: no digests
+        res = B.compare(snap, (), freshness=complete_freshness(), current_config_digest=CFG_A,
+                        current_ruleset_digest=RS_A, current_artifact_digests={"arch": ART_A})
+        t = transitions_by_id(res)[self.f.finding_id]
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("HISTORICAL_PROVENANCE_INCOMPLETE", t.reason)
+        # the legacy baseline is NEVER auto-computed / modified
+        self.assertIsNone(snap.metadata.config_digest)
+        self.assertIsNone(snap.metadata.ruleset_digest)
+        self.assertEqual(dict(snap.scan_provenance.artifact_digests), {})
+
+    def test_core_api_direct_call_cannot_bypass_guard(self):         # §7.17
+        # freshness claims COMPLETE, but current version is None and historical
+        # config digest has no current counterpart => Core blocks on its own.
+        fr = with_checker(complete_freshness(), "arch", checker_version=None)
+        t = self._t(self._snap(config_digest=CFG_A), fr=fr, current_config_digest=None)
+        self.assertEqual(t.transition, B.TRANSITION_NOT_COMPARABLE)
+        self.assertIn("CURRENT_CHECKER_VERSION_UNKNOWN", t.reason)
+        self.assertIn("CURRENT_PROVENANCE_INCOMPLETE", t.reason)
+
+
+# ---------------------------------------------------------------------------
+# 15. P2-E.2.2 — AD-10 deterministic local digests + AD-09 new-baseline seal
+# ---------------------------------------------------------------------------
+class LocalDigestTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aegis-ad10-")
+        self.tmp = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+
+    def _cfg(self, **kw):
+        cfg = load_config(write_config(self.tmp, **kw)).config
+        assert cfg is not None
+        return cfg
+
+    def test_new_baseline_without_digests_rejected(self):            # AD-09 test 6
+        snap = make_snapshot([one_finding()])
+        sealed, issues = B.seal_new_baseline(snap, config_digest=None, ruleset_digest=None,
+                                             artifact_digests={})
+        self.assertIsNone(sealed)
+        self.assertIn("NEW_BASELINE_CONFIG_DIGEST_REQUIRED", issues)
+        self.assertIn("NEW_BASELINE_RULESET_DIGEST_REQUIRED", issues)
+        self.assertIn("NEW_BASELINE_ARTIFACT_DIGEST_REQUIRED:arch", issues)
+
+    def test_new_baseline_malformed_digest_rejected(self):
+        snap = make_snapshot([one_finding()])
+        sealed, issues = B.seal_new_baseline(snap, config_digest="cfg-A", ruleset_digest=RS_A,
+                                             artifact_digests={"arch": ART_A})
+        self.assertIsNone(sealed)
+        self.assertIn("NEW_BASELINE_CONFIG_DIGEST_REQUIRED", issues)
+
+    def test_new_baseline_complete_digests_sealed(self):
+        snap = make_snapshot([one_finding()])
+        sealed, issues = B.seal_new_baseline(snap, config_digest=CFG_A, ruleset_digest=RS_A,
+                                             artifact_digests={"arch": ART_A})
+        self.assertEqual(issues, ())
+        self.assertIsNotNone(sealed)
+        self.assertEqual(sealed.metadata.config_digest, CFG_A)
+        self.assertEqual(sealed.metadata.ruleset_digest, RS_A)
+        self.assertEqual(sealed.scan_provenance.artifact_digests["arch"], ART_A)
+
+    def test_config_digest_deterministic(self):                      # AD-10 test 7
+        cfg = self._cfg()
+        d1 = B.compute_config_digest(cfg)
+        d2 = B.compute_config_digest(self._cfg())                    # fresh load, same config
+        self.assertTrue(_is_hex64(d1))
+        self.assertEqual(d1, d2)
+
+    def test_ruleset_digest_deterministic(self):                     # AD-10 test 8
+        d1 = B.compute_ruleset_digest(["java-spring"], aegis_dir=_AEGIS_DIR)
+        d2 = B.compute_ruleset_digest(["java-spring"], aegis_dir=_AEGIS_DIR)
+        self.assertTrue(_is_hex64(d1))
+        self.assertEqual(d1, d2)
+
+    def test_config_change_changes_digest(self):                     # AD-10 test 9
+        d_a = B.compute_config_digest(self._cfg(modules=("mod-a",)))
+        d_b = B.compute_config_digest(self._cfg(modules=("mod-a", "mod-b")))
+        d_c = B.compute_config_digest(self._cfg(profiles=("java-spring", "vue-typescript")))
+        self.assertNotEqual(d_a, d_b)
+        self.assertNotEqual(d_a, d_c)
+
+    def test_ruleset_change_changes_digest(self):                    # AD-10 test 10
+        with tempfile.TemporaryDirectory(prefix="aegis-ruleset-") as ad:
+            ad = Path(ad)
+            (ad / "governance" / "profiles" / "java-spring").mkdir(parents=True)
+            (ad / "standards").mkdir()
+            (ad / "policies").mkdir()
+            (ad / "governance" / "registry.yaml").write_text("version: 1\n", encoding="utf-8")
+            (ad / "standards" / "testing.md").write_text("# rules v1\n", encoding="utf-8")
+            (ad / "policies" / "risk-tiering.yaml").write_text("tiers: []\n", encoding="utf-8")
+            (ad / "governance" / "profiles" / "java-spring" / "profile.yaml").write_text(
+                "stack: java\n", encoding="utf-8")
+            d1 = B.compute_ruleset_digest(["java-spring"], aegis_dir=ad)
+            d1_again = B.compute_ruleset_digest(["java-spring"], aegis_dir=ad)
+            self.assertEqual(d1, d1_again)                           # deterministic
+            (ad / "standards" / "testing.md").write_text("# rules v2 CHANGED\n", encoding="utf-8")
+            d2 = B.compute_ruleset_digest(["java-spring"], aegis_dir=ad)
+            self.assertNotEqual(d1, d2)                              # substantive rule change
+            d3 = B.compute_ruleset_digest([], aegis_dir=ad)
+            self.assertNotEqual(d1, d3)                              # profile set change
+
+    def test_config_digest_no_absolute_paths(self):
+        # AD-10: payload paths are project-relative, never machine absolute.
+        payload = B.config_digest_payload(self._cfg())
+        for m in payload["modules"]:
+            for key in ("module_path",):
+                self.assertFalse(str(m[key]).startswith("/"), m[key])
+            for root in m["source_roots"]:
+                self.assertFalse(root.startswith("/"), root)
 
 
 if __name__ == "__main__":

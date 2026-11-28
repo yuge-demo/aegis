@@ -270,11 +270,19 @@ def compare_baseline(config_path=None, manifest_path=None):
     # INCOMPLETE provenance) so non-stable findings are not silently dropped and an
     # incomplete checker cannot drive RESOLVED.
     # BL-02: pass the current per-checker artifact digests so the Core verifies
-    # historical-vs-current continuity. config/ruleset digests are supplied by the
-    # P2-F orchestration layer (not fabricated here); None => Core skips that check
-    # only when the baseline also recorded none.
+    # historical-vs-current continuity.
+    # AD-10: current config/ruleset digests. P2-F is not yet implemented, so compute
+    # them deterministically from the VALIDATED config + enabled rule-definition
+    # files (no cwd guessing, no machine absolute paths, no timestamps, no temp
+    # files). When P2-F lands, a verified ScanManifest digest takes precedence.
+    aegis_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cur_cfg_digest = getattr(bundle, "config_digest", None) or B.compute_config_digest(cfg)
+    cur_ruleset_digest = getattr(bundle, "ruleset_digest", None) or B.compute_ruleset_digest(
+        cfg.governance.applicable_profiles, aegis_dir=aegis_dir)
     cmp = B.compare(bres.snapshot, tuple(current), freshness=fr, config=cfg,
                     current_normalization=norm_results,
+                    current_config_digest=cur_cfg_digest,
+                    current_ruleset_digest=cur_ruleset_digest,
                     current_artifact_digests=thaw(bundle.artifact_digests))
     # Legacy gate-check REVIEW tokens (gate-check.py is unchanged; it scans stdout).
     if cmp.counts.get("NEW", 0):

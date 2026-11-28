@@ -110,12 +110,42 @@ class ComparisonResult:
         }
 
 
+def _prov_format_ok(value: Any) -> bool:
+    """Loose provenance format check for continuity: a non-empty string. Legacy
+    placeholder digests (e.g. 'cfg-A') stay comparable; a wrong type / blank value
+    is a format error. (NEW-baseline creation uses the strict 64-hex check in
+    core.baseline.provenance.seal_new_baseline — a different, stricter gate.)"""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _digest_continuity(hist: Any, cur: Any, changed_reason: str,
+                       legacy_unverified_reason: str) -> tuple:
+    """AD-09 per-dimension digest continuity. Returns blocker reasons (empty = ok).
+
+    both absent -> Legacy Compatibility Path (NOT auto-success; all other guards
+    still apply); one absent -> NOT_COMPARABLE; malformed -> PROVENANCE_INVALID;
+    mismatch -> changed_reason. The legacy unverified reason name is retained
+    alongside CURRENT_PROVENANCE_INCOMPLETE for backward compatibility."""
+    if hist is None and cur is None:
+        return ()                                   # Legacy Compatibility Path
+    if hist is None:
+        return ("HISTORICAL_PROVENANCE_INCOMPLETE",)
+    if cur is None:
+        return ("CURRENT_PROVENANCE_INCOMPLETE", legacy_unverified_reason)
+    if not _prov_format_ok(hist) or not _prov_format_ok(cur):
+        return ("PROVENANCE_INVALID",)
+    if hist != cur:
+        return (changed_reason,)
+    return ()
+
+
 def _resolved_guard(sf: SnapshotFinding, freshness: FreshnessResult, config: Any,
                     baseline: BaselineSnapshot, identity_incomplete: frozenset = frozenset(),
                     current_config_digest: Optional[str] = None,
                     current_ruleset_digest: Optional[str] = None,
                     current_artifact_digests: Any = None) -> tuple:
-    """The conjunctive RESOLVED guards (task §8 + Batch A BL-01/BL-02). Returns
+    """The conjunctive RESOLVED guards (task §8 + Batch A BL-01/BL-02 + P2-E.2.2
+    BL-06/BL-07/BL-08 + AD-09). Returns
     (ok, reasons). ALL must hold; any failure blocks RESOLVED for this finding's
     own checker/module/profile scope. ``identity_incomplete`` is the set of
     checkers whose CURRENT normalization is not fully complete (BL-01): a checker
@@ -149,8 +179,11 @@ def _resolved_guard(sf: SnapshotFinding, freshness: FreshnessResult, config: Any
     # 4. the finding's module was scanned (project-level findings need full coverage)
     if sf.module_id is not None and sf.module_id not in freshness.modules_covered:
         reasons.append("MODULE_NOT_SCANNED")
-    # 5. the finding's profile was enabled and completed
-    if sf.profile is not None and sf.profile not in freshness.profiles_covered:
+    # 5. the finding's profile was enabled and completed (BL-07: an empty current
+    # profile coverage is incomplete — never interpreted as full coverage).
+    if not freshness.profiles_covered:
+        reasons.append("PROFILE_NOT_COVERED")
+    elif sf.profile is not None and sf.profile not in freshness.profiles_covered:
         reasons.append("PROFILE_NOT_COVERED")
     # 6. ScanManifest consistent with the current scan (no cross-round / project mismatch)
     if freshness.status == SCAN_NOT_COMPARABLE or not freshness.provenance_complete:
@@ -168,41 +201,49 @@ def _resolved_guard(sf: SnapshotFinding, freshness: FreshnessResult, config: Any
         reasons.append("NEW_CHECKER_FIRST_ONBOARDING")
     elif hist_exec not in COMPLETE_SUCCESS_STATUSES:
         reasons.append(f"HISTORICAL_EXECUTION_NOT_COMPLETE:{hist_exec}")
-    # (2) checker version — historical present and continuous with the current.
+    # (2) checker version — BL-06: BOTH historical and current must be known and
+    # well-formed; never check only the historical version. A missing/None current
+    # version => CURRENT_CHECKER_VERSION_UNKNOWN; wrong type / blank =>
+    # CHECKER_VERSION_INVALID. Continuity still requires historical == current.
     hist_version = (base_prov.checker_versions or {}).get(checker)
     cur_version = comp.get("checker_version")
     if not hist_version or not isinstance(hist_version, str):
         reasons.append("HISTORICAL_CHECKER_VERSION_UNKNOWN")
-    elif cur_version and hist_version != cur_version:
+    if cur_version is None:
+        reasons.append("CURRENT_CHECKER_VERSION_UNKNOWN")
+    elif not isinstance(cur_version, str) or not cur_version.strip():
+        reasons.append("CHECKER_VERSION_INVALID")
+    if (hist_version and isinstance(hist_version, str)
+            and isinstance(cur_version, str) and cur_version.strip()
+            and hist_version != cur_version):
         reasons.append("CHECKER_VERSION_CHANGED")
     # (3) module coverage — historical coverage must include the finding's module.
     if not base_prov.module_coverage:
         reasons.append("BASELINE_COVERAGE_UNKNOWN")
     elif sf.module_id is not None and sf.module_id not in base_prov.module_coverage:
         reasons.append("HISTORICAL_MODULE_NOT_COVERED")
-    # (4) profile coverage — historical profiles must include the finding's profile.
-    if sf.profile is not None and base_prov.profiles and sf.profile not in base_prov.profiles:
+    # (4) profile coverage — BL-07: historical profile coverage must be PROVABLE.
+    # A missing / empty / wrong-type historical profile list is NEVER treated as
+    # full coverage; the target profile must lie inside the historical range.
+    hist_profiles = base_prov.profiles
+    if (not isinstance(hist_profiles, (tuple, list)) or not hist_profiles
+            or any(not isinstance(p, str) for p in hist_profiles)):
+        reasons.append("BASELINE_PROFILE_COVERAGE_UNKNOWN")
+    elif sf.profile is not None and sf.profile not in hist_profiles:
         reasons.append("HISTORICAL_PROFILE_NOT_COVERED")
-    # (5) config_digest continuity (verified when the baseline recorded one).
-    if base_md.config_digest is not None:
-        if current_config_digest is None:
-            reasons.append("CONFIG_DIGEST_UNVERIFIED")
-        elif base_md.config_digest != current_config_digest:
-            reasons.append("CONFIG_DIGEST_CHANGED")
-    # (6) ruleset_digest continuity.
-    if base_md.ruleset_digest is not None:
-        if current_ruleset_digest is None:
-            reasons.append("RULESET_DIGEST_UNVERIFIED")
-        elif base_md.ruleset_digest != current_ruleset_digest:
-            reasons.append("RULESET_DIGEST_CHANGED")
-    # (7) artifact_digest continuity for this checker (historical vs current).
+    # (5/6/7) provenance digest continuity — BL-08 / AD-09, per dimension:
+    #   both absent -> Legacy Compatibility Path (NOT auto-success; every other
+    #                  guard still applies); one absent -> NOT_COMPARABLE;
+    #   malformed -> PROVENANCE_INVALID; mismatch -> <DIM>_DIGEST_CHANGED.
+    # A legacy baseline's missing digests are NEVER auto-computed or back-filled.
+    reasons.extend(_digest_continuity(base_md.config_digest, current_config_digest,
+                                      "CONFIG_DIGEST_CHANGED", "CONFIG_DIGEST_UNVERIFIED"))
+    reasons.extend(_digest_continuity(base_md.ruleset_digest, current_ruleset_digest,
+                                      "RULESET_DIGEST_CHANGED", "RULESET_DIGEST_UNVERIFIED"))
     base_ad = (base_prov.artifact_digests or {}).get(checker)
-    if base_ad is not None:
-        cur_ad = (current_artifact_digests or {}).get(checker)
-        if cur_ad is None:
-            reasons.append("HISTORICAL_ARTIFACT_DIGEST_UNVERIFIED")
-        elif base_ad != cur_ad:
-            reasons.append("ARTIFACT_DIGEST_CHANGED")
+    cur_ad = (current_artifact_digests or {}).get(checker) if current_artifact_digests else None
+    reasons.extend(_digest_continuity(base_ad, cur_ad, "ARTIFACT_DIGEST_CHANGED",
+                                      "HISTORICAL_ARTIFACT_DIGEST_UNVERIFIED"))
     # (8) finding identity quality is guard #8 above (IDENTITY_NOT_RELIABLE).
     # Scan-scope change vs the project config (task §8 negative).
     if config is not None:

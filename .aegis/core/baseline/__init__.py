@@ -9,7 +9,8 @@ Submodules:
   schema     — baseline YAML structural validation (single structure owner)
   io         — safe YAML load (reuses core.loader hardening) + integrity + serialize
   freshness  — unified ScanBundle / ScanManifest trust + completeness validation
-  lifecycle  — read-only Compare Engine + the eight conjunctive RESOLVED guards
+  lifecycle  — read-only Compare Engine + the conjunctive RESOLVED guards
+  provenance — AD-10 deterministic local config/ruleset digests + AD-09 new-baseline seal
 """
 
 from .model import (
@@ -38,6 +39,10 @@ from .lifecycle import (
     compare, FindingTransition, UnresolvedScope, ComparisonResult,
     ACCEPTANCE_PENDING_APPROVAL,
 )
+from .provenance import (
+    compute_config_digest, compute_ruleset_digest, ruleset_files,
+    config_digest_payload, seal_new_baseline,
+)
 
 __all__ = [
     "BASELINE_FORMAT", "BASELINE_SCHEMA_VERSION", "LEGACY_BASELINE_VERSION", "AEGIS_VERSION",
@@ -58,4 +63,6 @@ __all__ = [
     "load_scan_bundle",
     "compare", "FindingTransition", "UnresolvedScope", "ComparisonResult",
     "ACCEPTANCE_PENDING_APPROVAL",
+    "compute_config_digest", "compute_ruleset_digest", "ruleset_files",
+    "config_digest_payload", "seal_new_baseline",
 ]
