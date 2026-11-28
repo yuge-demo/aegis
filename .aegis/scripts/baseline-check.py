@@ -290,6 +290,19 @@ def compare_baseline(config_path=None, manifest_path=None):
     if cmp.counts.get("MODIFIED", 0):
         print(f"EXISTING_EXPANDED: {cmp.counts['MODIFIED']} modified finding(s) vs formal baseline")
     if fr.ok and not missues:
+        # BL-10: a complete trusted scan must NOT silently PASS when the comparison
+        # withheld scopes. unresolved_scope (NOT_COMPARABLE / identity-unreliable
+        # baseline findings) is the authoritative withheld signal. A Legacy
+        # Compatibility Path finding RESOLVES (never enters unresolved_scope) and
+        # still PASSes; complete checkers' partial results are preserved in full.
+        if cmp.unresolved_scope or cmp.counts.get(B.TRANSITION_NOT_COMPARABLE, 0):
+            _emit({"command": "compare", "status": B.SCAN_NOT_COMPARABLE,
+                   "reason": "BASELINE_NOT_COMPARABLE", "comparison": cmp.to_dict(),
+                   "freshness": fr.to_dict(),
+                   "note": "complete trusted scan, but the baseline comparison withheld "
+                           "NOT_COMPARABLE scope(s); complete checkers' results are "
+                           "preserved; compare cannot PASS"})
+            return 2
         _emit({"command": "compare", "status": "OK", "comparison": cmp.to_dict()})
         return 0
     # BL-05 partial comparison: overall INCOMPLETE, exit 2 (never PASS), but the

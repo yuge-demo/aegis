@@ -167,17 +167,33 @@ def seal_new_baseline(snapshot: BaselineSnapshot, *, config_digest: Optional[str
     digest and NEVER mutates an existing/legacy baseline — it only validates and
     seals a freshly proposed snapshot. P2-E.3's approved write path consumes this.
 
-    Required: a 64-hex config_digest, a 64-hex ruleset_digest, and an ``aart1:``
-    artifact digest for every checker recorded in the snapshot's findings.
+    Required: a 64-hex config_digest, a 64-hex ruleset_digest, and for EVERY checker
+    in the complete scan provenance (``checker_execution_status`` / ``checker_versions``,
+    including zero-finding checkers) a valid checker_version, an execution_status and
+    an ``aart1:`` artifact digest. Checkers outside the provenance are NOT required.
     """
     issues = []
     if not isinstance(config_digest, str) or not _HEX64_RE.fullmatch(config_digest):
         issues.append("NEW_BASELINE_CONFIG_DIGEST_REQUIRED")
     if not isinstance(ruleset_digest, str) or not _HEX64_RE.fullmatch(ruleset_digest):
         issues.append("NEW_BASELINE_RULESET_DIGEST_REQUIRED")
+    # BL-09: required checkers come from the COMPLETE scan provenance
+    # (checker_execution_status / checker_versions), NOT only from findings — a
+    # zero-finding checker still ran and still needs version + execution_status +
+    # artifact_digest. A checker absent from the provenance is not required.
+    prov = snapshot.scan_provenance
+    exec_status = dict(prov.checker_execution_status or {})
+    versions = dict(prov.checker_versions or {})
+    finding_checkers = {sf.checker_id for sf in snapshot.findings if sf.checker_id}
+    required = sorted(set(exec_status) | set(versions) | finding_checkers)
     ad = dict(artifact_digests or {})
-    checkers = sorted({sf.checker_id for sf in snapshot.findings if sf.checker_id})
-    for c in checkers:
+    for c in required:
+        ver = versions.get(c)
+        if not isinstance(ver, str) or not ver.strip():
+            issues.append(f"NEW_BASELINE_CHECKER_VERSION_REQUIRED:{c}")
+        es = exec_status.get(c)
+        if not isinstance(es, str) or not es.strip():
+            issues.append(f"NEW_BASELINE_EXECUTION_STATUS_REQUIRED:{c}")
         v = ad.get(c)
         if not isinstance(v, str) or not _ARTIFACT_DIGEST_RE.fullmatch(v):
             issues.append(f"NEW_BASELINE_ARTIFACT_DIGEST_REQUIRED:{c}")

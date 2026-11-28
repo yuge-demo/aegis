@@ -1782,5 +1782,174 @@ class LocalDigestTests(unittest.TestCase):
                 self.assertFalse(root.startswith("/"), root)
 
 
+# ---------------------------------------------------------------------------
+# 15. P2-E.2.3 — BL-09 artifact completeness + BL-10 CLI outcome integrity
+# ---------------------------------------------------------------------------
+class ArtifactCompletenessCliIntegrityTests(unittest.TestCase):
+    """BL-09: seal requires version + execution_status + artifact_digest for EVERY
+    checker in the complete scan provenance (incl. zero-finding checkers). BL-10: a
+    complete trusted scan with withheld NOT_COMPARABLE scope must exit 2
+    (BASELINE_NOT_COMPARABLE), never silently PASS; complete checkers' results are
+    preserved; Legacy Compatibility Path still RESOLVES / PASSes."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="aegis-p2e23-cli-")
+        self.tmp = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+
+    # ---- BL-09: seal completeness ----
+    def test_zero_finding_checker_missing_digest_rejected(self):
+        snap = make_snapshot([], checkers=ALL_CHECKERS)   # all ran, zero findings
+        sealed, issues = B.seal_new_baseline(
+            snap, config_digest=CFG_A, ruleset_digest=RS_A,
+            artifact_digests={"arch": ART_A})
+        self.assertIsNone(sealed)
+        for c in ("mapper", "health", "asset"):
+            self.assertIn(f"NEW_BASELINE_ARTIFACT_DIGEST_REQUIRED:{c}", issues)
+
+    def test_zero_finding_checker_valid_digest_sealed(self):
+        snap = make_snapshot([], checkers=ALL_CHECKERS)
+        sealed, issues = B.seal_new_baseline(
+            snap, config_digest=CFG_A, ruleset_digest=RS_A,
+            artifact_digests={c: ART_A for c in ALL_CHECKERS})
+        self.assertEqual(issues, ())
+        self.assertIsNotNone(sealed)
+        self.assertEqual(set(sealed.scan_provenance.artifact_digests), set(ALL_CHECKERS))
+
+    def test_partial_checker_missing_digest_names_it(self):
+        snap = make_snapshot([one_finding()], checkers=("arch", "mapper"))
+        sealed, issues = B.seal_new_baseline(
+            snap, config_digest=CFG_A, ruleset_digest=RS_A,
+            artifact_digests={"arch": ART_A})
+        self.assertIsNone(sealed)
+        self.assertIn("NEW_BASELINE_ARTIFACT_DIGEST_REQUIRED:mapper", issues)
+        self.assertNotIn("NEW_BASELINE_ARTIFACT_DIGEST_REQUIRED:arch", issues)
+
+    def test_non_required_checker_not_demanded(self):
+        snap = make_snapshot([one_finding()])             # provenance: arch only
+        sealed, issues = B.seal_new_baseline(
+            snap, config_digest=CFG_A, ruleset_digest=RS_A,
+            artifact_digests={"arch": ART_A, "mapper": ART_B})  # extra, not required
+        self.assertEqual(issues, ())
+        self.assertIsNotNone(sealed)
+
+    def test_checker_version_missing_rejected(self):
+        snap = make_snapshot([one_finding()])
+        prov = dataclasses.replace(snap.scan_provenance, checker_versions={})
+        snap = B.finalize_snapshot(dataclasses.replace(snap, scan_provenance=prov))
+        sealed, issues = B.seal_new_baseline(
+            snap, config_digest=CFG_A, ruleset_digest=RS_A,
+            artifact_digests={"arch": ART_A})
+        self.assertIsNone(sealed)
+        self.assertIn("NEW_BASELINE_CHECKER_VERSION_REQUIRED:arch", issues)
+
+    def test_execution_status_missing_rejected(self):
+        snap = make_snapshot([one_finding()])
+        prov = dataclasses.replace(snap.scan_provenance, checker_execution_status={})
+        snap = B.finalize_snapshot(dataclasses.replace(snap, scan_provenance=prov))
+        sealed, issues = B.seal_new_baseline(
+            snap, config_digest=CFG_A, ruleset_digest=RS_A,
+            artifact_digests={"arch": ART_A})
+        self.assertIsNone(sealed)
+        self.assertIn("NEW_BASELINE_EXECUTION_STATUS_REQUIRED:arch", issues)
+
+    def test_multi_checker_seal_complete(self):
+        snap = make_snapshot([one_finding()], checkers=("arch", "mapper"))
+        sealed, issues = B.seal_new_baseline(
+            snap, config_digest=CFG_A, ruleset_digest=RS_A,
+            artifact_digests={"arch": ART_A, "mapper": ART_B})
+        self.assertEqual(issues, ())
+        self.assertIsNotNone(sealed)
+        self.assertEqual(sealed.metadata.config_digest, CFG_A)
+
+    def test_seal_does_not_modify_formal_baseline(self):
+        snap = make_snapshot([one_finding()])
+        sealed, issues = B.seal_new_baseline(
+            snap, config_digest=CFG_A, ruleset_digest=RS_A,
+            artifact_digests={"arch": ART_A})
+        self.assertEqual(issues, ())
+        self.assertIsNone(snap.metadata.config_digest)   # original untouched
+        self.assertEqual(sealed.metadata.config_digest, CFG_A)
+        self.assertIsNot(sealed, snap)
+
+    # ---- BL-10: CLI outcome integrity ----
+    def test_cli_complete_scan_not_comparable_exit2(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, make_snapshot([one_finding()]))   # legacy baseline
+        write_manifest(self.tmp, full_artifacts([]))               # arch ran, zero findings
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        out = cli_json(proc.stdout)
+        self.assertEqual(out["reason"], "BASELINE_NOT_COMPARABLE")
+        self.assertEqual(out["status"], B.SCAN_NOT_COMPARABLE)
+        self.assertEqual(out["comparison"]["counts"].get("NOT_COMPARABLE"), 1)
+        self.assertTrue(out["comparison"]["unresolved_scope"])
+
+    def test_cli_partial_preserves_complete_results_exit2(self):
+        base = make_snapshot([one_finding()], checkers=ALL_CHECKERS)
+        sf_arch = base.findings[0]
+        extra = tuple(dataclasses.replace(sf_arch, checker_id=c, finding_id="afid1:" + h * 64)
+                      for c, h in (("mapper", "b"), ("health", "c"), ("asset", "d")))
+        base = B.finalize_snapshot(dataclasses.replace(base, findings=(sf_arch,) + extra))
+        write_config(self.tmp)
+        write_baseline(self.tmp, base)
+        write_manifest(self.tmp, full_artifacts([arch_raw()]))     # only arch present
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        out = cli_json(proc.stdout)
+        self.assertIn(out["reason"], ("CHECKER_INCOMPLETE", "BASELINE_NOT_COMPARABLE"))
+        ids = {t["checker_id"] for t in out["comparison"]["finding_transition"] if t["finding_id"]}
+        self.assertEqual(ids, set(ALL_CHECKERS))                   # nothing discarded
+        by_checker = {t["checker_id"]: t for t in out["comparison"]["finding_transition"]
+                      if t["finding_id"]}
+        self.assertEqual(by_checker["mapper"]["transition"], "NOT_COMPARABLE")
+
+    def test_cli_normal_complete_exit0(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, make_snapshot([one_finding()]))
+        write_manifest(self.tmp, full_artifacts([arch_raw()]))     # EXISTING
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = cli_json(proc.stdout)
+        self.assertEqual(out["status"], "OK")
+        self.assertEqual(out["comparison"]["counts"].get("EXISTING"), 1)
+        self.assertFalse(out["comparison"]["unresolved_scope"])
+
+    def test_cli_json_output_completeness(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, make_snapshot([one_finding()]))
+        write_manifest(self.tmp, full_artifacts([]))
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        out = cli_json(proc.stdout)
+        cmp = out["comparison"]
+        for key in ("scan_state", "finding_transition", "unresolved_scope",
+                    "comparison_warnings", "counts", "baseline_acceptance_state"):
+            self.assertIn(key, cmp)
+        self.assertIn("freshness", out)
+
+    def test_cli_legacy_existing_not_misjudged_exit0(self):
+        write_config(self.tmp)
+        write_baseline(self.tmp, make_snapshot([one_finding()]))   # legacy, no digests
+        write_manifest(self.tmp, full_artifacts([arch_raw()]))
+        proc = run_cli("compare", "--config", ".aegis/aegis-project.yaml",
+                       "--manifest", "manifest.yaml", cwd=self.tmp)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = cli_json(proc.stdout)
+        self.assertEqual(out["comparison"]["counts"].get("NOT_COMPARABLE", 0), 0)
+
+    def test_core_legacy_both_absent_resolved_not_not_comparable(self):
+        base = make_snapshot([one_finding()])                      # legacy, no digests
+        res = B.compare(base, (), freshness=complete_freshness(),
+                        current_config_digest=None, current_ruleset_digest=None,
+                        current_artifact_digests=None)
+        self.assertEqual(res.counts.get("RESOLVED"), 1)
+        self.assertEqual(res.counts.get("NOT_COMPARABLE", 0), 0)
+        self.assertEqual(len(res.unresolved_scope), 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
