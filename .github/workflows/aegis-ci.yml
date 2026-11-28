@@ -25,6 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
+        pyyaml-version: ["6.0.3", "6.0.4"]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,7 +36,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install test dependency
-        run: python -m pip install --upgrade pip PyYAML
+        run: python -m pip install --upgrade pip "PyYAML==${{ matrix.pyyaml-version }}"
 
       - name: Compile AEGIS Python modules
         working-directory: .aegis
