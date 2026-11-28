@@ -1,7 +1,7 @@
 """Loader for <project>/.aegis/aegis-project.yaml.
 
 Contract (AEGIS-V11-P1-I01 §3/§4):
-- YAML is parsed with yaml.safe_load ONLY. No config content is ever executed
+- YAML is parsed only with an AEGIS SafeLoader subclass. No config content is ever executed
   (no eval/exec/subprocess/os.system anywhere in this package).
 - Project root is resolved from the CONFIG FILE'S DIRECTORY, never os.getcwd().
 - All paths are lexically normalized and containment-checked (no escape).
@@ -98,6 +98,50 @@ if yaml is not None:
         rejected exactly as with yaml.safe_load. No unsafe constructor is
         ever added.
         """
+
+        def flatten_mapping(self, node):
+            """Flatten YAML merge keys with spec-compliant first-source-wins.
+
+            PyYAML 6.0.4 changed merge deduplication and sequence ordering,
+            causing multi-character keys to become last-source-wins. Deduplicate
+            by pair identity (not scalar value identity), process sequence sources
+            in reverse, and retain the last occurrence of each pair. This also
+            bounds repeated-alias expansion while preserving explicit-key priority.
+            """
+            merge = {}
+            index = 0
+            while index < len(node.value):
+                key_node, value_node = node.value[index]
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    del node.value[index]
+                    if isinstance(value_node, _MappingNode):
+                        self.flatten_mapping(value_node)
+                        for pair in value_node.value:
+                            merge.pop(id(pair), None)
+                            merge[id(pair)] = pair
+                    elif isinstance(value_node, _SequenceNode):
+                        for subnode in reversed(value_node.value):
+                            if not isinstance(subnode, _MappingNode):
+                                raise yaml.constructor.ConstructorError(
+                                    "while constructing a mapping", node.start_mark,
+                                    "expected a mapping for merging, but found %s" % subnode.id,
+                                    subnode.start_mark)
+                            self.flatten_mapping(subnode)
+                            for pair in subnode.value:
+                                merge.pop(id(pair), None)
+                                merge[id(pair)] = pair
+                    else:
+                        raise yaml.constructor.ConstructorError(
+                            "while constructing a mapping", node.start_mark,
+                            "expected a mapping or list of mappings for merging, but found %s"
+                            % value_node.id, value_node.start_mark)
+                elif key_node.tag == "tag:yaml.org,2002:value":
+                    key_node.tag = "tag:yaml.org,2002:str"
+                    index += 1
+                else:
+                    index += 1
+            if merge:
+                node.value = list(merge.values()) + node.value
 
         def construct_mapping(self, node, deep=False):
             self._reject_duplicate_keys(node, deep)
@@ -279,7 +323,11 @@ def load_config(config_path: Any, *, check_environment: bool = False) -> ConfigR
         return ConfigResult(None, tuple(issues))
 
     try:
-        raw = yaml.safe_load(text)
+        canonical_loader = _AegisSafeLoader(text)
+        try:
+            raw = canonical_loader.get_single_data()
+        finally:
+            canonical_loader.dispose()
     except yaml.YAMLError as exc:
         issues.append(ConfigIssue(Category.STRUCTURE, Code.YAML_PARSE_ERROR, "$",
                                   f"YAML parse failed (safe_load only; arbitrary tags are "
