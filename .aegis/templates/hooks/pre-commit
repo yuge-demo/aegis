@@ -9,6 +9,9 @@
 # Runs the unified AEGIS governance entry in incremental mode and propagates
 # its exit code: 0 = PASS/REVIEW/SKIPPED (commit allowed), 2 = FAIL,
 # 3 = BLOCKED/UNKNOWN, 4 = approval required (commit blocked).
+# The STAGED change (git diff --cached) is fed to the engine as risk evidence so
+# automatic risk identification grades the actual change — never a blind UNKNOWN
+# escalation, and never a caller-supplied downgrade.
 # AEGIS core location: $AEGIS_HOME override, else the version lock's aegis_home.
 set -eu
 
@@ -37,4 +40,17 @@ if [ -z "$AEGIS_HOME" ] || [ ! -f "$AEGIS_HOME/scripts/aegis.py" ]; then
     exit 1
 fi
 
-exec python3 "$AEGIS_HOME/scripts/aegis.py" run --config "$CONFIG" --mode incremental
+# Feed the staged change as risk evidence (R1/R5). Temp files are always cleaned.
+TMP_CHANGED="$(mktemp "${TMPDIR:-/tmp}/aegis-changed.XXXXXX")"
+TMP_DIFF="$(mktemp "${TMPDIR:-/tmp}/aegis-diff.XXXXXX")"
+trap 'rm -f "$TMP_CHANGED" "$TMP_DIFF"' EXIT
+git diff --cached --name-only > "$TMP_CHANGED" 2>/dev/null || true
+git diff --cached > "$TMP_DIFF" 2>/dev/null || true
+
+# Propagate the engine exit code verbatim (no silent bypass).
+set +e
+python3 "$AEGIS_HOME/scripts/aegis.py" run --config "$CONFIG" --mode incremental \
+    --changed-files "$TMP_CHANGED" --diff-file "$TMP_DIFF"
+rc=$?
+set -e
+exit "$rc"

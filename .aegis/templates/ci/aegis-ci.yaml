@@ -30,6 +30,8 @@ jobs:
       AEGIS_HOME: ${{ vars.AEGIS_HOME }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -46,10 +48,25 @@ jobs:
           python3 "$AEGIS_HOME/scripts/aegis-install.py" validate
           --config .aegis/aegis-project.yaml --check-environment
 
+      - name: Collect change evidence
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          mkdir -p .aegis/state/ci
+          if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git diff --name-only "$BASE_SHA" HEAD > .aegis/state/ci/changed.txt
+            git diff "$BASE_SHA" HEAD > .aegis/state/ci/change.diff
+          else
+            : > .aegis/state/ci/changed.txt
+            : > .aegis/state/ci/change.diff
+          fi
+
       - name: Run governance (full)
         run: >
           python3 "$AEGIS_HOME/scripts/aegis.py" run
           --config .aegis/aegis-project.yaml --mode full
+          --changed-files .aegis/state/ci/changed.txt
+          --diff-file .aegis/state/ci/change.diff
           --evidence .aegis/state/ci/evidence.json
 
       - name: Upload evidence
