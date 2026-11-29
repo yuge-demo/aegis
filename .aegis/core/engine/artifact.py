@@ -29,6 +29,21 @@ class ArtifactWriteError(OSError):
     """An artifact could not be durably written (fail-closed → BLOCKED)."""
 
 
+class QuarantineError(OSError):
+    """A previous artifact could not be isolated (fail-closed → BLOCKED).
+
+    Quarantine failure must never be swallowed: the scheduler treats it as
+    untrustworthy evidence and blocks, rather than proceeding to PASS.
+    """
+
+
+# R2-B: the only execution_status values a checker artifact may legally carry.
+LEGAL_EXECUTION_STATUSES = frozenset({
+    "COMPLETED", "COMPLETED_WITH_FINDINGS", "PASS", "SKIPPED",
+    "BLOCKED", "UNKNOWN", "FAILED",
+})
+
+
 def new_run_id() -> str:
     return uuid.uuid4().hex
 
@@ -119,6 +134,8 @@ def quarantine_artifact(project_root: Path, relpath: Optional[str],
 
     Returns the quarantine path, or None when there was nothing to isolate.
     After this, any artifact at the fixed path must have been written this run.
+    A failure to isolate raises QuarantineError (R2-B) so the scheduler blocks
+    instead of silently continuing toward PASS with untrustworthy evidence.
     """
     if not relpath:
         return None
@@ -126,12 +143,13 @@ def quarantine_artifact(project_root: Path, relpath: Optional[str],
     if not src.is_file():
         return None
     dest_dir = Path(project_root) / ".aegis" / "state" / "runs" / run_id / "quarantine"
-    dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / Path(relpath).name
     try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
         os.replace(src, dest)
-    except OSError:
-        return None
+    except OSError as exc:
+        raise QuarantineError(
+            f"cannot quarantine artifact {relpath}: {exc}") from exc
     return dest
 
 
@@ -163,16 +181,31 @@ def verify_artifact(project_root: Path, relpath: Optional[str], *,
         return None, issues + ["ARTIFACT_CORRUPT"]
     if not isinstance(report, dict):
         return None, issues + ["ARTIFACT_CORRUPT"]
+    # R2-A: identity fields are MANDATORY. A missing run_id/project_id/checker_id
+    # can never silently pass (no `val is not None` skip); each must be present
+    # and equal to this run's expected identity.
     for field, expected, code in (
         ("run_id", run_id, "ARTIFACT_RUN_MISMATCH"),
         ("project_id", project_id, "ARTIFACT_PROJECT_MISMATCH"),
         ("checker_id", checker_id, "ARTIFACT_CHECKER_MISMATCH"),
     ):
         val = report.get(field)
-        if expected and val is not None and val != expected:
+        if val is None or val == "":
+            issues.append(f"ARTIFACT_FIELD_MISSING:{field}")
+        elif expected and val != expected:
             issues.append(code)
+    # R2-A/B: execution_status must exist and be a legal status.
+    exec_status = report.get("execution_status")
+    if exec_status is None or exec_status == "":
+        issues.append("ARTIFACT_FIELD_MISSING:execution_status")
+    elif exec_status not in LEGAL_EXECUTION_STATUSES:
+        issues.append("ARTIFACT_STATUS_INVALID")
+    # R2-A: the content digest is MANDATORY. Deleting artifact_digest must not
+    # bypass the integrity check — a missing digest is itself a failure.
     digest = report.get("artifact_digest")
-    if digest:
+    if not digest:
+        issues.append("ARTIFACT_FIELD_MISSING:artifact_digest")
+    else:
         payload = {k: v for k, v in report.items() if k != "artifact_digest"}
         if _artifact_digest(payload) != digest:
             issues.append("ARTIFACT_TAMPERED")

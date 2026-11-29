@@ -178,6 +178,24 @@ class TestSchedulerFailClosed(unittest.TestCase):
     def _write_checker(self, body):
         (self.scripts / "fake-check.py").write_text(body, encoding="utf-8")
 
+    def _scan_stub(self, relpath, scanned):
+        # R2-A: stamp a fully-identified, digested artifact this run so the only
+        # variable under test is the scan count (zero vs. real), not missing fields.
+        aegis = str(Path(__file__).resolve().parent.parent)
+        directory = str(Path(relpath).parent)
+        return (
+            "import json,os,sys\n"
+            f"sys.path.insert(0, {aegis!r})\n"
+            "from core.engine.artifact import stamp_artifact\n"
+            f"os.makedirs({directory!r},exist_ok=True)\n"
+            f"d = {{'execution_status':'COMPLETED','summary':{{'scanned_files':{scanned}}},'findings':[]}}\n"
+            "d = stamp_artifact(d, run_id=os.environ.get('AEGIS_RUN_ID',''),\n"
+            "                 project_id=os.environ.get('AEGIS_PROJECT_ID',''),\n"
+            "                 checker_id=os.environ.get('AEGIS_CHECKER_ID','fake'),\n"
+            f"                 execution_status='COMPLETED', scanned_files={scanned})\n"
+            f"open({relpath!r},'w').write(json.dumps(d))\n"
+            "print('FAKE_SCAN: PASS')\nsys.exit(0)\n")
+
     def test_missing_required_tool_is_blocked(self):
         spec = self._spec(script="does-not-exist.py", required=True)
         out = run_checker(spec, self.scripts, self.project, {})
@@ -197,16 +215,11 @@ class TestSchedulerFailClosed(unittest.TestCase):
 
     def test_zero_scan_never_pass(self):
         # checker exits 0 but reports zero scanned files -> BLOCKED, not PASS.
-        # R2: the checker writes its OWN artifact this run (fresh evidence).
-        self._write_checker(
-            "import json,os,sys\n"
-            "os.makedirs('.aegis/assessments/architecture',exist_ok=True)\n"
-            "open('.aegis/assessments/architecture/fake-scan.json','w').write("
-            "json.dumps({'summary':{'scanned_files':0},'findings':[]}))\n"
-            "print('FAKE_SCAN: PASS')\nsys.exit(0)\n")
-        spec = self._spec(scan_checker=True,
-                          artifact_relpath=".aegis/assessments/architecture/fake-scan.json")
-        out = run_checker(spec, self.scripts, self.project, {})
+        # R2: the checker writes its OWN fully-stamped artifact this run.
+        rel = ".aegis/assessments/architecture/fake-scan.json"
+        self._write_checker(self._scan_stub(rel, 0))
+        spec = self._spec(scan_checker=True, artifact_relpath=rel)
+        out = run_checker(spec, self.scripts, self.project, {}, project_id="proj")
         self.assertEqual(out.state, GateState.BLOCKED)
         self.assertEqual(out.reason, "ZERO_SCAN")
 
@@ -218,16 +231,11 @@ class TestSchedulerFailClosed(unittest.TestCase):
         self.assertEqual(out.reason, "EXECUTION_TIMEOUT")
 
     def test_clean_pass_with_files(self):
-        # R2: the checker writes its OWN fresh artifact this run.
-        self._write_checker(
-            "import json,os,sys\n"
-            "os.makedirs('.aegis/assessments/architecture',exist_ok=True)\n"
-            "open('.aegis/assessments/architecture/fake-scan.json','w').write("
-            "json.dumps({'summary':{'scanned_files':3},'findings':[]}))\n"
-            "print('FAKE_SCAN: PASS')\nsys.exit(0)\n")
-        spec = self._spec(scan_checker=True,
-                          artifact_relpath=".aegis/assessments/architecture/fake-scan.json")
-        out = run_checker(spec, self.scripts, self.project, {})
+        # R2: the checker writes its OWN fresh, fully-stamped artifact this run.
+        rel = ".aegis/assessments/architecture/fake-scan.json"
+        self._write_checker(self._scan_stub(rel, 3))
+        spec = self._spec(scan_checker=True, artifact_relpath=rel)
+        out = run_checker(spec, self.scripts, self.project, {}, project_id="proj")
         self.assertEqual(out.state, GateState.PASS)
 
 

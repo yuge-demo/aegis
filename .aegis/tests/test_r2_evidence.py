@@ -175,11 +175,22 @@ class TestSchedulerEvidence(unittest.TestCase):
                            project_id="proj")
 
     def _writes(self, payload_expr, exit_code=0):
-        # stub writes a literal artifact dict this run, then exits.
+        # stub writes a literal artifact dict this run, then exits. R2-A: the
+        # artifact is stamped with the production contract (identity + digest) so
+        # the ONLY trust issue under test is the intended one (wrong id / zero
+        # scan / unknown status), not a missing mandatory field.
         self._checker(
             "import json,os,sys\n"
+            f"sys.path.insert(0, {str(AEGIS)!r})\n"
+            "from core.engine.artifact import stamp_artifact\n"
             "os.makedirs('.aegis/assessments/fake',exist_ok=True)\n"
-            f"open('{REL}','w').write(json.dumps({payload_expr}))\n"
+            f"d = {payload_expr}\n"
+            "d = stamp_artifact(d, run_id=d.get('run_id') or os.environ.get('AEGIS_RUN_ID',''),\n"
+            "                 project_id=d.get('project_id','proj'),\n"
+            "                 checker_id=d.get('checker_id','fake'),\n"
+            "                 execution_status=d.get('execution_status'),\n"
+            "                 scanned_files=(d.get('summary') or {}).get('scanned_files'))\n"
+            f"open('{REL}','w').write(json.dumps(d))\n"
             f"sys.exit({exit_code})\n")
 
     def test_stale_old_pass_artifact_never_pass(self):

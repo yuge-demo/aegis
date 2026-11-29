@@ -565,6 +565,7 @@ class TestEngineConsumption(unittest.TestCase):
         return run_checker(
             self.SPEC, scripts_dir=AEGIS_ROOT / "scripts",
             project_root=p.tmp, technology={}, mode="ci", timeout=120,
+            project_id="aegis-example",
         )
 
     def test_absent_registry_skipped_not_adopted(self):

@@ -31,7 +31,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .artifact import new_run_id, quarantine_artifact, verify_artifact
+from .artifact import (new_run_id, quarantine_artifact, verify_artifact,
+                       QuarantineError)
 from .registry import CheckerRegistry, CheckerSpec, is_adopted
 from .result import CheckerOutcome, GateState, GATE_PRECEDENCE
 
@@ -119,8 +120,14 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
                               command=spec.script, **base)
 
     # R2-B: isolate the previous artifact (preserve history) so any artifact at
-    # the fixed path after this point must have been produced by THIS run.
-    quarantine_artifact(project_root, spec.artifact_relpath, run_id)
+    # the fixed path after this point must have been produced by THIS run. A
+    # quarantine failure is explicit and fail-closed — never swallowed into PASS.
+    try:
+        quarantine_artifact(project_root, spec.artifact_relpath, run_id)
+    except QuarantineError as exc:
+        state = GateState.BLOCKED if eff_req else GateState.UNKNOWN
+        return CheckerOutcome(state=state, reason=f"QUARANTINE_FAILED:{exc}",
+                              command=spec.script, **base)
 
     cmd = ["python3", str(script_path), *spec.args,
            "--config", str(project_root / ".aegis" / "aegis-project.yaml")]
@@ -171,9 +178,14 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
               and state == GateState.PASS):
             state, reason = GateState.REVIEW, "ADVISORY_FINDINGS"
         if (spec.scan_checker and proc.returncode == 0
-                and counts.get("scanned_files") == 0
                 and state == GateState.PASS):
-            state, reason = GateState.BLOCKED, "ZERO_SCAN"
+            # R2-B: a scan checker must prove an applicable scan count. Zero
+            # files, or a missing/unverifiable count, can never yield PASS.
+            scanned = counts.get("scanned_files")
+            if scanned == 0:
+                state, reason = GateState.BLOCKED, "ZERO_SCAN"
+            elif scanned is None:
+                state, reason = GateState.BLOCKED, "SCAN_COUNT_UNVERIFIED"
 
     # R2: untrustworthy evidence can never PASS. A required checker whose
     # artifact is missing/corrupt/stale/tampered/foreign is BLOCKED even if the
