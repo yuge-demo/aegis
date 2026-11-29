@@ -33,10 +33,13 @@ structured error, not a silent skip.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import re
+from dataclasses import replace
+from typing import Any, Mapping, Optional
 
+from ..models import thaw
 from . import evidence as ev
-from .identity import build_logical_key, normalize_rel_path
+from .identity import build_logical_key, canonical_json, normalize_rel_path
 from .model import (
     CHECKER_ARCH, CHECKER_MAPPER, CHECKER_HEALTH, CHECKER_ASSET,
     EVIDENCE_UNKNOWN,
@@ -125,8 +128,78 @@ _ARCH_DEP_MAPPED = (
 _ARCH_STRUCT_MAPPED = ("code", "severity", "detail", "file")
 
 
+# Frozen checker prose formats that expose a stable module subject (arch-check.py).
+_STRUCT_MODULE_RE = {
+    "MODULE_EMPTY": re.compile(r"^java module (\S+) has no"),
+    "UNDECLARED_MAVEN_MODULE": re.compile(r"^Maven leaf (\S+) \("),
+}
+
+
+def _structure_module_id(code: Optional[str], detail: Any) -> Optional[str]:
+    """Extract a structured module subject from a structure finding's detail.
+
+    Only the frozen checker formats above are parsed; for every other structure
+    code the ``detail`` prose itself remains the semantic discriminator (it is
+    still part of the anchor), so unknown codes never silently collide.
+    """
+    if not isinstance(code, str) or not isinstance(detail, str):
+        return None
+    rx = _STRUCT_MODULE_RE.get(code)
+    if rx is None:
+        return None
+    m = rx.search(detail)
+    return m.group(1) if m else None
+
+
+def _aggregate_xml_dependencies(xml_drafts):
+    """Collapse over-emitted XML SQL dependency observations (B1/F2).
+
+    arch-check.scan_mapper_xmls emits one finding per SQL table reference, so a
+    single cross-module dependency realized by N SQL statements arrives as N
+    drafts sharing one logical_key. They are ONE semantic finding observed N
+    times (not N distinct violations), so they collapse to a single finding whose
+    afid1 is unchanged. Every occurrence's display evidence (line/detail/operation/
+    classification and full raw payload) is preserved under ``sql_occurrences`` so
+    nothing is lost. Deterministic and order-independent: the representative is the
+    member with the smallest canonical raw signature; occurrences are sorted.
+    Single-occurrence groups pass through byte-identical (no aggregation).
+    """
+    if not xml_drafts:
+        return []
+    by_key = {}
+    for d in xml_drafts:
+        by_key.setdefault(canonical_json(d.identity.logical_key), []).append(d)
+    out = []
+    for key in sorted(by_key):
+        members = sorted(by_key[key], key=lambda d: canonical_json(d.raw))
+        rep = members[0]
+        if len(members) > 1:
+            occurrences = sorted(
+                (_drop_none({
+                    "line": m.location.line,
+                    "detail": thaw(m.evidence.evidence).get("detail")
+                    if isinstance(m.evidence.evidence, Mapping) else None,
+                    "operation": m.classification.operation,
+                    "classification": m.classification.classification,
+                    "raw": thaw(m.raw),
+                }) for m in members),
+                key=canonical_json)
+            base_ev = thaw(rep.evidence.evidence) if isinstance(rep.evidence.evidence, Mapping) else {}
+            merged = dict(base_ev)
+            merged["sql_occurrences"] = occurrences
+            norm = ev.normalize_evidence(merged)
+            rep = replace(rep, evidence=replace(
+                rep.evidence,
+                evidence=freeze_mapping(norm) if isinstance(norm, dict) else norm,
+                evidence_digest=ev.evidence_digest(norm),
+                evidence_status=ev.evidence_status_for(norm)))
+        out.append(rep)
+    return out
+
+
 def adapt_arch(artifact, *, project_id, project_root, source_artifact, provenance):
     drafts, unknowns, errors = [], [], []
+    xml_drafts = []
     for f in artifact.get("findings", []) or []:
         if not isinstance(f, dict):
             unknowns.append(_unknown(CHECKER_ARCH, project_id, "non-dict architecture finding", f))
@@ -159,7 +232,7 @@ def adapt_arch(artifact, *, project_id, project_root, source_artifact, provenanc
             "operation": operation, "reason": f.get("reason"), "detail": f.get("detail"),
             "table": f.get("table"), "namespace": f.get("namespace"),
         })
-        drafts.append(_draft(
+        draft = _draft(
             checker_id=CHECKER_ARCH, project_id=project_id, provenance=provenance,
             rule_id=rule, finding_kind="ARCH_DEPENDENCY", classification=f.get("classification"),
             severity=None, module_id=src, target_module=tgt, operation=operation,
@@ -169,29 +242,45 @@ def adapt_arch(artifact, *, project_id, project_root, source_artifact, provenanc
             target_entity=target_symbol, quality=quality, derivation_basis=basis,
             evidence=evidence, source_finding_id=None, source_artifact=source_artifact,
             raw=f, mapped=_ARCH_DEP_MAPPED,
-        ))
+        )
+        # B1/F2: XML SQL dependencies are over-emitted (one finding per table
+        # reference); collapse same-semantic observations after the loop. Java
+        # dependencies keep their per-edge identity (distinct edges may collide).
+        if dep_type == "XML_SQL_DEPENDENCY":
+            xml_drafts.append(draft)
+        else:
+            drafts.append(draft)
+    drafts.extend(_aggregate_xml_dependencies(xml_drafts))
     for s in artifact.get("structure_findings", []) or []:
         if not isinstance(s, dict):
             unknowns.append(_unknown(CHECKER_ARCH, project_id, "non-dict architecture structure finding", s))
             continue
         code = s.get("code")
+        detail = s.get("detail")
         file = normalize_rel_path(s.get("file"), project_root)
         if not code:
             unknowns.append(_unknown(CHECKER_ARCH, project_id, "structure finding without code", s))
             continue
-        anchor = _drop_none({"code": code})
+        # B1/F3/F4: structure findings carry their discriminating subject only in
+        # ``detail`` (MODULE_EMPTY / UNDECLARED_MAVEN_MODULE have no structured
+        # module_id/file). Anchor on code + stable subject so two different modules
+        # never collide. Extract a structured module_id where the frozen checker
+        # format exposes one; ``detail`` stays the semantic discriminator for every
+        # structure code (checker-generated prose, stable across unrelated edits).
+        module_id = _structure_module_id(code, detail)
+        anchor = _drop_none({"code": code, "module_id": module_id, "detail": detail})
         quality = QUALITY_DERIVED
-        basis = "structural warning anchored by code" + (" + file" if file else " (project-level)")
+        basis = "structural warning anchored by code + subject" + (" + file" if file else " (project-level)")
         if s.get("file") and file is None:
             quality, basis = QUALITY_UNKNOWN, "file path not confirmable as project-relative (F-53)"
         drafts.append(_draft(
             checker_id=CHECKER_ARCH, project_id=project_id, provenance=provenance,
             rule_id=None, finding_kind="ARCH_STRUCTURE", classification="STRUCTURE",
-            severity=s.get("severity"), module_id=None, target_module=None, operation=None,
+            severity=s.get("severity"), module_id=module_id, target_module=None, operation=None,
             tier=None, source_code=code, file=file, language=None, symbol=None, method=None,
             sql_id=None, line=None, column=None, resource_path=file, semantic_anchor=anchor,
             target_entity=None, quality=quality, derivation_basis=basis,
-            evidence=_drop_none({"code": code, "detail": s.get("detail"), "severity": s.get("severity")}),
+            evidence=_drop_none({"code": code, "detail": detail, "severity": s.get("severity")}),
             source_finding_id=None, source_artifact=source_artifact, raw=s, mapped=_ARCH_STRUCT_MAPPED,
         ))
     return drafts, unknowns, errors
@@ -324,7 +413,7 @@ _ASSET_MF_MAPPED = ("reference", "test", "module_id", "status", "ref_type",
                     "candidates", "reference_line", "consumers", "source", "reason")
 _ASSET_DI_MAPPED = ("deleted_path", "source", "consumers", "consumer_count", "tables",
                     "tables_status", "provenance", "is_asset", "table_owners", "recovery_reason")
-_ASSET_SEED_MAPPED = ("file", "line", "issue", "dialect_check", "statement", "reason")
+_ASSET_SEED_MAPPED = ("file", "line", "issue", "dialect_check", "statement", "table", "reason")
 _ASSET_WC_MAPPED = ("test", "pattern", "matches")
 _ASSET_AMB_MAPPED = ("reference", "ref_type", "test", "module_id", "language",
                      "original_reference", "test_file", "source_language", "reference_line",
@@ -418,19 +507,26 @@ def adapt_asset(artifact, *, project_id, project_root, source_artifact, provenan
             file = normalize_rel_path(si.get("file"), project_root)
             issue = si.get("issue")
             statement = si.get("statement")
+            table = si.get("table")
             if not file or not issue:
                 unknowns.append(_unknown(CHECKER_ASSET, project_id, f"{coll} entry without file/issue", si)); continue
-            anchor = _drop_none({"issue": issue, "statement": statement})
-            if statement:
-                quality, basis = QUALITY_DERIVED, "asset issue anchored by file + issue + statement"
+            # B1/F1: a DDL idempotency issue is emitted per CREATE TABLE and carries a
+            # stable ``table`` (asset-check.check_ddl_idempotency); a seed issue carries
+            # ``statement``. Anchor on whichever semantic object exists: table for DDL
+            # (distinguishes multiple tables in one file, stable across unrelated edits),
+            # statement for seed (unchanged -> historical seed afid1 preserved).
+            anchor = _drop_none({"issue": issue, "statement": statement, "table": table})
+            if statement or table:
+                anchor_by = "statement" if statement else "table"
+                quality, basis = QUALITY_DERIVED, f"asset issue anchored by file + issue + {anchor_by}"
             else:
-                quality, basis = QUALITY_AMBIGUOUS, "asset issue without statement; multiple objects possible"
+                quality, basis = QUALITY_AMBIGUOUS, "asset issue without statement/table; multiple objects possible"
             add(si, rule_id=None, finding_kind=kind, classification=issue, severity=None,
                 module_id=None, target_module=None, operation=None, tier=None, source_code=issue,
                 file=file, language="sql", symbol=None, method=None, sql_id=None,
                 line=si.get("line"), column=None, resource_path=file, semantic_anchor=anchor,
-                target_entity=None, quality=quality, derivation_basis=basis,
-                evidence=_drop_none({"statement": statement, "issue": issue,
+                target_entity=table, quality=quality, derivation_basis=basis,
+                evidence=_drop_none({"statement": statement, "table": table, "issue": issue,
                                       "dialect_check": si.get("dialect_check"), "reason": si.get("reason")}),
                 source_finding_id=None, mapped=_ASSET_SEED_MAPPED)
 
