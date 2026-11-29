@@ -1,0 +1,40 @@
+#!/bin/sh
+# AEGIS pre-commit hook (template, installed by `aegis-install.py init`).
+#
+# Installed location: <project>/.aegis/hooks/pre-commit
+# Activation:         copy to <project>/.git/hooks/pre-commit, or run
+#                     `aegis-install.py init --target <project> --git-hook`
+#                     (an existing .git/hooks/pre-commit is NEVER overwritten).
+#
+# Runs the unified AEGIS governance entry in incremental mode and propagates
+# its exit code: 0 = PASS/REVIEW/SKIPPED (commit allowed), 2 = FAIL,
+# 3 = BLOCKED/UNKNOWN, 4 = approval required (commit blocked).
+# AEGIS core location: $AEGIS_HOME override, else the version lock's aegis_home.
+set -eu
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+CONFIG="$ROOT/.aegis/aegis-project.yaml"
+if [ ! -f "$CONFIG" ]; then
+    echo "AEGIS: no project config at $CONFIG — run aegis-install.py init" >&2
+    exit 1
+fi
+
+AEGIS_HOME="${AEGIS_HOME:-}"
+LOCK="$ROOT/.aegis/state/aegis-version.lock"
+if [ -z "$AEGIS_HOME" ] && [ -f "$LOCK" ]; then
+    AEGIS_HOME="$(python3 - "$LOCK" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        print(json.load(fh).get("aegis_home", ""))
+except Exception:
+    print("")
+PY
+)"
+fi
+if [ -z "$AEGIS_HOME" ] || [ ! -f "$AEGIS_HOME/scripts/aegis.py" ]; then
+    echo "AEGIS: cannot locate AEGIS core (set AEGIS_HOME or run init)" >&2
+    exit 1
+fi
+
+exec python3 "$AEGIS_HOME/scripts/aegis.py" run --config "$CONFIG" --mode incremental

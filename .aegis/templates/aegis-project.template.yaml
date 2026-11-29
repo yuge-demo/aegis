@@ -1,0 +1,40 @@
+# AEGIS project configuration — scaffolded by `aegis-install.py init`.
+#
+# This skeleton is VALID as-is (core.loader verified at init). Edit it to
+# describe your real project: modules, source roots, package prefixes, build
+# commands and technology profiles. Structural rules live in the AEGIS core
+# schema (schema/aegis-project.schema.yaml); unknown fields are rejected.
+#
+# NEVER put secrets (passwords, tokens, keys) in this file — the validator
+# rejects credential-like fields by design.
+
+schema_version: 1
+
+project:
+  project_id: "{{PROJECT_ID}}"
+  project_name: "{{PROJECT_NAME}}"
+  # Resolved relative to THIS file's directory; ".." = the project root.
+  root: ".."
+
+technology:
+  java: {enabled: false}
+  frontend: {enabled: false}
+  python: {enabled: false}
+  mybatis: {enabled: false}
+
+# At least one module is required. Replace this placeholder with your real
+# module topology (module_path is relative to the project root).
+modules:
+  - module_id: app
+    module_path: "."
+    kind: library
+    source_roots: []
+    test_roots: []
+
+build:
+  commands: []
+
+governance:
+  # observe -> review -> enforce as the project matures.
+  mode: observe
+  applicable_profiles: []

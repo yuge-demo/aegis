@@ -1,0 +1,61 @@
+# AEGIS governance CI workflow (template, installed by `aegis-install.py init`).
+#
+# Installed location: <project>/.aegis/ci/aegis-ci.yaml
+# Activation: copy to <project>/.github/workflows/aegis.yml (GitHub Actions),
+# or adapt the steps to your CI system. init NEVER overwrites an existing file.
+#
+# Requirement: the runner must be able to reach an AEGIS core checkout.
+# Set the AEGIS_HOME environment variable (repository variable or step env)
+# to that checkout's .aegis directory — e.g. a sibling checkout step:
+#
+#   - uses: actions/checkout@v4
+#     with:
+#       repository: <your-org>/aegis
+#       path: aegis-core
+#   # then set AEGIS_HOME: ${{ github.workspace }}/aegis-core/.aegis
+#
+# Gate exit codes: 0 PASS/REVIEW/SKIPPED, 2 FAIL, 3 BLOCKED/UNKNOWN,
+# 4 approval required. The job fails on any non-zero exit (fail-closed).
+
+name: AEGIS Governance
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  aegis:
+    runs-on: ubuntu-latest
+    env:
+      AEGIS_HOME: ${{ vars.AEGIS_HOME }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install PyYAML (the only AEGIS dependency)
+        run: python3 -m pip install pyyaml
+
+      - name: Environment doctor
+        run: python3 "$AEGIS_HOME/scripts/aegis-install.py" doctor
+
+      - name: Validate project config
+        run: >
+          python3 "$AEGIS_HOME/scripts/aegis-install.py" validate
+          --config .aegis/aegis-project.yaml --check-environment
+
+      - name: Run governance (full)
+        run: >
+          python3 "$AEGIS_HOME/scripts/aegis.py" run
+          --config .aegis/aegis-project.yaml --mode full
+          --evidence .aegis/state/ci/evidence.json
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-evidence
+          path: .aegis/state/ci/evidence.json
+          if-no-files-found: ignore
