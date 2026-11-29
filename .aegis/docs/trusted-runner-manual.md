@@ -117,6 +117,26 @@ job: agent（不可信）                 job: trusted-gate（受保护环境 ae
    引擎拒绝项目内信任文件；`AEGIS_TRUST_OWNER_UID` 设为 runner uid，引擎
    复核属主。
 
+#### 3.1.1 可信代码来源边界（FINAL WP-05 P0 修复）
+
+默认 `actions/checkout@v4` 在 `pull_request` 下检出 **PR 合并提交**——若 trusted-gate
+用它，PR 自带的 runner 脚本/引擎/checker 命令就会带着 runner secret 执行。修复后：
+
+- **可信 Core 固定来源**：trusted-gate 用 `ref: ${{ vars.AEGIS_TRUSTED_CORE_REF }}`
+  检出受保护分支或明确 Git SHA，**绝不**默认 PR merge ref。本 job 执行的一切
+  （runner CLI、引擎、`.aegis/aegis-project.yaml` 的 checker 命令、Hook、构建脚本）
+  都来自该可信 checkout。
+- **fail-closed 守卫**：`runners/github-actions/verify-trusted-source.sh` 在
+  `AEGIS_TRUSTED_CORE_REF` 未设置、或检出 HEAD 等于 PR head/merge SHA 时拒绝运行
+  （exit 1）。**人工环境审批不能替代可信代码来源验证。**
+- **PR 源码隔离为数据**：PR 源码单独检出到 `pr-source-data/`（ref 为 PR head），
+  仅作扫描数据——绝不执行、绝不 source、绝不作为配置/脚本权威。公共工件
+  （changed-files/diff）同样仅作数据传入 `--changed-files`/`--diff-file`。
+- **信任根不可被 PR 覆盖**：trust 文件在 `runner.temp`（项目外）；可信 Core 与 PR
+  数据目录分离，PR 文件无法覆盖 runner 脚本/验证引擎/信任根。
+- **secret 不接触不可信代码处理**：runner secret 仅在 attest/gate 步骤 env；PR 数据
+  下载/检出步骤无 secret。不可信代码（PR 脚本）从不执行，故从不接触 secret。
+
 ### 3.2 一次性仓库配置
 
 1. **Settings → Environments → New environment**：名称 `aegis-trusted`；
@@ -127,8 +147,11 @@ job: agent（不可信）                 job: trusted-gate（受保护环境 ae
    `{"<key_id>": {"public_key": "<64-hex 公钥>"}}`。
    公钥来自你的 Approval Issuer / IdP（§9）；**绝不放私钥**，也绝不从
    agent 可编辑的仓库文件读取。
-4. **最小权限**：workflow 与两个 job 均只声明 `permissions: contents: read`。
-5. 将参考工作流复制到 `.github/workflows/`，按仓库实际调整 agent 步骤与
+4. **可信 Core 来源**：environment variable `AEGIS_TRUSTED_CORE_REF` —— 受保护
+   分支名或明确 commit SHA，承载可信 AEGIS Core，**绝不**填 PR ref。trusted-gate
+   据此检出可信代码；`verify-trusted-source.sh` 守卫拒绝未设置或解析到 PR 代码。
+5. **最小权限**：workflow 与两个 job 均只声明 `permissions: contents: read`。
+6. 将参考工作流复制到 `.github/workflows/`，按仓库实际调整 agent 步骤与
    `--config` 路径。
 
 ### 3.3 工作流中的 secret 引用（仅 trusted-gate job）
@@ -315,8 +338,14 @@ CLI 退出码：`0` 成功 · `1` 用法/输入错误 · `2` 信任设置被拒�
 ```bash
 cd .aegis
 python3 -m unittest tests.test_wp05_trusted_runner     # WP-05 专项
+python3 -m unittest tests.test_wp05_workflow_security  # WP-05 工作流安全边界（FINAL）
 python3 -m unittest discover -s tests -t .             # 全量 canonical（须保持绿）
 ```
+
+> **远程 CI 验证状态**：真实 GitHub Actions **尚未运行**。本轮仅完成本地安全验证
+> （工作流静态边界检查 + 守卫脚本真实子进程 + 缺失 Runner HIGH/CRITICAL BLOCKED
+> 真实引擎子进程）。**不得宣称已完成远程 CI 验证**；远程首跑须由管理员完成 §3.2
+> 配置后另行验收。
 
 专项测试覆盖：bundle→attestation 往返（`load_trust_context ok=True`）、
 篡改 bundle/secret ⇒ `ok=False`、项目内 provider 拒绝、group/world-writable

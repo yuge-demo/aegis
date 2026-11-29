@@ -12,6 +12,12 @@ adr: .aegis/governance/adr/ADR-0013-final-acceptance-governance-closure.md
 card: PRE-SYNC INTEGRATION HARDENING (pasted_content_2026-11-29_11-47-09)
 base_remote_head: fbf39a7
 code_test_sha: 8045e23abf6ebcd744f87266dfd092d7a441ec00
+presync_docs_sha: 2e9d18ad0e9cb5f26b90aff15ef730734c17b9ae
+wp05_security_fix_sha: f2d79516267fc4853c67ca050cd1920f3ed8ac58
+main_distinction:
+  local_and_gitee_main: 668b296f2481a1de325319a523125721aaa2cf1e
+  github_main: 39626a0742eb6eb00f143c9f37dac47e782877c2
+  note: "GitHub main 独立演进；本轮不动 main，功能分支基于本地 668b296 谱系"
 
 applied_rules:
   - rule: EQ-04
@@ -87,7 +93,12 @@ verification_evidence:
   - check: "real pre-commit hook"
     result: "install rc0 + real git commit rc0, AEGIS_GATE: PASS (clean commit not blocked)"
   - check: "mirror consistency"
-    result: "github + gitee feature SHA == ea91ce1 (MIRROR_CONSISTENT=YES); main/tag untouched"
+    result: "github + gitee feature SHA consistent at FINAL WP-05 HEAD (MIRROR_CONSISTENT=YES); main/tag untouched; GitHub main 39626a0 != local/Gitee 668b296 (not modified)"
+  - check: "FINAL WP-05 canonical full suite"
+    command: "python3 -m unittest discover -s tests -t . (cwd=.aegis)"
+    result: "1642 tests OK (skipped=6), EXIT 0 @ f2d7951 (1628 historical preserved + 14 workflow security)"
+  - check: "FINAL WP-05 workflow security boundary"
+    result: "tests.test_wp05_workflow_security 14 OK (8 static boundary + 4 real guard subprocess + 2 real missing-runner HIGH/CRITICAL BLOCKED); remote GitHub Actions UNVERIFIED"
 exceptions: []
 issues:
   - "GitHub Actions workflow static-checked only (yaml.safe_load + isolation asserts); not executed in real Actions env (needs protected environment)"
@@ -95,3 +106,19 @@ issues:
   - "external identity / KMS not connected; deployment steps in trusted-runner-manual.md"
   - "nested .aegis/.aegis ownership unconfirmed; preserved + reported (WP-07), not opened/deleted"
 final_status: PASS
+
+wp05_final_security_fix:
+  card: "FINAL WP-05 TRUSTED WORKFLOW SECURITY FIX (base 2e9d18a)"
+  p0: "trusted-gate default checkout pulled PR merge ref, letting untrusted PR code run with the runner secret"
+  fix:
+    - "trusted core pinned to vars.AEGIS_TRUSTED_CORE_REF (protected branch/SHA, never PR merge)"
+    - "fail-closed verify-trusted-source.sh: unset ref / HEAD==PR head|merge => exit 1"
+    - "PR source isolated to pr-source-data/ (data only, never executed/sourced/config authority)"
+    - "runner/engine/checker commands all from trusted checkout; secret only in attest/gate steps"
+  changed_files:
+    - runners/github-actions/aegis-trusted-approval.yml
+    - runners/github-actions/verify-trusted-source.sh
+    - tests/test_wp05_workflow_security.py
+  new_tests: 14
+  remote_ci: "UNVERIFIED — real GitHub Actions not run; no remote CI verification claimed"
+  scope_stop: "Trusted Runner workflow security boundary only; no other governance module refactored; stop on completion"

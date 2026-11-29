@@ -145,3 +145,29 @@ hook 输出: AEGIS_GATE: PASS   （未错误阻止正常提交）
 | `traces/2026-11-29-aegis-v11-presync-hermes.yaml` | Development Trace |
 | `governance/adr/ADR-0013-...md` | PRE-SYNC addendum（保留 R1–R5 原文） |
 | Universal Governance Blueprint | N/A（本轮无结构性蓝图变更，additive） |
+
+## 10. FINAL WP-05 — Trusted 工作流安全边界修复（基线 `2e9d18a`）
+
+**P0**：原 `trusted-gate` 用默认 `actions/checkout@v4`，在 `pull_request` 下检出 PR 合并提交，
+使不可信 PR 自带的 runner 脚本/引擎/checker 命令带着 runner secret 执行。
+
+**修复**（仅工作流安全边界，不重构其他治理模块）：
+- 可信 Core 固定 `ref: ${{ vars.AEGIS_TRUSTED_CORE_REF }}`（受保护分支/SHA，绝不 PR merge）。
+- fail-closed 守卫 `runners/github-actions/verify-trusted-source.sh`：ref 未设 / HEAD==PR head|merge ⇒ exit 1。
+- PR 源码隔离到 `pr-source-data/`（仅扫描数据，绝不执行/source/作配置权威）。
+- runner/引擎/checker 命令均来自可信 checkout；secret 仅 attest/gate 步骤；公共 artifact 不含 secret。
+- 人工环境审批不能替代可信代码来源验证。
+
+**新增测试**：`tests/test_wp05_workflow_security.py` **14 用例**（8 静态边界 + 4 守卫真实 git 子进程
++ 2 缺失 Runner HIGH/CRITICAL BLOCKED 真实引擎子进程）。
+
+**回归**：canonical 全量 **1642 tests OK（skipped=6），exit 0**（1628 历史保留 + 14 新）。
+代码 SHA `f2d79516267fc4853c67ca050cd1920f3ed8ac58`。
+
+**远程 CI**：真实 GitHub Actions **尚未运行**，**不宣称已完成远程 CI 验证**；远程首跑须管理员
+完成 `trusted-runner-manual.md` §3.2 配置后另行验收。
+
+**main 区别**：本地/Gitee main `668b296`；GitHub main `39626a0`（独立演进）。本轮不动 main，
+仅推送 feature 分支；两远端 feature SHA 一致。
+
+**停止**：完成后停止，不扩大范围；交 ChatGPT 独立验收。

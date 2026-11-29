@@ -1,7 +1,8 @@
-# Commit List — AEGIS v1.1 PRE-SYNC
+# Commit List — AEGIS v1.1 PRE-SYNC + FINAL WP-05
 
 分支 `feature/aegis-v1.1-workflow-readiness`，基线远端 HEAD `fbf39a7`。
-每工作包独立提交（卡 §12）。代码/测试 SHA `8045e23`；文档增量至 `ea91ce1`。
+每工作包独立提交（卡 §12）。PRE-SYNC 代码/测试 SHA `8045e23`；§11 文档套 `2e9d18a`；
+FINAL WP-05 工作流安全修复代码 SHA `f2d7951`。
 
 | # | SHA | 工作包 | 变更 |
 |---|---|---|---|
@@ -14,13 +15,21 @@
 | 7 | `aca6f0d42acfda030c1b700e4c6ab916591b37a6` | WP-08 真实 Java+MyBatis E2E Fixture（卡 §9）+ 主链路 hook 修复 | 3 files, +392/-1 |
 | 8 | `8045e23abf6ebcd744f87266dfd092d7a441ec00` | WP-05 可部署 Trusted Runner 包（卡 §6） | 8 files, +2066 |
 | 9 | `ea91ce1a1f97f7db61f101305f55cd530c80f465` | docs: PRE-SYNC 交付报告（卡 §10/§13） | 1 file, +131 |
+| 10 | `2e9d18ad0e9cb5f26b90aff15ef730734c17b9ae` | docs: PRE-SYNC §11 交付文件套（known-gaps/backlog/commit-list/Trace/ADR-0013 addendum） | 代码树相对 8045e23 无差异 |
+| 11 | `f2d79516267fc4853c67ca050cd1920f3ed8ac58` | fix(wp05): Trusted 工作流安全边界（P0：固定可信 Core ref + PR 数据隔离 + fail-closed 守卫 + 14 安全测试） | 3 files |
+| 12 | （本提交） | docs: FINAL WP-05 收尾（手册可信来源边界/commit-list/Trace/known-gaps/交付报告） | 文档增量 |
 
-> §11 文档套（artifact-contract / baseline-lifecycle / installation-gitignore /
-> known-gaps / optimization-backlog / commit-list / Development Trace / ADR-0013 addendum）
-> 于交付报告之后补充提交，SHA 见最终交付回执。
+> 最终交付 HEAD = 第 12 行 docs 提交 SHA（推送后见两远端 feature 分支）。
+> canonical 全量在 FINAL WP-05 代码态：**1642 tests OK（skipped=6），exit 0**
+> （1628 历史保留 + 14 新工作流安全测试）。
 
-## 远端
+## 远端与 main 区别（卡 §4）
 - GitHub 权威 `github` = https://github.com/yuge-demo/aegis.git
 - Gitee 镜像 `origin` = https://gitee.com/adees_undefined/aegis
-- 推送后两远端 feature 分支 SHA 一致（MIRROR_CONSISTENT=YES）。
-- main / Tag 未推送、未修改。
+- 推送后两远端 **feature 分支** SHA 一致（MIRROR_CONSISTENT=YES）。
+- **main 分叉说明**：本地 main 与 Gitee main = `668b296f2481a1de325319a523125721aaa2cf1e`；
+  **GitHub main = `39626a0742eb6eb00f143c9f37dac47e782877c2`**（与本地/Gitee 不同源，
+  系远端 main 另行推进）。本轮**不修改、不推送任何 main**；功能分支基于本地 main
+  `668b296` 谱系，与 GitHub main `39626a0` 的区别仅在于远端 main 的独立演进，
+  不影响本功能分支的交付与验收。
+- Tag `aegis-v1.0.0`（`220e326`）未移动。

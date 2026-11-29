@@ -11,10 +11,15 @@
 - WP-08 真实 Java+MyBatis 四套 E2E Fixture（13 用例）+ 主链路 hook 修复。
 - 真实主链路：清洁项目 PASS/LOW、历史债务项目受控 Baseline 区分新增/历史、清洁提交 hook 放行、故障 fail-closed。
 - canonical 1628 测试 0 失败（详见 delivery-report §1）。
+- **FINAL WP-05 工作流安全边界**：可信 Core 固定 ref + PR 数据隔离 + fail-closed 守卫；
+  14 新测试（8 静态边界 + 4 守卫真实子进程 + 2 缺失 Runner HIGH/CRITICAL BLOCKED 真实引擎子进程）；
+  canonical 全量 **1642 OK（skipped=6）**，1628 历史保留。
 
 ## 已实现 + 已测试，但仅静态/本机验证（需真实环境复验）
-- **WP-05 GitHub Actions Trusted Runner 工作流**：仅 `yaml.safe_load` + 隔离结构静态断言，
-  **未在真实 GitHub Actions 环境执行**（需真实仓库 protected environment，本机无法 provision）。
+- **WP-05 GitHub Actions Trusted Runner 工作流**：FINAL WP-05 已补工作流安全边界的真实本机验证
+  （守卫脚本真实 git 子进程 + 缺失 Runner HIGH/CRITICAL BLOCKED 真实引擎子进程 + 静态边界断言），
+  但**仍未在真实 GitHub Actions 环境执行**（需真实仓库 protected environment，本机无法 provision）；
+  **不宣称已完成远程 CI 验证**。
 - **E2E 13 用例**：依赖 mtime 新鲜度与真实 git，仅本机多次全绿；CI/其他环境稳定性待真实 CI 验证。
 - canonical SKIPPED 计数在 6/7 间波动系环境相关 skip（`skipIf/skipUnless`），非测试不稳定。
 
