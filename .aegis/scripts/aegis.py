@@ -24,7 +24,7 @@ from pathlib import Path
 AEGIS_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(AEGIS_ROOT))
 
-from core.engine import GateState, default_registry  # noqa: E402
+from core.engine import GateState, default_registry, full_registry  # noqa: E402
 from core.engine.run import run_governance  # noqa: E402
 from core.engine.evidence import write_evidence  # noqa: E402
 from core.errors import ConfigValidationError  # noqa: E402
@@ -88,7 +88,7 @@ def cmd_status(args) -> int:
     except ConfigValidationError as exc:
         print(f"AEGIS_CONFIG_ERROR: {exc}", file=sys.stderr)
         return 1
-    reg = default_registry()
+    reg = full_registry()
     print(f"AEGIS_PROJECT: {cfg.project_id}")
     for s in reg.all():
         applies = s.applicable(tech)

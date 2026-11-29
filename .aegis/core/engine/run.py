@@ -16,7 +16,7 @@ from ..errors import ConfigValidationError
 from .approval import (ApprovalRecord, ApprovalRequirement, approval_required,
                        validate_approval, AI_PRINCIPAL)
 from .evidence import build_evidence, make_trace_id
-from .registry import CheckerRegistry, default_registry
+from .registry import CheckerRegistry, default_registry, full_registry
 from .result import GovernanceResult, aggregate_gate
 from .risk import assess_risk
 from .scheduler import schedule_checkers
@@ -33,7 +33,7 @@ def run_governance(config_path: Path, mode: str = "full",
     config = load_config_or_raise(config_path)
     project_root = Path(config.project_root)
     scripts_dir = Path(__file__).resolve().parent.parent.parent / "scripts"
-    reg = registry or default_registry()
+    reg = registry or full_registry()
 
     technology = {
         k: {"enabled": (v.get("enabled", False) if hasattr(v, "get")

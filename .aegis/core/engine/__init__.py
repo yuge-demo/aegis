@@ -29,7 +29,8 @@ from .result import (
     GATE_PRECEDENCE,
     aggregate_gate,
 )
-from .registry import CheckerSpec, CheckerRegistry, default_registry
+from .registry import (CheckerSpec, CheckerRegistry, default_registry,
+                       full_registry, DOMAIN_SPECS)
 from .scheduler import schedule_checkers, run_checker
 from .risk import RiskTier, assess_risk, load_risk_policy
 from .approval import (
@@ -50,6 +51,8 @@ __all__ = [
     "CheckerSpec",
     "CheckerRegistry",
     "default_registry",
+    "full_registry",
+    "DOMAIN_SPECS",
     "schedule_checkers",
     "run_checker",
     "RiskTier",

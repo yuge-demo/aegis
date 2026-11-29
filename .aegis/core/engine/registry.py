@@ -90,3 +90,45 @@ def default_registry() -> CheckerRegistry:
                     description="Code complexity / health tiering"),
     ]
     return CheckerRegistry(specs)
+
+
+# Opt-in domain checkers (WP-A/B/C/D/E/F/G). Each reads its OWN registry YAML
+# under <project>/.aegis/governance/registries/ and is required=False: a project
+# that has not adopted a domain gets SKIPPED (NOT_ADOPTED), never a false PASS.
+# They share the unified invocation contract (positional `scan` + --config,
+# appended by the scheduler) and the artifact execution_status semantics, so the
+# scheduler/classifier need no domain-specific branches (EQ-05 single authority).
+DOMAIN_SPECS = [
+    CheckerSpec("arch_role", "arch-role-check.py", args=("scan",), required=False,
+                artifact_relpath=".aegis/assessments/architecture/architecture-scan.json",
+                description="Module role model / dependency direction / drift (ARCH-001/002)"),
+    CheckerSpec("business", "business-check.py", args=("scan",), required=False,
+                artifact_relpath=".aegis/assessments/business/business-scan.json",
+                description="Business invariant registry / state machine / ownership (WP-B)"),
+    CheckerSpec("contract", "contract-check.py", args=("scan",), required=False,
+                artifact_relpath=".aegis/assessments/contract/contract-scan.json",
+                description="Interface & contract breaking-change / consumer impact (WP-C)"),
+    CheckerSpec("quality", "quality-check.py", args=("scan",), required=False,
+                artifact_relpath=".aegis/assessments/quality/quality-scan.json",
+                description="Change coupling / hotspots / quality trend (WP-D)"),
+    CheckerSpec("debt", "debt-check.py", args=("scan",), required=False,
+                artifact_relpath=".aegis/assessments/debt/debt-scan.json",
+                description="Technical-debt lifecycle / reintroduction / exceptions (WP-E)"),
+    CheckerSpec("security", "security-check.py", args=("scan",), required=False,
+                artifact_relpath=".aegis/assessments/security/security-scan.json",
+                description="Secrets / generic advisories / migration risk (WP-F)"),
+    CheckerSpec("behavior", "exception-check.py", args=("scan",), required=False,
+                artifact_relpath=".aegis/assessments/behavior/exception-scan.json",
+                description="Exception lifecycle / AI self-approval guard (WP-G)"),
+]
+
+
+def full_registry() -> CheckerRegistry:
+    """Core checkers + all opt-in domain checkers — the unified `aegis run` set.
+
+    default_registry() stays the stable core-four contract; full_registry() is
+    what the unified entry point schedules so every governance domain runs through
+    one gate. Domains are opt-in (absent registry -> SKIPPED), so adopting AEGIS
+    incrementally never produces false failures.
+    """
+    return CheckerRegistry(default_registry().all() + list(DOMAIN_SPECS))
