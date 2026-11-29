@@ -9,13 +9,28 @@
 #                        secret lives ONLY here. This job runs deterministic
 #                        runner + engine code, NEVER agent code.
 #
+# TRUSTED SOURCE CONTRACT (FINAL WP-05 P0 fix):
+#   The trusted-gate job checks out the AEGIS Trusted Runner Core at a
+#   PROTECTED ref / explicit Git SHA (`vars.AEGIS_TRUSTED_CORE_REF`), NEVER the
+#   default PR merge ref. Everything this job EXECUTES — runner CLI, engine,
+#   checker commands in `.aegis/aegis-project.yaml`, hooks, build scripts —
+#   comes from that trusted checkout. PR source is fetched SEPARATELY into the
+#   isolated `pr-source-data/` directory and is treated strictly as scan DATA:
+#   it is never executed, never sourced, and never used as the config/script
+#   authority. A fail-closed guard (verify-trusted-source.sh) refuses to run if
+#   the trusted core resolved to PR code or the trusted ref is unset. Human
+#   environment approval does NOT substitute for trusted-source verification.
+#
 # What crosses the job boundary: PUBLIC artifacts only (upload/download
 # artifact). The runner secret never enters the agent job, never appears in
 # artifacts, outputs or logs (GitHub masks registered secrets; the CLI also
 # redacts and never accepts secrets in argv).
 #
 # Trigger is `pull_request` (NOT `pull_request_target`): fork PR code runs
-# without any secret access by GitHub's own guarantee.
+# without any secret access by GitHub's own guarantee. A PR that edits this
+# workflow file cannot grant itself trust: the secret is scoped to the
+# protected environment and trust authority is the HMAC attestation, not the
+# workflow text.
 #
 # One-time repository setup (manual: GitHub Actions deployment):
 #   1. Settings -> Environments -> New environment `aegis-trusted`;
@@ -25,7 +40,9 @@
 #      JSON: {"<key_id>": {"public_key": "<64-hex Ed25519 PUBLIC key>"}}
 #      PUBLIC keys from your Approval Issuer / IdP — never private seeds, and
 #      never read from a repo file the agent could edit.
-#   4. Least privilege: workflow + jobs request only `contents: read`.
+#   4. Environment variable AEGIS_TRUSTED_CORE_REF — a PROTECTED branch name or
+#      explicit commit SHA holding the trusted AEGIS core. NEVER a PR ref.
+#   5. Least privilege: workflow + jobs request only `contents: read`.
 name: aegis-trusted-approval
 
 on:
@@ -65,7 +82,8 @@ jobs:
           path: agent-out/
 
   # ------------------------------------------------------------------ #
-  # TRUSTED job — protected environment; runner secret + engine only.
+  # TRUSTED job — protected environment; trusted core + runner secret + engine.
+  # Executes ONLY trusted-core code. PR content is isolated scan data.
   # ------------------------------------------------------------------ #
   trusted-gate:
     needs: agent
@@ -78,13 +96,38 @@ jobs:
       # rejects in-project trust files (load_trust_context fail-closed).
       AEGIS_TRUST_DIR: ${{ runner.temp }}/aegis-trust
     steps:
-      - uses: actions/checkout@v4
+      # (1) Trusted core at a PROTECTED ref/SHA — NOT the default PR merge ref.
+      - name: Checkout TRUSTED AEGIS core (protected ref/SHA, never PR merge)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ vars.AEGIS_TRUSTED_CORE_REF }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Download PUBLIC agent artifacts
+      # (2) Fail-closed guard: refuse if trusted ref unset or core == PR code.
+      - name: Verify trusted core source is not PR code (fail-closed)
+        env:
+          AEGIS_TRUSTED_CORE_REF: ${{ vars.AEGIS_TRUSTED_CORE_REF }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: bash .aegis/runners/github-actions/verify-trusted-source.sh
+
+      # (3) PUBLIC agent artifacts — scan DATA only (changed-files / diff).
+      - name: Download PUBLIC agent artifacts (scan data only)
         uses: actions/download-artifact@v4
         with:
           name: agent-proposal
           path: agent-out/
+
+      # (4) PR source into an ISOLATED data dir. DATA ONLY — never executed,
+      #     never sourced, never the config/script authority. No secret in scope.
+      - name: Fetch PR source into ISOLATED data dir (data only, never executed)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr-source-data
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Trusted runner — initialize protected ledger (outside project)
         run: |
@@ -105,7 +148,7 @@ jobs:
             --project-root "$GITHUB_WORKSPACE" \
             --out "$AEGIS_TRUST_DIR/trust-bundle.json"
 
-      - name: Trusted runner — HMAC attestation (secret stays in this job)
+      - name: Trusted runner — HMAC attestation (secret stays in this step)
         env:
           AEGIS_TRUST_RUNNER_SECRET: ${{ secrets.AEGIS_TRUST_RUNNER_SECRET }}
         run: |
@@ -113,11 +156,12 @@ jobs:
             --bundle "$AEGIS_TRUST_DIR/trust-bundle.json" \
             --out "$AEGIS_TRUST_DIR/attestation.txt"
 
-      - name: Gate — deterministic AEGIS engine only (NO agent code in this job)
+      - name: Gate — deterministic TRUSTED engine only (PR content is data, never executed)
         env:
           # The gate receives the attested PUBLIC bundle + attestation, and the
           # protected secret DIRECTLY from the environment secret store — never
-          # through an agent-controllable channel. Only the engine runs here.
+          # through an agent-controllable channel. Only trusted-core engine runs.
+          # Config + scripts are from the TRUSTED checkout (step 1), NOT PR code.
           AEGIS_TRUST_PROVIDER_FILE: ${{ runner.temp }}/aegis-trust/trust-bundle.json
           AEGIS_TRUST_RUNNER_SECRET: ${{ secrets.AEGIS_TRUST_RUNNER_SECRET }}
         run: |
@@ -126,8 +170,10 @@ jobs:
           AEGIS_TRUST_OWNER_UID="$(id -u)"   # runner uid owns the protected files
           export AEGIS_TRUST_OWNER_UID
           # HIGH/CRITICAL without a valid human approval => exit 4 (BLOCKED).
-          # To consume a human-signed approval issued out-of-band by the
-          # Approval Issuer, add: --approval path/to/approval.json
+          # PR change evidence is passed as DATA (--changed-files / --diff-file);
+          # the trusted config's checker commands run, never PR-defined commands.
+          # To consume a human-signed approval issued out-of-band, add:
+          #   --approval path/to/approval.json
           python3 .aegis/scripts/aegis.py run \
             --config .aegis/aegis-project.yaml \
             --changed-files agent-out/changed-files.txt \
