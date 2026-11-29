@@ -48,5 +48,6 @@
 > 统一全量回归：**1410 OK (skipped=6)**，123.7s，exit 0（基线 1366，+44，无删减）。
 > 真实 CLI/Hook 负向 ad-hoc：`HERMES_VERIFY_SECURITY_CLOSURE=PASS (7/7)` exit 0。
 > ADR-0013 增补；报告 `final-acceptance-fix/security-closure-report.md`。
-> main 未动（本地 `668b296`）；aegis-v1.0.0 Tag（`220e326`）未动；未合并/未创建 Release。
+> main 未动（GitHub `39626a0`；本地/Gitee 独立仓 `668b296`）；aegis-v1.0.0 Tag（`220e326`）未动；未合并/未创建 Release。
+> 权威远端 `github`=yuge-demo/aegis（`464de1c..d677e94` fast-forward，0/0）；`origin`=Gitee 镜像同步一致。
 > 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪。

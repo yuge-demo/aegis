@@ -105,5 +105,7 @@
 - CI 审批来源（可信审批端签发集成）尚未接入真实 CI 流水线（OB-17）；本轮提供 `issue_signed_approval`
   签发助手与信任锚格式，审批端私钥管理属外部系统。
 - 信任锚 `approval-trust.yaml` 需项目安装时由可信方布署公钥；缺失信任锚 → HIGH/CRITICAL 审批一律拒绝（fail-closed）。
-- 安全边界：未修改 main（本地 `668b296`）；未移动 `aegis-v1.0.0` Tag（`220e326`）；未合并；未创建 Release；
-  未触碰其他会话未跟踪 `.aegis/.aegis/`。
+- 安全边界：未修改 main（GitHub `yuge-demo/aegis` main=`39626a0`；本地/Gitee 独立仓 main=`668b296`，两者均未动）；
+  未移动 `aegis-v1.0.0` Tag（`220e326`）；未合并；未创建 Release；未触碰其他会话未跟踪 `.aegis/.aegis/`。
+- 远端说明：交付权威远端为 `github`=`https://github.com/yuge-demo/aegis.git`（feature 分支 `464de1c..d677e94`
+  clean fast-forward，local/remote 0/0）；`origin`=`https://gitee.com/adees_undefined/aegis` 为镜像，同步推送一致。
