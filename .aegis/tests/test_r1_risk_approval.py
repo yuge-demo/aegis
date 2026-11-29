@@ -1,0 +1,277 @@
+"""R1 — risk identification + human approval closed loop (FINAL ACCEPTANCE FIX).
+
+Proves: automatic change-risk identification maps to risk-tiering.yaml; the
+policy is fail-closed (missing/corrupt/duplicate/unknown-tier/illegal-proposal/
+unknown-trigger all error, never a trustworthy LOW); the executing agent cannot
+lower risk; HIGH/CRITICAL need a valid HUMAN approval bound to project/task/tier/
+scope and unexpired; AI self-approval and forged/stale/mismatched records are
+rejected. Legacy assess_risk/validate_approval contracts stay intact.
+"""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+AEGIS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(AEGIS))
+
+from core.engine import risk as risk_mod  # noqa: E402
+from core.engine.risk import (  # noqa: E402
+    RiskTier, RiskPolicyError, assess_risk, load_risk_policy,
+    identify_change_risk, validate_policy,
+)
+from core.engine.approval import (  # noqa: E402
+    ApprovalRecord, ApprovalRequirement, validate_approval,
+    AI_PRINCIPAL, HUMAN_PRINCIPAL,
+)
+from core.engine.registry import CheckerRegistry  # noqa: E402
+from core.engine.run import run_governance  # noqa: E402
+from core.engine.result import GateState  # noqa: E402
+
+CONFIG = """schema_version: 1
+project:
+  project_id: r1proj
+  project_name: r1proj
+  root: ".."
+technology:
+  java: {enabled: true, build_tool: maven}
+  mybatis: {enabled: false}
+modules:
+  - module_id: alpha
+    module_path: "alpha"
+    kind: java
+    source_roots: ["src/main/java"]
+    package_prefix: com.demo.alpha
+    owned_tables: []
+    allowed_dependencies: []
+  - module_id: beta
+    module_path: "beta"
+    kind: java
+    source_roots: ["src/main/java"]
+    package_prefix: com.demo.beta
+    owned_tables: []
+    allowed_dependencies: []
+build:
+  commands:
+    - id: build
+      argv: ["mvn", "-B", "package"]
+      working_dir: "."
+governance:
+  mode: observe
+  applicable_profiles: [java-spring]
+"""
+
+
+def _rec(**kw):
+    base = dict(applicant="ai-agent", owner="lead", scope="module:x", reason="r",
+                risk="HIGH", compensation="c", approver="human-lead",
+                review_condition="30d", approver_principal=HUMAN_PRINCIPAL,
+                approved_at="2026-11-29T00:00:00Z", project_id="r1proj",
+                task_id="T1")
+    base.update(kw)
+    return ApprovalRecord(**base)
+
+
+def _bind_req(**kw):
+    base = dict(tier="HIGH", action="governance:full", scope="module:x",
+                project_id="r1proj", task_id="T1", bind=True)
+    base.update(kw)
+    return ApprovalRequirement(**base)
+
+
+class TestRiskGradingR1(unittest.TestCase):
+    def setUp(self):
+        self.policy = load_risk_policy()
+
+    def test_low_no_trigger(self):
+        self.assertEqual(assess_risk("LOW", [], self.policy)["effective_tier"], "LOW")
+
+    def test_agent_low_cannot_lower_high_trigger(self):
+        r = assess_risk("LOW", ["authentication_or_authorization_semantics"], self.policy)
+        self.assertEqual(r["effective_tier"], "HIGH")
+        self.assertFalse(r["downgraded"])
+
+    def test_critical_trigger(self):
+        r = assess_risk("LOW", ["destructive_production_data_change"], self.policy)
+        self.assertEqual(r["effective_tier"], "CRITICAL")
+
+    def test_illegal_proposed_tier_blocked(self):
+        with self.assertRaises(RiskPolicyError):
+            assess_risk("SUPER", [], self.policy)
+
+    def test_unknown_trigger_blocked(self):
+        with self.assertRaises(RiskPolicyError):
+            assess_risk("LOW", ["not_a_real_trigger"], self.policy)
+
+    def test_uncertain_upgrades(self):
+        self.assertEqual(assess_risk("LOW", [], self.policy, uncertain=True)["effective_tier"], "HIGH")
+
+
+class TestPolicyFailClosed(unittest.TestCase):
+    def _write(self, text):
+        d = tempfile.mkdtemp()
+        p = Path(d) / "risk-tiering.yaml"
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_missing_policy_blocked(self):
+        with self.assertRaises(RiskPolicyError):
+            load_risk_policy(Path(tempfile.mkdtemp()) / "nope.yaml")
+
+    def test_corrupt_yaml_blocked(self):
+        with self.assertRaises(RiskPolicyError):
+            load_risk_policy(self._write("hard_triggers: [unclosed\n"))
+
+    def test_duplicate_key_blocked(self):
+        with self.assertRaises(RiskPolicyError):
+            load_risk_policy(self._write("hard_triggers:\n  high: [a]\n  high: [b]\n"))
+
+    def test_unknown_tier_blocked(self):
+        with self.assertRaises(RiskPolicyError):
+            load_risk_policy(self._write("hard_triggers:\n  banana: [x]\n"))
+
+    def test_empty_policy_blocked(self):
+        with self.assertRaises(RiskPolicyError):
+            load_risk_policy(self._write("{}\n"))
+
+    def test_empty_policy_never_low(self):
+        self.assertIn("RISK_POLICY_EMPTY", validate_policy({}))
+        with self.assertRaises(RiskPolicyError):
+            assess_risk("LOW", [], {})
+
+
+class TestIdentifyChangeRisk(unittest.TestCase):
+    def test_auth_surface(self):
+        r = identify_change_risk(["src/main/java/com/demo/SecurityConfig.java"], "")
+        self.assertIn("authentication_or_authorization_semantics", r["triggers"])
+
+    def test_destructive_sql(self):
+        r = identify_change_risk(["db/V1__drop.sql"], "DROP TABLE fa_asset;")
+        self.assertIn("destructive_production_data_change", r["triggers"])
+
+    def test_contract_surface(self):
+        r = identify_change_risk(["src/main/java/com/demo/api/AssetController.java"], "")
+        self.assertIn("public_contract_breaking_change", r["triggers"])
+
+    def test_dependency_upgrade(self):
+        r = identify_change_risk(["pom.xml"], "<version>2.0.0</version>")
+        self.assertIn("major_runtime_or_dependency_upgrade", r["triggers"])
+
+    def test_security_disable(self):
+        r = identify_change_risk([], "http.csrf().disable();")
+        self.assertIn("disabling_security_control", r["triggers"])
+
+    def test_no_evidence_uncertain(self):
+        self.assertTrue(identify_change_risk(None, "")["uncertain"])
+
+    def test_empty_changeset_not_uncertain(self):
+        r = identify_change_risk([], "")
+        self.assertFalse(r["uncertain"])
+        self.assertEqual(r["triggers"], [])
+
+
+class TestApprovalBinding(unittest.TestCase):
+    def test_valid_bound_human_approval(self):
+        self.assertTrue(validate_approval(_rec(), _bind_req())["satisfied"])
+
+    def test_ai_approver_rejected(self):
+        r = validate_approval(_rec(approver_principal=AI_PRINCIPAL), _bind_req())
+        self.assertFalse(r["satisfied"])
+        self.assertIn("AI_CANNOT_APPROVE_HIGH_RISK", r["issues"])
+
+    def test_ai_self_approval_rejected(self):
+        r = validate_approval(_rec(applicant="ai-agent", approver="ai-agent",
+                                   approver_principal=HUMAN_PRINCIPAL), _bind_req())
+        self.assertIn("AI_SELF_APPROVAL_FORBIDDEN", r["issues"])
+
+    def test_risk_mismatch_rejected(self):
+        r = validate_approval(_rec(risk="LOW"), _bind_req(tier="HIGH"))
+        self.assertIn("APPROVAL_RISK_MISMATCH", r["issues"])
+
+    def test_scope_mismatch_rejected(self):
+        r = validate_approval(_rec(scope="module:other"), _bind_req(scope="module:x"))
+        self.assertIn("APPROVAL_SCOPE_MISMATCH", r["issues"])
+
+    def test_project_mismatch_rejected(self):
+        r = validate_approval(_rec(project_id="other"), _bind_req(project_id="r1proj"))
+        self.assertIn("APPROVAL_PROJECT_MISMATCH", r["issues"])
+
+    def test_task_mismatch_rejected(self):
+        r = validate_approval(_rec(task_id="T2"), _bind_req(task_id="T1"))
+        self.assertIn("APPROVAL_TASK_MISMATCH", r["issues"])
+
+    def test_expired_rejected(self):
+        r = validate_approval(_rec(expires_at="2020-01-01T00:00:00Z"), _bind_req())
+        self.assertIn("APPROVAL_EXPIRED", r["issues"])
+
+    def test_missing_approved_at_rejected(self):
+        r = validate_approval(_rec(approved_at=None), _bind_req())
+        self.assertIn("APPROVAL_FIELD_MISSING:approved_at", r["issues"])
+
+    def test_forged_missing_fields_rejected(self):
+        r = validate_approval(_rec(reason="", compensation=""), _bind_req())
+        self.assertFalse(r["satisfied"])
+
+    def test_legacy_contract_preserved(self):
+        # bind=False keeps original semantics: risk/scope not cross-checked.
+        legacy = ApprovalRequirement("CRITICAL", "x")
+        rec = ApprovalRecord(applicant="ai-agent", owner="lead", scope="module:x",
+                             reason="r", risk="HIGH", compensation="c",
+                             approver="human-lead", review_condition="30d",
+                             approver_principal=HUMAN_PRINCIPAL)
+        self.assertTrue(validate_approval(rec, legacy)["satisfied"])
+
+
+class TestRunGovernanceR1(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / ".aegis").mkdir()
+        self.cfg = self.tmp / ".aegis" / "aegis-project.yaml"
+        self.cfg.write_text(CONFIG, encoding="utf-8")
+        self.empty = CheckerRegistry([])
+
+    def _run(self, **kw):
+        return run_governance(self.cfg, registry=self.empty, **kw)
+
+    def test_low_benign_autonomous(self):
+        r = self._run(changed_files=["README.md"], diff_text="fix typo")
+        self.assertEqual(r.risk_tier, "LOW")
+        self.assertFalse(r.approval_required)
+
+    def test_high_auto_blocks_unapproved(self):
+        r = self._run(changed_files=["alpha/src/main/java/com/demo/SecurityConfig.java"],
+                      diff_text="@PreAuthorize changed")
+        self.assertEqual(r.risk_tier, "HIGH")
+        self.assertTrue(r.approval_required)
+        self.assertFalse(r.approval_satisfied)
+
+    def test_high_with_bound_approval_satisfied(self):
+        r = self._run(changed_files=["alpha/src/main/java/com/demo/SecurityConfig.java"],
+                      diff_text="auth", task_id="T1", scope="module:x",
+                      approval=_rec(scope="module:x", risk="HIGH"))
+        self.assertEqual(r.risk_tier, "HIGH")
+        self.assertTrue(r.approval_satisfied)
+
+    def test_agent_low_actual_high_wins(self):
+        r = self._run(proposed_tier="LOW",
+                      changed_files=["alpha/src/main/java/com/demo/SecurityConfig.java"],
+                      diff_text="auth")
+        self.assertEqual(r.risk_tier, "HIGH")
+
+    def test_critical_irreversible_requires_human(self):
+        r = self._run(changed_files=["db/x.sql"], diff_text="DROP DATABASE prod;")
+        self.assertEqual(r.risk_tier, "CRITICAL")
+        self.assertTrue(r.approval_required)
+        self.assertFalse(r.approval_satisfied)
+
+    def test_missing_policy_blocked(self):
+        with mock.patch.object(risk_mod, "_POLICY_PATH",
+                               Path(tempfile.mkdtemp()) / "absent.yaml"):
+            r = self._run(changed_files=["README.md"], diff_text="x")
+        self.assertEqual(r.overall, GateState.BLOCKED)
+        self.assertTrue(any(i.startswith("RISK_POLICY_BLOCKED") for i in r.issues))
+
+
+if __name__ == "__main__":
+    unittest.main()

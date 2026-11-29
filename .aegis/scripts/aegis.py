@@ -27,7 +27,21 @@ sys.path.insert(0, str(AEGIS_ROOT))
 from core.engine import GateState, default_registry, full_registry  # noqa: E402
 from core.engine.run import run_governance  # noqa: E402
 from core.engine.evidence import write_evidence  # noqa: E402
+from core.engine.approval import ApprovalRecord  # noqa: E402
 from core.errors import ConfigValidationError  # noqa: E402
+
+
+def _load_approval(path: str) -> ApprovalRecord:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("approval file must contain a JSON object")
+    return ApprovalRecord.from_dict(data)
+
+
+def _read_lines(path: str) -> list:
+    return [ln.split("#", 1)[0].strip()
+            for ln in Path(path).read_text(encoding="utf-8").splitlines()
+            if ln.split("#", 1)[0].strip()]
 
 
 def _exit_code(result) -> int:
@@ -44,13 +58,40 @@ def _default_config() -> Path:
 
 
 def cmd_run(args) -> int:
+    approval = None
+    if getattr(args, "approval", None):
+        try:
+            approval = _load_approval(args.approval)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"AEGIS_APPROVAL_ERROR: {exc}", file=sys.stderr)
+            return 1
+    changed_files = None
+    if getattr(args, "changed_files", None):
+        try:
+            changed_files = _read_lines(args.changed_files)
+        except OSError as exc:
+            print(f"AEGIS_CHANGED_FILES_ERROR: {exc}", file=sys.stderr)
+            return 1
+    diff_text = ""
+    if getattr(args, "diff_file", None):
+        try:
+            diff_text = Path(args.diff_file).read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"AEGIS_DIFF_ERROR: {exc}", file=sys.stderr)
+            return 1
     try:
         result = run_governance(
             Path(args.config), mode=args.mode,
             only=args.only.split(",") if args.only else None,
             proposed_tier=args.tier,
             triggered_hard_triggers=args.trigger or [],
-            acting_principal=args.principal)
+            acting_principal=args.principal,
+            approval=approval,
+            changed_files=changed_files,
+            diff_text=diff_text,
+            task_id=getattr(args, "task_id", "") or "",
+            scope=getattr(args, "scope", "") or "",
+            auto_risk=not getattr(args, "no_auto_risk", False))
     except ConfigValidationError as exc:
         print(f"AEGIS_CONFIG_ERROR: {exc}", file=sys.stderr)
         return 1
@@ -113,6 +154,12 @@ def main(argv=None) -> int:
     run.add_argument("--trigger", action="append", help="hard-trigger key (repeatable)")
     run.add_argument("--principal", default="AI", choices=["AI", "HUMAN"])
     run.add_argument("--evidence", default=None, help="write evidence bundle to path")
+    run.add_argument("--approval", default=None, help="validated ApprovalRecord JSON file")
+    run.add_argument("--task-id", default="", help="task id the approval is bound to")
+    run.add_argument("--scope", default="", help="operation scope the approval is bound to")
+    run.add_argument("--changed-files", default=None, help="file of changed paths (auto risk)")
+    run.add_argument("--diff-file", default=None, help="file with unified diff (auto risk)")
+    run.add_argument("--no-auto-risk", action="store_true", help="disable automatic risk identification")
     run.set_defaults(func=cmd_run)
 
     gate = sub.add_parser("gate", help="aggregate gate state")

@@ -229,6 +229,69 @@ def _check_recursive_aliases(text: str) -> None:
     walk(node)
 
 
+class RegistryParseError(ValueError):
+    """A governance registry / policy could not be safely parsed (R4).
+
+    Carries a stable ``code`` so every caller maps it to the same fail-closed
+    semantics (BLOCKED), never to an empty config that could PASS.
+    """
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(f"{code}: {message}")
+
+
+def safe_load_yaml(text: str) -> Any:
+    """Unified safe YAML parse for governance registries/policies (R4).
+
+    Reuses the SAME machinery as load_config (EQ-05 single authority, no second
+    implementation): recursive-alias pre-pass, duplicate-key pre-pass, then the
+    canonical _AegisSafeLoader parse. Raises RegistryParseError with a stable
+    code on any structural problem; never returns a partial/empty document on
+    error. Callers add their own top-level/version/unknown-field checks.
+    """
+    if yaml is None:
+        raise RegistryParseError("YAML_DEPENDENCY_MISSING", "PyYAML is required")
+    try:
+        _check_recursive_aliases(text)
+        _check_duplicate_keys(text)
+    except _RecursiveAliasError as exc:
+        raise RegistryParseError("RECURSIVE_YAML_ALIAS", str(exc)) from exc
+    except _DuplicateKeyError as exc:
+        raise RegistryParseError("DUPLICATE_YAML_KEY", str(exc)) from exc
+    except yaml.YAMLError as exc:
+        raise RegistryParseError("YAML_PARSE_ERROR", str(exc)) from exc
+    try:
+        loader = _AegisSafeLoader(text)
+        try:
+            return loader.get_single_data()
+        finally:
+            loader.dispose()
+    except yaml.YAMLError as exc:
+        raise RegistryParseError("YAML_PARSE_ERROR", str(exc)) from exc
+
+
+def load_yaml_file(path: Any) -> Any:
+    """Read a UTF-8 (BOM-tolerant) YAML file and safe-parse it (R4).
+
+    Missing file / read error / encoding error / parse error all raise
+    RegistryParseError with a stable code — fail-closed, never empty-on-error.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise RegistryParseError("FILE_NOT_FOUND", f"file not found: {p}")
+    try:
+        text = p.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise RegistryParseError(
+            "ENCODING_ERROR",
+            f"not valid UTF-8 (offset {exc.start}..{exc.end}); re-save as UTF-8") from exc
+    except OSError as exc:
+        raise RegistryParseError("READ_ERROR", f"cannot read file: {exc}") from exc
+    return safe_load_yaml(text)
+
+
 @dataclass
 class ConfigResult:
     """Outcome of load_config.
