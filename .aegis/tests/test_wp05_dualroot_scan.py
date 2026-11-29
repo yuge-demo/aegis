@@ -177,6 +177,19 @@ class DualRootScanProof(unittest.TestCase):
         self.assertFalse((self.trusted / rel).exists())
         self.assertFalse((self.pr / rel).exists())
 
+    def test_empty_pr_source_blocked_not_pass(self):
+        # WP-C: an empty PR source tree must fail-closed (BLOCKED), never PASS.
+        empty = Path(self.tmp.name) / "empty-pr"
+        empty.mkdir()
+        os.environ["AEGIS_SOURCE_ROOT"] = str(empty)
+        cfg = load_config(self.config).config
+        self.assertEqual(cfg.scan_root, empty)
+        files, _owner, _amb = arch.collect_java_files(cfg)
+        self.assertEqual(files, [])
+        report = arch.run_check(self.config)
+        self.assertIn(report["execution_status"], ("BLOCKED", "UNKNOWN"))
+        self.assertTrue(report["reasons"], "empty PR must fail-closed with a reason")
+
 
 def json_blob(obj):
     import json
