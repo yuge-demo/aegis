@@ -1,0 +1,60 @@
+# AEGIS WP-G behavior exceptions registry — EXAMPLE / TEMPLATE.
+#
+# Opt-in: a project adopts behavior-exception governance by placing this file at
+#   <project_root>/.aegis/governance/registries/exceptions.yaml
+# and registering the `behavior` checker (exception-check.py). Absent registry
+# => SKIPPED (never PASS). Malformed registry => BLOCKED.
+#
+# Every exception MUST carry all 8 lifecycle fields:
+#   applicant, owner, scope, reason, risk, compensation, approval_record,
+#   review_condition
+# Optional fields: expires_at, review_date (ISO YYYY-MM-DD; past date => EXPIRED
+# finding), hard_triggers (keys from policies/risk-tiering.yaml; they FORCE the
+# effective risk tier up — the declared risk is a floor, never a ceiling),
+# uncertain (true bumps the effective tier to at least HIGH).
+#
+# Approval semantics (core/engine/approval.py — reused, not reimplemented):
+#   * HIGH/CRITICAL require a complete approval_record with a HUMAN approver;
+#     an AI principal can never approve a high-risk exception, and AI
+#     self-approval (approver == applicant) is forbidden.
+#   * LOW/MEDIUM are autonomous; the approval_record is an acknowledgment,
+#     not a human-approval gate.
+#
+# This example is fully valid: scanning it yields COMPLETED (exit 0).
+
+version: 1
+registry_id: example.behavior_exceptions
+description: Example registry shipped with AEGIS WP-G; copy and adapt per project.
+
+exceptions:
+  - id: EX-EXAMPLE-001
+    applicant: ai-agent
+    owner: human-lead
+    scope: "module:order / temporary direct read of shared reference data"
+    reason: "Reference-data service is not yet extracted; direct read avoids blocking the release."
+    risk: MEDIUM
+    compensation: "Targeted regression on order queries; extraction tracked as follow-up task."
+    approval_record:
+      approver: human-lead
+      approver_principal: HUMAN
+      approved_at: "2026-11-20"
+    review_condition: "Re-review when the reference-data service lands, or after 60 days."
+    expires_at: "2027-06-30"
+    review_date: "2027-03-31"
+
+  - id: EX-EXAMPLE-002
+    applicant: ai-agent
+    owner: human-architect
+    scope: "module:billing -> module:ledger cross-module boundary change"
+    reason: "Ledger posting must read billing context through the public service interface during migration."
+    risk: HIGH
+    hard_triggers:
+      - cross_module_boundary_change
+    compensation: "Contract tests on the public interface; dependency-map update; rollback plan recorded."
+    approval_record:
+      approver: human-architect
+      approver_principal: HUMAN
+      approved_at: "2026-11-25"
+    review_condition: "Re-review after migration cutover; exception closes when the temporary read is removed."
+    expires_at: "2027-06-30"
+    review_date: "2027-03-31"
