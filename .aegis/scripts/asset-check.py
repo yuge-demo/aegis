@@ -32,6 +32,7 @@ import os
 import re
 import sys
 import json
+import time
 import fnmatch
 import argparse
 import subprocess
@@ -72,6 +73,26 @@ EXCLUDE_DIRS = {
     "venv", "env", "__pycache__", ".idea", ".gradle", ".mvn", "coverage", ".next",
     ".nuxt", ".pytest_cache", ".mypy_cache", ".tox", "bower_components",
 }
+# B3 / ADR-0002: generated / backup / release trees pruned by EXACT directory-name
+# match at a path boundary (never a basename glob — '*backup*' would wrongly prune
+# a real 'my_backup_service' business directory). Suppressed for any subtree the
+# project explicitly declares (an asset_roots entry, or a module source/test/mapper
+# root, including the ancestor chain leading to it), so a formal migration under a
+# directory named 'backup' is still scanned. Real business SQL/DDL/migrations and
+# test fixtures are never excluded by a name heuristic alone.
+DEFAULT_SCAN_EXCLUDE_DIRS = {
+    "output", "backups", "backup", "dump", "release", "docs",
+    ".playwright-mcp", ".playwright-cli",
+}
+
+# B3-C: per-module test-coverage states. NOT_APPLICABLE (an explicit library
+# capability with no test_roots) never blocks other applicable modules' coverage;
+# UNKNOWN (a non-library module that declares no test_roots) is never assumed
+# complete. Only INCOMPLETE / UNKNOWN make global coverage_complete False.
+COVERAGE_COMPLETE = "COMPLETE"
+COVERAGE_INCOMPLETE = "INCOMPLETE"
+COVERAGE_NOT_APPLICABLE = "NOT_APPLICABLE"
+COVERAGE_UNKNOWN = "UNKNOWN"
 
 # Generic idempotency clauses recognised across dialects (heuristic only; the
 # dialect-specific strict verdict is SKIPPED when no dialect is configured).
@@ -232,20 +253,104 @@ def _sql_statements(text):
     return stmts, reliable
 
 
-def discover_assets(project_root):
-    """F-44: walk the project root for asset files with symlink boundary control.
+def _count_asset_files(dirpath):
+    """Name-only count of asset-ext files under dirpath (NO content read).
 
-    Returns (assets, out_of_scope). External / dangling / looping symlinks never
-    enter the assets set (their content is never read, so external DDL cannot
-    pollute table ownership); each is reported as an OUT_OF_SCOPE finding.
-    Internal symlinks resolve to their canonical real project-relative key and
-    are deduplicated. Directory symlinks are traversed only when internal and
-    non-looping. No false PASS: callers surface out_of_scope as findings.
+    Reports excluded_files for a pruned tree without parsing it — the performance
+    problem was reading/parsing huge backup SQL, not walking names. Symlinks are
+    not followed (metadata only); build/VCS dirs are pruned.
+    """
+    n = 0
+    for dp, dns, fns in os.walk(dirpath, followlinks=False):
+        dns[:] = [d for d in dns if d not in EXCLUDE_DIRS]
+        for fn in fns:
+            if os.path.splitext(fn)[1].lower() in ASSET_EXTS:
+                n += 1
+    return n
+
+
+def _scope_roots(project_root, cfg, settings):
+    """Resolve B3 scan-scope inputs (ADR-0002).
+
+    Returns (walk_bases, protected_roots, exclude_set, scope_issues):
+      walk_bases      — explicit asset_roots (resolved, containment-checked) when
+                        declared, else [project_root] (whole-tree discovery).
+      protected_roots — real paths of explicit asset_roots + every declared module
+                        source/test/mapper root; default exclusion is suppressed
+                        for these subtrees AND their ancestor chain.
+      exclude_set     — normalized project-relative exclude_paths (boundary match).
+      scope_issues    — explainable problems (escaping/missing roots), never silent.
     """
     root = Path(project_root).resolve()
+    settings = settings or {}
+    issues, protected, walk_bases = [], set(), []
+    for ar in settings.get("asset_roots", []) or []:
+        p = root / ar
+        try:
+            real = p.resolve()
+            real.relative_to(root)
+        except (ValueError, OSError, RuntimeError):
+            issues.append({"path": str(ar), "rule": "asset_roots",
+                           "reason": "asset_root escapes project root or is unreadable"})
+            continue
+        if not real.is_dir():
+            issues.append({"path": str(ar), "rule": "asset_roots",
+                           "reason": "asset_root directory missing"})
+            continue
+        walk_bases.append(real)
+        protected.add(str(real))
+    if cfg is not None:
+        for m in cfg.modules:
+            for coll in (m.source_roots, m.test_roots, m.mapper_roots):
+                for r in coll:
+                    try:
+                        protected.add(str(Path(r).resolve()))
+                    except (OSError, RuntimeError):
+                        continue
+    exclude_set = set()
+    for ep in settings.get("exclude_paths", []) or []:
+        norm = os.path.normpath(str(ep)).replace(os.sep, "/")
+        if norm and norm != ".":
+            exclude_set.add(norm)
+    if not walk_bases:
+        walk_bases = [root]
+    return walk_bases, protected, exclude_set, issues
+
+
+def _is_protected(real_str, protected):
+    """True iff real_str is under a protected root OR is an ancestor of one."""
+    for pr in protected:
+        if real_str == pr or real_str.startswith(pr + os.sep) or pr.startswith(real_str + os.sep):
+            return True
+    return False
+
+
+def _excluded_by_paths(rel, exclude_set):
+    """Exact project-relative path-boundary match (never basename fuzzy)."""
+    return any(rel == e or rel.startswith(e + "/") for e in exclude_set)
+
+
+def discover_assets(project_root, cfg=None, settings=None):
+    """F-44 + B3/ADR-0002: walk for asset files with symlink boundary control AND
+    project-configurable scan scope.
+
+    Returns (assets, out_of_scope, scan_stats, exclusions). External / dangling /
+    looping symlinks never enter assets (their content is never read, so external
+    DDL cannot pollute table ownership); each is an OUT_OF_SCOPE finding. Internal
+    symlinks resolve to their canonical real project-relative key and dedup.
+
+    Scope: explicit asset_roots limit the walk; exclude_paths always prunes by path
+    boundary; DEFAULT_SCAN_EXCLUDE_DIRS prunes generated/backup/release trees unless
+    the project explicitly declares them (asset_roots / module roots). Exclusions are
+    recorded with rule + reason; scan_stats proves a large backup tree is not read.
+    """
+    root = Path(project_root).resolve()
+    walk_bases, protected, exclude_set, scope_issues = _scope_roots(root, cfg, settings)
     assets = {}
     out_of_scope = []
+    exclusions = list(scope_issues)
     visited_dirs = set()
+    discovered = excluded = skipped = 0
 
     def link_rel(p):
         try:
@@ -253,63 +358,102 @@ def discover_assets(project_root):
         except ValueError:
             return Path(p).as_posix()
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
-        dp_real = str(Path(dirpath).resolve())
-        if dp_real in visited_dirs:        # symlink loop back into a walked dir
-            dirnames[:] = []
-            continue
-        visited_dirs.add(dp_real)
-        keep = []
-        for d in sorted(dirnames):
-            if d in EXCLUDE_DIRS:
+    def rel_of(p):
+        try:
+            return Path(p).relative_to(root).as_posix()
+        except ValueError:
+            return Path(p).as_posix()
+
+    for base in walk_bases:
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=True):
+            dp_real = str(Path(dirpath).resolve())
+            if dp_real in visited_dirs:        # symlink loop back into a walked dir
+                dirnames[:] = []
                 continue
-            full = Path(dirpath) / d
-            if full.is_symlink():
-                try:
-                    real = full.resolve()
-                except (OSError, RuntimeError):
-                    out_of_scope.append({"path": link_rel(full), "kind": "directory",
-                                         "reason": "symlink_loop"})
+            visited_dirs.add(dp_real)
+            keep = []
+            for d in sorted(dirnames):
+                if d in EXCLUDE_DIRS:
                     continue
-                if not full.exists():
-                    out_of_scope.append({"path": link_rel(full), "kind": "directory",
-                                         "reason": "dangling_symlink"})
+                full = Path(dirpath) / d
+                rel_d = rel_of(full)
+                if _excluded_by_paths(rel_d, exclude_set):
+                    cnt = _count_asset_files(full) if full.is_dir() else 0
+                    excluded += cnt; discovered += cnt
+                    exclusions.append({"path": rel_d, "rule": "exclude_paths",
+                                       "reason": "project exclude_paths", "excluded_files": cnt})
                     continue
-                if not _within_root(full, root):
-                    out_of_scope.append({"path": link_rel(full), "kind": "directory",
-                                         "reason": "external_symlink", "target": str(real)})
+                if d in DEFAULT_SCAN_EXCLUDE_DIRS:
+                    full_real = str(full.resolve()) if full.exists() else str(full)
+                    if not _is_protected(full_real, protected):
+                        cnt = _count_asset_files(full) if full.is_dir() else 0
+                        excluded += cnt; discovered += cnt
+                        exclusions.append({"path": rel_d, "rule": "default_generated_backup",
+                                           "reason": "generated/backup/release directory (default exclusion)",
+                                           "excluded_files": cnt})
+                        continue
+                if full.is_symlink():
+                    try:
+                        real = full.resolve()
+                    except (OSError, RuntimeError):
+                        out_of_scope.append({"path": link_rel(full), "kind": "directory",
+                                             "reason": "symlink_loop"})
+                        continue
+                    if not full.exists():
+                        out_of_scope.append({"path": link_rel(full), "kind": "directory",
+                                             "reason": "dangling_symlink"})
+                        continue
+                    if not _within_root(full, root):
+                        out_of_scope.append({"path": link_rel(full), "kind": "directory",
+                                             "reason": "external_symlink", "target": str(real)})
+                        continue
+                    if str(real) == dp_real or dp_real.startswith(str(real) + os.sep):
+                        out_of_scope.append({"path": link_rel(full), "kind": "directory",
+                                             "reason": "symlink_loop"})   # ancestor cycle
+                        continue
+                    if str(real) in visited_dirs:
+                        continue   # cross-link to an already-walked dir: dedup, not a loop
+                keep.append(d)
+            dirnames[:] = keep
+            for fn in sorted(filenames):
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in ASSET_EXTS:
                     continue
-                if str(real) == dp_real or dp_real.startswith(str(real) + os.sep):
-                    out_of_scope.append({"path": link_rel(full), "kind": "directory",
-                                         "reason": "symlink_loop"})   # ancestor cycle
+                ap = Path(dirpath) / fn
+                rel_f = rel_of(ap)
+                discovered += 1
+                if _excluded_by_paths(rel_f, exclude_set):
+                    excluded += 1
+                    exclusions.append({"path": rel_f, "rule": "exclude_paths",
+                                       "reason": "project exclude_paths", "excluded_files": 1})
                     continue
-                if str(real) in visited_dirs:
-                    continue   # cross-link to an already-walked dir: dedup, not a loop
-            keep.append(d)
-        dirnames[:] = keep
-        for fn in sorted(filenames):
-            ext = os.path.splitext(fn)[1].lower()
-            if ext not in ASSET_EXTS:
-                continue
-            ap = Path(dirpath) / fn
-            if ap.is_symlink():
-                try:
-                    real = ap.resolve()
-                except (OSError, RuntimeError):
-                    out_of_scope.append({"path": link_rel(ap), "kind": "file",
-                                         "reason": "symlink_loop"})
-                    continue
-                if not ap.exists():
-                    out_of_scope.append({"path": link_rel(ap), "kind": "file",
-                                         "reason": "dangling_symlink"})
-                    continue
-                if not _within_root(ap, root):
-                    out_of_scope.append({"path": link_rel(ap), "kind": "file",
-                                         "reason": "external_symlink", "target": str(real)})
-                    continue
-            rp = _rel(ap, root)
-            assets.setdefault(rp, str(ap.resolve()))   # dedup by canonical real key
-    return assets, out_of_scope
+                if ap.is_symlink():
+                    try:
+                        real = ap.resolve()
+                    except (OSError, RuntimeError):
+                        out_of_scope.append({"path": link_rel(ap), "kind": "file",
+                                             "reason": "symlink_loop"})
+                        skipped += 1
+                        continue
+                    if not ap.exists():
+                        out_of_scope.append({"path": link_rel(ap), "kind": "file",
+                                             "reason": "dangling_symlink"})
+                        skipped += 1
+                        continue
+                    if not _within_root(ap, root):
+                        out_of_scope.append({"path": link_rel(ap), "kind": "file",
+                                             "reason": "external_symlink", "target": str(real)})
+                        skipped += 1
+                        continue
+                rp = _rel(ap, root)
+                assets.setdefault(rp, str(ap.resolve()))   # dedup by canonical real key
+    scan_stats = {
+        "discovered_files": discovered,
+        "scanned_files": len(assets),
+        "excluded_files": excluded,
+        "skipped_files": skipped,
+    }
+    return assets, out_of_scope, scan_stats, exclusions
 
 
 def discover_tests(cfg, project_root):
@@ -324,8 +468,9 @@ def discover_tests(cfg, project_root):
     root = Path(project_root).resolve()
     for m in sorted(cfg.modules, key=lambda x: x.module_id):
         if not m.test_roots:
-            missing_roots.append({"module_id": m.module_id, "test_root": None,
-                                  "reason": "no test_roots declared"})
+            # B3-C: a module that declares no test_roots is NOT a missing-root
+            # finding. Its coverage state (NOT_APPLICABLE for an explicit library
+            # capability, UNKNOWN otherwise) is decided by classify_module_coverage.
             continue
         for tr in m.test_roots:
             trp = Path(tr)
@@ -355,29 +500,125 @@ def discover_tests(cfg, project_root):
     return tests, gaps, missing_roots
 
 
+def classify_module_coverage(cfg, tests, gaps, missing_roots):
+    """B3-C: per-module test-coverage state (COMPLETE / INCOMPLETE /
+    NOT_APPLICABLE / UNKNOWN).
+
+    COMPLETE        — declared test_roots exist and were scanned (zero tests is a
+                      valid scanned result; global zero-scan safety is separate).
+    INCOMPLETE      — a declared test_root is missing, or an unsupported test
+                      language gap exists.
+    NOT_APPLICABLE  — an explicit library capability (kind=library) declares no
+                      test_roots; never blocks other applicable modules' coverage.
+    UNKNOWN         — a non-library module declares no test_roots; coverage cannot
+                      be confirmed and is never assumed complete.
+
+    Returns a deterministically ordered list of per-module coverage records.
+    """
+    tests_by_mod = defaultdict(int)
+    for t in tests:
+        tests_by_mod[t["module_id"]] += 1
+    gaps_by_mod = defaultdict(list)
+    for g in gaps:
+        gaps_by_mod[g["module_id"]].append(g)
+    missing_by_mod = defaultdict(list)
+    for mr in missing_roots:
+        missing_by_mod[mr["module_id"]].append(mr)
+    coverage = []
+    for m in sorted(cfg.modules, key=lambda x: x.module_id):
+        mid = m.module_id
+        ntests = tests_by_mod.get(mid, 0)
+        if missing_by_mod.get(mid):
+            status, reason = COVERAGE_INCOMPLETE, "declared test_root missing"
+        elif gaps_by_mod.get(mid):
+            status, reason = COVERAGE_INCOMPLETE, "unsupported test language"
+        elif m.test_roots:
+            status, reason = COVERAGE_COMPLETE, "declared test_roots scanned"
+        elif m.kind == "library":
+            status, reason = COVERAGE_NOT_APPLICABLE, \
+                "library module declares no test_roots (explicit capability)"
+        else:
+            status, reason = COVERAGE_UNKNOWN, \
+                "no test_roots declared; test coverage cannot be confirmed"
+        coverage.append({"module_id": mid, "kind": m.kind, "status": status,
+                         "test_files": ntests, "reason": reason})
+    return coverage
+
+
 # ---- reference extraction & resolution -------------------------------------
 
+_JAVA_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_EXT_CONST_RE = re.compile(r"\.[A-Za-z0-9]+")
+
+
+def _classify_literal(lit):
+    """B3-B: separate resource paths from extension constants, Java FQCNs and
+    uncertain literals. The extension gate is CASE-SENSITIVE, following real
+    filesystem semantics. Returns one of:
+      RESOURCE           — a genuine asset path / filename (resolve it)
+      EXTENSION_CONSTANT — a bare extension like ".sql" (never a resource path)
+      CLASS_NAME         — a Java fully-qualified class name (never a resource)
+      UNKNOWN            — ambiguous (multi-dot FQCN-like, or uppercase extension);
+                           retained as an unknown reference, NEVER a fake MISSING
+      NOT_RESOURCE       — no asset-extension semantics (ignored)
+    """
+    s = lit.strip()
+    if not s:
+        return "NOT_RESOURCE"
+    if _EXT_CONST_RE.fullmatch(s) or s in ASSET_EXTS:
+        return "EXTENSION_CONSTANT"
+    has_sep = "/" in s or "\\" in s
+    segs = s.split(".")
+    all_ident = len(segs) >= 2 and all(_JAVA_IDENT_RE.fullmatch(x) for x in segs)
+    # Java FQCN: dotted identifiers, no path separator, capitalized last segment
+    # (class convention) — com.alibaba.fastjson2.JSON must not become a .json file.
+    if not has_sep and all_ident and segs[-1][:1].isupper():
+        return "CLASS_NAME"
+    # No separator + >=2 dots + all identifiers: ambiguous between a package path
+    # and a multi-dot filename (com.example.sql / data.backup.sql) -> UNKNOWN.
+    if not has_sep and len(segs) >= 3 and all_ident:
+        return "UNKNOWN"
+    ext = s.rsplit(".", 1)[-1] if "." in s else ""
+    if "." + ext in ASSET_EXTS:
+        return "RESOURCE"
+    if "." + ext.lower() in ASSET_EXTS:
+        return "UNKNOWN"   # case-uncertain extension (e.g. data.SQL)
+    return "NOT_RESOURCE"
+
+
 def extract_references(text):
-    """Generic multi-language resource reference extraction.
+    """Generic multi-language resource reference extraction (B3-B hardened).
 
     Returns list of (ref, ref_type). Captures quoted asset literals, wildcard
     globs and file-read / helper-call path arguments (Java / JS / TS / Python).
+    Extension constants and Java FQCNs are NOT resources; ambiguous literals are
+    returned as UNKNOWN (retained, never fabricated MISSING). Real missing paths
+    still resolve to MISSING downstream — string references are not ignored.
     """
     refs = {}
+
+    def add(path, base_type):
+        is_glob = "*" in path or "?" in path
+        if is_glob:
+            if any(path.endswith(e) for e in ASSET_EXTS):
+                refs[path] = "WILDCARD"
+            elif any(path.lower().endswith(e) for e in ASSET_EXTS):
+                refs[path] = "UNKNOWN"   # case-uncertain glob, retained
+            return
+        kind = _classify_literal(path)
+        if kind in ("EXTENSION_CONSTANT", "CLASS_NAME", "NOT_RESOURCE"):
+            return
+        refs[path] = "UNKNOWN" if kind == "UNKNOWN" else base_type
+
     for m in READ_CALL_RE.finditer(text):
         path = m.group(2).strip()
         if path:
-            refs[path] = "WILDCARD" if ("*" in path or "?" in path) else "READ_CALL"
+            add(path, "READ_CALL")
     for m in QUOTED_RE.finditer(text):
         lit = m.group(1).strip()
         if not lit or lit in refs:
             continue
-        low = lit.lower()
-        is_glob = "*" in lit or "?" in lit
-        ends_asset = any(low.endswith(e) for e in ASSET_EXTS)
-        glob_asset = is_glob and any(fnmatch.fnmatch(low, "*" + e) for e in ASSET_EXTS)
-        if ends_asset or glob_asset:
-            refs[lit] = "WILDCARD" if is_glob else "LITERAL"
+        add(lit, "LITERAL")
     return [(r, t) for r, t in sorted(refs.items())]
 
 
@@ -493,6 +734,7 @@ def build_references(tests, assets, cfg, project_root):
     reverse_index = defaultdict(set)
     wildcard_consumers = []
     missing, ambiguous, references, out_of_bounds = [], [], [], []
+    unknown_refs = []
     for t in tests:
         try:
             text = Path(t["abspath"]).read_text(encoding="utf-8", errors="ignore")
@@ -526,6 +768,18 @@ def build_references(tests, assets, cfg, project_root):
                                     "module_id": t["module_id"],
                                     "status": "MISSING", "ref_type": "WILDCARD",
                                     "reference_line": line})
+            elif rtype == "UNKNOWN":
+                # B3-B: an ambiguous literal (FQCN-like multi-dot, or a case-uncertain
+                # extension) is retained as UNKNOWN — never resolved, never a fake
+                # MISSING. Uncertainty is surfaced, not discarded.
+                entry.update(status="UNKNOWN", resolved=None, candidates=[],
+                             candidate_paths=[],
+                             candidate_resolution_basis="unclassified-literal",
+                             resolution_status="UNKNOWN")
+                unknown_refs.append({"reference": ref, "test": t["relpath"],
+                                     "module_id": t["module_id"], "status": "UNKNOWN",
+                                     "ref_type": rtype, "reference_line": line,
+                                     "reason": "ambiguous literal (FQCN-like or case-uncertain extension)"})
             else:
                 status, resolved, cands = _resolve_literal(ref, tctx, assets, project_root)
                 entry.update(status=status, resolved=resolved, candidates=cands,
@@ -555,6 +809,7 @@ def build_references(tests, assets, cfg, project_root):
         "ambiguous_references": ambiguous,
         "out_of_bounds": out_of_bounds,
         "references": references,
+        "unknown_references": unknown_refs,
     }
 
 
@@ -1060,6 +1315,8 @@ def _report(status, project_root, **kw):
         "out_of_bounds": [], "reverse_index": {}, "wildcard_consumers": [],
         "seed_uniqueness_issues": [], "ddl_idempotency_issues": [],
         "out_of_scope": [],
+        "coverage_complete": False, "module_coverage": [], "scan_stats": {},
+        "unknown_references": [], "exclusions": [],
     }
     base.update(kw)
     return base
@@ -1081,8 +1338,10 @@ def scan_project(config_path):
         return _report(STATUS_SKIPPED, project_root,
                        reasons=["asset checker disabled by checker_settings.asset.enabled"])
 
+    _t0 = time.perf_counter()
     try:
-        assets, out_of_scope = discover_assets(project_root)
+        assets, out_of_scope, disc_stats, exclusions = discover_assets(
+            project_root, cfg, settings)
         tests, gaps, missing_roots = discover_tests(cfg, project_root)
         refs = build_references(tests, assets, cfg, project_root)
         ownership, contents, sql_assets = build_ddl_ownership(assets, cfg)
@@ -1138,9 +1397,33 @@ def scan_project(config_path):
     for o in out_of_scope:
         reasons.append(f"asset out of scope: {o['path']} ({o['reason']})")
 
-    scanned_modules = sorted({t["module_id"] for t in tests} |
-                             {m.module_id for m in cfg.modules if m.test_roots})
-    coverage_complete = not (gaps or missing_roots)
+    # B3-C: per-module coverage state; NOT_APPLICABLE never blocks, UNKNOWN is
+    # never assumed complete. Global coverage_complete excludes INCOMPLETE/UNKNOWN.
+    module_coverage = classify_module_coverage(cfg, tests, gaps, missing_roots)
+    unknown_coverage = [c for c in module_coverage if c["status"] == COVERAGE_UNKNOWN]
+    coverage_complete = all(c["status"] in (COVERAGE_COMPLETE, COVERAGE_NOT_APPLICABLE)
+                            for c in module_coverage)
+    scanned_modules = sorted(c["module_id"] for c in module_coverage)
+    for c in unknown_coverage:
+        reasons.append(f"module coverage UNKNOWN: {c['module_id']} ({c['reason']})")
+    # B3-A: exclusions are explainable (path + rule + reason).
+    for ex in exclusions:
+        reasons.append(f"scan excluded: {ex['path']} [{ex['rule']}] ({ex['reason']})")
+
+    # B3-D: scan statistics. bytes_scanned counts SQL text parsed + test files read;
+    # a default-excluded backup tree contributes NO bytes (it is never read).
+    bytes_scanned = sum(len(c.encode("utf-8", "ignore")) for c in contents.values())
+    bytes_scanned += sum(Path(t["abspath"]).stat().st_size for t in tests
+                         if Path(t["abspath"]).exists())
+    resolved_references = sum(1 for e in refs["references"] if e.get("status") == "RESOLVED")
+    resolved_references += sum(len(w.get("matches", [])) for w in refs["wildcard_consumers"])
+    scan_stats = {
+        **disc_stats,
+        "bytes_scanned": bytes_scanned,
+        "elapsed_ms": round((time.perf_counter() - _t0) * 1000, 3),
+        "unknown_references": len(refs["unknown_references"]),
+        "resolved_references": resolved_references,
+    }
     zero_scan = len(tests) == 0
 
     summary = {
@@ -1155,6 +1438,12 @@ def scan_project(config_path):
         "deletion_unknown": len(deletion_unknown),
         "coverage_complete": coverage_complete, "dialect_check_status": "SKIPPED",
         "git_deletion_source_available": git_ok,
+        "unknown_references": len(refs["unknown_references"]),
+        "coverage_not_applicable": sum(1 for c in module_coverage
+                                       if c["status"] == COVERAGE_NOT_APPLICABLE),
+        "coverage_incomplete": sum(1 for c in module_coverage
+                                   if c["status"] == COVERAGE_INCOMPLETE),
+        "coverage_unknown": len(unknown_coverage),
     }
     kw = dict(
         summary=summary, scanned_modules=scanned_modules,
@@ -1171,6 +1460,9 @@ def scan_project(config_path):
         deletion_disambiguation={"ambiguous": deletion_ambiguous,
                                  "unknown": deletion_unknown,
                                  "ref_results": ref_results},
+        coverage_complete=coverage_complete, module_coverage=module_coverage,
+        scan_stats=scan_stats, unknown_references=refs["unknown_references"],
+        exclusions=exclusions,
     )
     if zero_scan:
         reasons.insert(0, "zero scan: no test files discovered (fail-closed)")
@@ -1179,7 +1471,8 @@ def scan_project(config_path):
                         or missing_roots or refs["ambiguous_references"]
                         or refs["out_of_bounds"] or unknown_tables
                         or out_of_scope or unknown_deletions
-                        or deletion_ambiguous or deletion_unknown)
+                        or deletion_ambiguous or deletion_unknown
+                        or unknown_coverage)
     status = STATUS_FINDINGS if has_findings else STATUS_PASS
     return _report(status, project_root, **kw)
 

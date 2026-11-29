@@ -229,6 +229,25 @@ fields:
             fields:
               enabled: {type: boolean, required: false, default: true}
               timeout_seconds: {type: integer, required: false, default: 60, minimum: 1}
+              exclude_paths:
+                # B3 / ADR-0002: project-root-relative subtrees excluded from asset
+                # discovery. Additive optional extension; schema_version stays 1.
+                # Matched by EXACT path boundary (never a basename glob). An explicit
+                # user exclusion always applies. Default [] reproduces prior scope.
+                type: list
+                required: false
+                default: []
+                items: {type: path}
+              asset_roots:
+                # B3 / ADR-0002: project-root-relative roots that LIMIT asset
+                # discovery. When non-empty, ONLY these roots are walked (explicit
+                # scope wins over default whole-tree discovery and suppresses the
+                # default generated/backup exclusion within them). Default [] keeps
+                # whole-tree discovery.
+                type: list
+                required: false
+                default: []
+                items: {type: path}
           mapper:
             type: map
             required: false

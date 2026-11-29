@@ -2077,5 +2077,287 @@ class TestP2D5ConsumerProvenance(unittest.TestCase):
         self.assertIs(rr["consumer_evidence"]["seed.sql"]["test_existed"], False)
 
 
+# ---- B3: Asset scope, reference resolution & coverage integrity (ADR-0002) --
+# Fixtures A-N from the B3 card. Every behavioural test runs the REAL checker as a
+# subprocess and reads back the artifact it writes; the frozen gate consumer is
+# asserted where relevant. No real business tree is touched.
+
+class TestB3AssetIntegrity(unittest.TestCase):
+    def mk(self, pid="b3"):
+        p = Project(pid)
+        p.add_module("svc", "svc", kind="java", test_roots=("src/test/java",),
+                     source_roots=("src/main/java",), owned_tables=("t_demo",))
+        return p
+
+    def jtest(self, p, body, name="B3Test"):
+        p.put("svc/src/test/java/%s.java" % name, java_test(body, name))
+
+    def cfg(self, p, **settings):
+        """Append governance.checker_settings.asset with the given B3 settings."""
+        cfg = p.write_config()
+        parts = []
+        for k, v in settings.items():
+            if isinstance(v, list):
+                parts.append(k + ": [" + ", ".join('"%s"' % x for x in v) + "]")
+            elif isinstance(v, bool):
+                parts.append(k + ": " + ("true" if v else "false"))
+            else:
+                parts.append(k + ": " + str(v))
+        cfg.write_text(cfg.read_text()
+                       + "governance:\n  checker_settings:\n    asset: {"
+                       + ", ".join(parts) + "}\n")
+        return cfg
+
+    def _refs(self, art, key):
+        return [e["reference"] for e in art.get(key, [])]
+
+    # A: normal business SQL is NOT excluded.
+    def test_A_business_sql_not_excluded(self):
+        p = self.mk("b3a")
+        p.put("sql/business.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "sql/business.sql";')
+        art = p.scan()["art"]
+        self.assertIn("sql/business.sql", art["reverse_index"])
+        self.assertEqual(art["scan_stats"]["excluded_files"], 0)
+        self.assertEqual(art["execution_status"], "PASS")
+
+    # B: output backup SQL is default-excluded (and explainable).
+    def test_B_output_backup_default_excluded(self):
+        p = self.mk("b3b")
+        p.put("sql/business.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        p.put("output/backup-140-001.sql", "CREATE TABLE t_backup (id INT);\n")
+        self.jtest(p, '  String f = "sql/business.sql";')
+        art = p.scan()["art"]
+        self.assertNotIn("output/backup-140-001.sql", art["reverse_index"])
+        self.assertEqual(art["assets_scanned"], 1)
+        self.assertGreaterEqual(art["scan_stats"]["excluded_files"], 1)
+        rules = {e["path"]: e["rule"] for e in art["exclusions"]}
+        self.assertEqual(rules.get("output"), "default_generated_backup")
+
+    # C: explicit asset_roots limit the walk.
+    def test_C_explicit_asset_roots(self):
+        p = self.mk("b3c")
+        p.put("sql/a.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        p.put("data/b.sql", "CREATE TABLE t_other (id INT);\n")
+        self.jtest(p, '  String f = "sql/a.sql";')
+        art = p.scan(config=self.cfg(p, asset_roots=["sql"]))["art"]
+        self.assertIn("sql/a.sql", art["reverse_index"])
+        self.assertNotIn("data/b.sql", art["reverse_index"])
+        self.assertEqual(art["assets_scanned"], 1)
+
+    # D1: an explicitly declared asset_root overrides the default exclusion.
+    def test_D1_asset_root_overrides_default_exclude(self):
+        p = self.mk("b3d1")
+        p.put("backup/migration.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "backup/migration.sql";')
+        art = p.scan(config=self.cfg(p, asset_roots=["backup"]))["art"]
+        self.assertIn("backup/migration.sql", art["reverse_index"])
+        self.assertFalse(any(e["rule"] == "default_generated_backup"
+                             and e["path"] == "backup" for e in art["exclusions"]))
+
+    # D2: a formal Migration under a backup-named dir declared as a module root is
+    # protected (ancestor chain) — never unconditionally excluded by name.
+    def test_D2_module_root_protects_backup_migration(self):
+        p = Project("b3d2")
+        p.add_module("svc", "svc", kind="java", test_roots=("src/test/java",),
+                     source_roots=("src/main/java",), mapper_roots=("backup/migration",),
+                     owned_tables=("t_demo",))
+        p.put("svc/backup/migration/V1__init.sql",
+              "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "svc/backup/migration/V1__init.sql";')
+        art = p.scan()["art"]
+        self.assertIn("svc/backup/migration/V1__init.sql", art["reverse_index"])
+
+    # E: a bare extension constant ".sql" is never a resource path.
+    def test_E_extension_constant_not_resource(self):
+        p = self.mk("b3e")
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String ext = ".sql";\n  String f = "sql/seed.sql";')
+        art = p.scan()["art"]
+        self.assertNotIn(".sql", self._refs(art, "missing_fixtures"))
+        self.assertNotIn(".sql", self._refs(art, "unknown_references"))
+        self.assertEqual(art["missing_fixtures"], [])
+
+    # F: a Java FQCN ending in .JSON is never a JSON file path.
+    def test_F_fqcn_json_not_resource(self):
+        p = self.mk("b3f")
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String c = "com.alibaba.fastjson2.JSON";\n'
+                      '  String f = "sql/seed.sql";')
+        art = p.scan()["art"]
+        self.assertNotIn("com.alibaba.fastjson2.JSON", self._refs(art, "missing_fixtures"))
+        self.assertNotIn("com.alibaba.fastjson2.JSON", self._refs(art, "unknown_references"))
+        self.assertEqual(art["missing_fixtures"], [])
+
+    # G: a normal relative resource path still resolves.
+    def test_G_relative_resource_resolves(self):
+        p = self.mk("b3g")
+        p.put("data/fixtures/seed.json", '{"id": 1}\n')
+        self.jtest(p, '  String f = "data/fixtures/seed.json";')
+        res = p.scan()
+        art = res["art"]
+        self.assertIn("data/fixtures/seed.json", art["reverse_index"])
+        self.assertEqual(art["missing_fixtures"], [])
+        self.assertEqual(art["execution_status"], "PASS")
+
+    # H: a genuinely missing resource still produces a Finding.
+    def test_H_real_missing_still_finding(self):
+        p = self.mk("b3h")
+        self.jtest(p, '  String f = "sql/gone.sql";')
+        res = p.scan()
+        self.assertTrue(res["art"]["missing_fixtures"])
+        self.assertIn("NEW missing", res["stdout"][:5000])
+        self.assertEqual(p.classify(res), "REVIEW")
+
+    # I: a library module without test_roots is NOT_APPLICABLE (does not block).
+    def test_I_library_no_test_roots_not_applicable(self):
+        p = Project("b3i")
+        p.add_module("svc", "svc", kind="java", test_roots=("src/test/java",),
+                     source_roots=("src/main/java",), owned_tables=("t_demo",))
+        p.add_module("lib", "lib", kind="library", test_roots=(),
+                     source_roots=("src/main/java",))
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "sql/seed.sql";')
+        art = p.scan()["art"]
+        cov = {c["module_id"]: c["status"] for c in art["module_coverage"]}
+        self.assertEqual(cov["lib"], "NOT_APPLICABLE")
+        self.assertEqual(cov["svc"], "COMPLETE")
+        self.assertTrue(art["coverage_complete"])
+        self.assertFalse(any(m["module_id"] == "lib" for m in art["missing_test_roots"]))
+        self.assertEqual(art["execution_status"], "PASS")
+
+    # J: a module with test_roots is counted COMPLETE.
+    def test_J_module_with_test_roots_complete(self):
+        p = self.mk("b3j")
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "sql/seed.sql";')
+        art = p.scan()["art"]
+        cov = {c["module_id"]: c for c in art["module_coverage"]}
+        self.assertEqual(cov["svc"]["status"], "COMPLETE")
+        self.assertGreaterEqual(cov["svc"]["test_files"], 1)
+        self.assertTrue(art["coverage_complete"])
+
+    # K: a partially INCOMPLETE module is not masked by a COMPLETE sibling.
+    def test_K_partial_incomplete_not_masked(self):
+        p = Project("b3k")
+        p.add_module("good", "good", kind="java", test_roots=("src/test/java",),
+                     source_roots=("src/main/java",))
+        p.add_module("bad", "bad", kind="java", test_roots=("src/test/java",),
+                     source_roots=("src/main/java",))
+        p.put("good/src/test/java/GTest.java", java_test('  String f="x";', "GTest"))
+        # bad/src/test/java is declared but never created -> INCOMPLETE
+        art = p.scan()["art"]
+        cov = {c["module_id"]: c["status"] for c in art["module_coverage"]}
+        self.assertEqual(cov["good"], "COMPLETE")
+        self.assertEqual(cov["bad"], "INCOMPLETE")
+        self.assertFalse(art["coverage_complete"])
+        self.assertTrue(any(m["module_id"] == "bad" for m in art["missing_test_roots"]))
+
+    # L: a REAL large backup SQL file is not read (performance evidence, not mock).
+    def test_L_large_backup_not_scanned(self):
+        p = self.mk("b3l")
+        huge = "-- backup dump\n" + "INSERT INTO t_backup VALUES (1);\n" * 60000
+        p.put("output/backup-huge.sql", huge)            # ~1.9 MB real file
+        p.put("sql/small.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "sql/small.sql";')
+        art = p.scan()["art"]
+        self.assertEqual(art["assets_scanned"], 1)
+        self.assertNotIn("output/backup-huge.sql", art["reverse_index"])
+        self.assertGreaterEqual(art["scan_stats"]["excluded_files"], 1)
+        # the huge file contributes NO bytes — it was never read/parsed
+        self.assertLess(art["scan_stats"]["bytes_scanned"], 200000)
+        self.assertGreater(len(huge), 1000000)
+
+    # M: case-sensitive extension + exact path-boundary (no fuzzy basename exclude).
+    def test_M_case_and_path_boundary(self):
+        p = self.mk("b3m")
+        p.put("data/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        p.put("backups_extra/keep.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String a = "data/seed.sql";\n'
+                      '  String b = "data/SEED.SQL";\n'
+                      '  String c = "backups_extra/keep.sql";')
+        art = p.scan()["art"]
+        self.assertIn("data/seed.sql", art["reverse_index"])
+        # uppercase extension is case-uncertain -> UNKNOWN, never a fake MISSING
+        self.assertIn("data/SEED.SQL", self._refs(art, "unknown_references"))
+        self.assertNotIn("data/SEED.SQL", self._refs(art, "missing_fixtures"))
+        # "backups_extra" is NOT the exact dir "backups"/"backup" -> not excluded
+        self.assertIn("backups_extra/keep.sql", art["reverse_index"])
+
+    # N: an ambiguous FQCN-like resource reference stays UNKNOWN (retained).
+    def test_N_unknown_reference_retained(self):
+        p = self.mk("b3n")
+        self.jtest(p, '  String f = "com.example.dao.UserMapper.sql";')
+        art = p.scan()["art"]
+        self.assertIn("com.example.dao.UserMapper.sql", self._refs(art, "unknown_references"))
+        self.assertNotIn("com.example.dao.UserMapper.sql", self._refs(art, "missing_fixtures"))
+        self.assertGreaterEqual(art["scan_stats"]["unknown_references"], 1)
+
+    # B3-D: scan_stats exposes all eight required fields.
+    def test_scan_stats_eight_fields(self):
+        p = self.mk("b3stats")
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "sql/seed.sql";')
+        st = p.scan()["art"]["scan_stats"]
+        for k in ("discovered_files", "scanned_files", "excluded_files", "skipped_files",
+                  "bytes_scanned", "elapsed_ms", "unknown_references", "resolved_references"):
+            self.assertIn(k, st)
+        self.assertGreaterEqual(st["resolved_references"], 1)
+
+    # B3-C: the top-level coverage_complete mirror is consistent with summary and
+    # the per-module states (the evidence Lifecycle Core consumes).
+    def test_coverage_mirror_consistent_complete(self):
+        p = Project("b3mir1")
+        p.add_module("svc", "svc", kind="java", test_roots=("src/test/java",),
+                     source_roots=("src/main/java",), owned_tables=("t_demo",))
+        p.add_module("lib", "lib", kind="library", test_roots=(),
+                     source_roots=("src/main/java",))
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "sql/seed.sql";')
+        art = p.scan()["art"]
+        self.assertIs(art["coverage_complete"], True)
+        self.assertIs(art["summary"]["coverage_complete"], True)
+        self.assertTrue(all(c["status"] in ("COMPLETE", "NOT_APPLICABLE")
+                            for c in art["module_coverage"]))
+
+    def test_coverage_mirror_consistent_incomplete(self):
+        p = Project("b3mir2")
+        p.add_module("bad", "bad", kind="java", test_roots=("src/test/java",),
+                     source_roots=("src/main/java",))
+        art = p.scan()["art"]
+        self.assertIs(art["coverage_complete"], False)
+        self.assertIs(art["summary"]["coverage_complete"], False)
+
+    # Schema wiring: exclude_paths/asset_roots materialize through the generic
+    # loader/validator/model and are applied (additive extension, ADR-0002).
+    def test_schema_b3_settings_load_and_apply(self):
+        p = self.mk("b3sch")
+        p.put("sql/a.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        p.put("output/b.sql", "CREATE TABLE t_backup (id INT);\n")
+        self.jtest(p, '  String f = "sql/a.sql";')
+        res = p.scan(config=self.cfg(p, exclude_paths=["output"], asset_roots=["sql"]))
+        self.assertNotEqual(res["art"]["execution_status"], "BLOCKED")
+        self.assertEqual(res["art"]["assets_scanned"], 1)
+        self.assertIn("sql/a.sql", res["art"]["reverse_index"])
+
+    def test_schema_b3_empty_lists_accepted(self):
+        p = self.mk("b3sch0")
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "sql/seed.sql";')
+        res = p.scan(config=self.cfg(p, exclude_paths=[], asset_roots=[]))
+        self.assertEqual(res["art"]["execution_status"], "PASS")
+
+    def test_schema_b3_unknown_field_rejected(self):
+        p = self.mk("b3schx")
+        p.put("sql/seed.sql", "CREATE TABLE IF NOT EXISTS t_demo (id INT);\n")
+        self.jtest(p, '  String f = "sql/seed.sql";')
+        cfg = p.write_config()
+        cfg.write_text(cfg.read_text()
+                       + "governance:\n  checker_settings:\n    asset: {bogus_field: 1}\n")
+        res = p.scan(config=cfg)
+        self.assertNotEqual(res["rc"], 0)
+        self.assertEqual(res["art"]["execution_status"], "BLOCKED")
+
+
 if __name__ == "__main__":
     unittest.main()
