@@ -14,6 +14,13 @@
 - **FINAL WP-05 工作流安全边界**：可信 Core 固定 ref + PR 数据隔离 + fail-closed 守卫；
   14 新测试（8 静态边界 + 4 守卫真实子进程 + 2 缺失 Runner HIGH/CRITICAL BLOCKED 真实引擎子进程）；
   canonical 全量 **1642 OK（skipped=6）**，1628 历史保留。
+- **WP-05 FINAL TRUSTED EXECUTION CLOSURE（本轮，最终 SHA `3d3ac18`）**：
+  - P0-A 双根架构（engine/source/runtime/trusted_config 四根拆分）+ 6 个源码树 scanner 切 `cfg.scan_root`、
+    5 个 registry/声明图 checker 保持可信根；Source Adapter + Source Gate（扫描完整性 + 攻击 21–28）。
+  - P0-B 可信 workflow 迁移 `workflow_run`（默认分支权威，T7.1）+ workflow_run 溯源守卫 + 上游 artifact
+    白名单纯数据守卫（T6.4/T6.1/T7.4）；PR 准备 workflow 无 secrets。
+  - 三套 Fixture 端到端真实引擎证明（正常/恶意/空 PR）+ 双根 ad-hoc 16/16。
+  - canonical 全量 **1680 OK（skipped=6）**，1642 历史保留。详见 `docs/wp05-final-delivery-report.md`。
 
 ## 已实现 + 已测试，但仅静态/本机验证（需真实环境复验）
 - **WP-05 GitHub Actions Trusted Runner 工作流**：FINAL WP-05 已补工作流安全边界的真实本机验证

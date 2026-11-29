@@ -23,6 +23,22 @@ FINAL WP-05 工作流安全修复代码 SHA `f2d7951`。
 > canonical 全量在 FINAL WP-05 代码态：**1642 tests OK（skipped=6），exit 0**
 > （1628 历史保留 + 14 新工作流安全测试）。
 
+## WP-05 FINAL TRUSTED EXECUTION CLOSURE（本轮，基线 b11f143 → 最终 3d3ac18）
+
+| # | SHA | 工作包 | 变更 |
+|---|---|---|---|
+| 13 | `360ecdd` | WP-A 双根配置模型 + loader rebase + 隔离 runtime artifact | core/models,loader,engine/artifact,scheduler + trace |
+| 14 | `531107c` | Source Adapter + Source Gate（不可信源码扫描完整性 + 攻击 21–28） | +source_adapter,source_gate,18 测试 |
+| 15 | `0ccc899` | WP-A2 源码树 scanner 切 scan_root（arch/security/mapper/quality）+ 威胁模型 trace | 4 checker + threat-model.json |
+| 16 | `81d97eb` | WP-A2 health/asset 切 scan_root；registry checker 保持可信根 | 2 checker |
+| 17 | `6e07461` | P0-A 端到端证明（可信引擎实扫不可信 PR 源码） | +test_wp05_dualroot_scan |
+| 18 | `224f077` | P0-B 可信 workflow 来源隔离（workflow_run + 双守卫） | +pr-scan.yml,重写 trusted-approval.yml,+2 守卫,测试演进 |
+| 19 | `3d3ac18` | WP-C 空 PR fail-closed 端到端证明 | dualroot 测试 +1 |
+
+> **最终 SHA `3d3ac18112824ce2a89d02ff3a96574f1cb6e418`**；22 文件 +1779/-201。
+> canonical 全量：**1680 tests OK（skipped=6），exit 0**（1642 历史 + 18 source-adapter + 5 dualroot + 15 workflow 净增）。
+> 真实 GitHub Actions 远程首跑需管理员授权，尚未执行（不宣称远程 CI 已验证）。
+
 ## 远端与 main 区别（卡 §4）
 - GitHub 权威 `github` = https://github.com/yuge-demo/aegis.git
 - Gitee 镜像 `origin` = https://gitee.com/adees_undefined/aegis

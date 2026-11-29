@@ -76,3 +76,15 @@
 
 ## Stop condition
 - full scope done → stop, no second round, submit final SHA + test/scan/attack evidence → ChatGPT acceptance.
+
+## Completion addendum (executed)
+- FINAL SHA: 3d3ac18112824ce2a89d02ff3a96574f1cb6e418 (7 independent commits b11f143..HEAD).
+- P0-A dual-root + 6 source-tree scanners switched + Source Adapter/Gate: DONE, proven end-to-end
+  (test_wp05_dualroot_scan 5/5: normal/malicious/empty PR + artifact isolation).
+- P0-B workflow_run trusted gate + provenance/artifact guards: DONE, real-subprocess proven
+  (test_wp05_workflow_security 29/29). Remote GitHub Actions first run: ADMIN-NEEDED, not executed.
+- WP-A2 child failed (HTTP 429 quota) → parent executed checker switch directly.
+- canonical: 1680 OK (skipped=6); ad-hoc dual-root 16/16. 1642 historical baseline preserved.
+- Devil's-advocate 30-threat model persisted: traces/2026-11-29-wp05-final-threat-model.json.
+- Delivery report: docs/wp05-final-delivery-report.md. Residual P1 recorded in backlog (T3.2/T3.3/
+  T3.4/T4.2/T4.4/T1.4/T8.2/T8.3). Git safety: main/tag untouched, .aegis/.aegis/ untouched.
