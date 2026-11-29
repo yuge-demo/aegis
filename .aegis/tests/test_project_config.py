@@ -1138,8 +1138,20 @@ class TestRecursiveAliasProtection(ConfigTestBase):
         self.assertIn("line", issue.message)
 
 
-class PyYAML604MergeRegressionTests(unittest.TestCase):
+class PyYAML604MergeRegressionTests(ConfigTestBase):
     """Keep YAML merge precedence stable across PyYAML 6.0.3 and 6.0.4+."""
+
+    _MODULES_BLOCK = (
+        "modules:\\n"
+        '  - module_id: core\\n'
+        '    module_path: "."\\n'
+        "    kind: java\\n"
+        '    source_roots: ["src/main/java"]\\n'
+        '    test_roots: ["src/test/java"]\\n'
+        "    package_prefix: com.example.core\\n"
+        "    owned_tables: [app_user, app_order]\\n"
+        "    allowed_dependencies: []\\n"
+    )
 
     def test_multicharacter_keys_first_source_wins(self):
         text = SINGLE_MODULE.replace(
