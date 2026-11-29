@@ -118,3 +118,57 @@ Closes the residual R1/R2 core security defects found by independent acceptance.
   vs the 1366 baseline, none removed. 7/7 real CLI/hook negative assertions PASS.
 - R3/R4 not redesigned (regression kept green); R5 Hook/CI preserved; GitHub
   server-side protection still awaits admin authorization (no settings modified).
+
+## FINAL R1-B TRUST ROOT CLOSURE (baseline 56841e5)
+
+Closes the LAST core security defect from independent acceptance: a trusted
+human-approval mechanism independent of the AI agent, the project workspace and
+ordinary project config. R1-B only; no other governance module rebuilt.
+
+### R1-B-01 — Independent trust root
+- New `core/engine/approval_trust.py`: approver public keys are injected from an
+  EXTERNAL trusted source (`AEGIS_APPROVAL_TRUST_ROOT` inline CI secret, or
+  `AEGIS_APPROVAL_TRUST_ROOT_FILE` protected file OUTSIDE the project). One
+  generic interface + one reliable implementation; no multi-source over-abstraction.
+- The in-project `approval-trust.yaml` is demoted to a declaration; it can never
+  grant trust. An agent editing/replacing the project key cannot self-authorize.
+  Missing/corrupt/unverifiable root → APPROVAL_TRUST_ROOT_UNAVAILABLE → HIGH/CRITICAL BLOCKED.
+
+### R1-B-02 — Binding integrity
+- ApprovalRecord + signing payload extended to 16 fields (adds change_digest /
+  approval_id / nonce). change_digest is computed by `risk.change_evidence_digest`
+  from REAL `resolve_change_evidence` output (chg1: + sha256(canonical_json)),
+  never an agent-declared string. Engine runtime output (.aegis/assessments|evidence)
+  is excluded so the digest is stable between issuer and verifier; real governance
+  CONFIG changes are not excluded. Any post-approval change → APPROVAL_CHANGE_MISMATCH.
+  HIGH/CRITICAL require non-empty task_id/scope/change_digest, explicit action, no wildcards.
+
+### R1-B-03 — Strict time window
+- Timezone-aware UTC parsing; naive rejected (no default-time fallback);
+  approved_at not in the future (explicit bounded clock skew); expires_at >
+  approved_at; bounded max validity; expiry rejected. All failures refuse HIGH/CRITICAL.
+
+### R1-B-04 — Anti-replay / revocation
+- Protected consumption/revocation ledger OUTSIDE the project (AEGIS_APPROVAL_LEDGER):
+  unique approval_id, single-use nonce, revocation list, preserved consumption audit.
+  Replay/double-consumption/revoked/cross-project-task-action rejected; ledger
+  unavailable or write-failed → fail-closed. A plain in-project JSON file cannot
+  satisfy anti-replay.
+
+### R1-B-05 — Issuer / verifier separation
+- `issue_signed_approval` is an Approval Issuer capability (human identity auth,
+  show real change, collect human approval, sign with private key, record owner),
+  NOT a governance-execution tool; the executing agent holds no private seed.
+  Ed25519 proves key possession, not natural-person identity (external issuer duty).
+
+### Consequences (R1-B closure)
+- Full canonical regression: **1441 OK (skipped=6)**, exit 0; +31 negative tests
+  vs the 1410 baseline, none removed. 15/15 real CLI/Hook + Core attack-simulation
+  assertions PASS. Legacy bind=False preserved; R2 artifact contract / R3 / R4 /
+  unified engine NOT redesigned; no new third-party dependency.
+- External integration honestly distinguished: cryptographic verification IMPLEMENTED;
+  human identity authentication, external approval service, and KMS/OS-keychain trust
+  root NOT integrated (OB-18/19/20). Until integrated, affected HIGH/CRITICAL operations
+  stay BLOCKED (fail-closed); a local signature test is NOT claimed as a production
+  approval system. GitHub server-side enforcement / remote CI evidence still pending
+  (OB-15/16); no server settings modified.

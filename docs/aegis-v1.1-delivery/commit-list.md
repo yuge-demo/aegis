@@ -51,3 +51,19 @@
 > main 未动（GitHub `39626a0`；本地/Gitee 独立仓 `668b296`）；aegis-v1.0.0 Tag（`220e326`）未动；未合并/未创建 Release。
 > 权威远端 `github`=yuge-demo/aegis（`464de1c..d677e94` fast-forward，0/0）；`origin`=Gitee 镜像同步一致。
 > 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪。
+
+## FINAL R1-B TRUST ROOT CLOSURE（基线 56841e5 → HEAD 4beae93 + docs）
+
+| # | 提交 SHA | 整改 | 验证 |
+|---|---|---|---|
+| 22 | `4beae937d6c28ecdf6bf04d038ff47abd32f6e42` | R1-B-01~05 外部信任根 + 16 字段绑定 + 严格时间窗 + 防重放/撤销 + 签发/验证分离（core 4 + tests 4） | test_r1b_trust_root 31 OK；canonical **1441 OK (skipped=6)**；真实 CLI/Hook + Core 攻击模拟 15/15 |
+| 23 | （docs 提交，最终 HEAD） | ADR-0013 / known-gaps / optimization-backlog / commit-list / security-closure-report 增补 | 文档与实现一致 |
+
+> 统一全量回归：**1441 OK (skipped=6)**，108.6s，exit 0（基线 1410，+31，无删减）。
+> 真实 CLI/Hook + Core 攻击模拟 ad-hoc：`HERMES_VERIFY_SECURITY_CLOSURE=PASS (15/15)` exit 0。
+> core+tests 同提交（拆开产生红色中间态），与 R1/R2 纪律一致；每提交均经完整回归绿灯。
+> ADR-0013 增补；报告 `final-acceptance-fix/security-closure-report.md` §10–18。
+> main 未动（GitHub `39626a0`；本地/Gitee 独立仓 `668b296`）；aegis-v1.0.0 Tag（`220e326`）未动；未合并/未创建 Release。
+> 外部能力诚实区分：密码学验证已实现；人类身份认证/外部审批服务/KMS 信任根**未接入**（OB-18/19/20），期间 HIGH/CRITICAL 保持 BLOCKED。
+> 权威远端 `github`=yuge-demo/aegis（`56841e5..HEAD` fast-forward，0/0）；`origin`=Gitee 镜像。
+> 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪（diff 命中 0）。

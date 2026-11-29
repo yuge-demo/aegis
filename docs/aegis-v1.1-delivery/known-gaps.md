@@ -83,3 +83,28 @@
   审批端私钥管理/签发集成属外部系统（OB-17）。
 - I2 GitHub 服务端强制（classic protection / Required Status Checks）仍待 Admin 授权，匿名 401 未确认（OB-15）；
   远程 CI 实际运行证据未取得（OB-16）。本轮未修改任何服务端设置。
+
+## J. FINAL R1-B TRUST ROOT CLOSURE（基线 56841e5 → 4beae93）关闭的核心安全缺陷
+- **R1-B-01 关闭**：审批公钥信任根移出 Agent 可改的项目配置——`approval_trust.py` 经外部可信源注入
+  （`AEGIS_APPROVAL_TRUST_ROOT[_FILE]`，CI Secret / 项目外受保护文件）；项目内 `approval-trust.yaml` 降级为声明，
+  Agent 改/换项目公钥无法自授信任；信任根缺失/损坏/不可验 → HIGH/CRITICAL BLOCKED。
+- **R1-B-02 关闭**：签名载荷 16 字段（+change_digest/approval_id/nonce）；change_digest 由真实
+  `resolve_change_evidence` 计算（排除引擎自身运行时产物），变更后原审批失效；HIGH/CRITICAL 强制
+  task_id/scope/change_digest 非空、action 明确、拒通配。
+- **R1-B-03 关闭**：时区感知 UTC 严格校验（naive 拒绝、不退化默认时间）；approved_at 不超未来（显式时钟偏差）、
+  expires_at>approved_at、有效期上限、过期拒绝。
+- **R1-B-04 关闭**：项目外受保护账本——approval_id 唯一/nonce 单次/撤销/消费审计；重复消费/已撤销/跨项目任务操作重放拒绝；
+  账本不可用/写失败 fail-closed；不以项目内普通 JSON 防重放。
+- **R1-B-05 关闭**：`issue_signed_approval` 定位为 Approval Issuer（非治理执行工具），执行 Agent 无私钥；
+  Ed25519 证明私钥持有≠自然人身份。
+- 验证：canonical **1441 OK (skipped=6)** exit 0（+31，无删减）；真实 CLI/Hook + Core 攻击模拟 **15/15 PASS**。
+  详见 `final-acceptance-fix/security-closure-report.md` §10–18。
+
+## K. R1-B 闭合后仍存风险 / 未接入外部能力（诚实披露，非阻塞，已登记 Backlog）
+- K1 **人类身份认证未接入**：自然人↔公钥绑定由外部 Approval Issuer 负责，本轮未集成（OB-19）。
+  Ed25519 仅证明私钥持有，不证明自然人身份。
+- K2 **外部审批服务未接入**：独立签发端流水线未集成；接口边界已定（env/受保护文件注入），真实服务待接（OB-18）。
+- K3 **防重放存储为本地受保护文件实现**：项目外文件账本已真实使用；生产级外部持久化/KMS/OS keychain 信任根未接入（OB-20）。
+- K4 I1 已被 R1-B-01 取代：信任根不再依赖项目内 `approval-trust.yaml`；缺外部信任根/账本 → HIGH/CRITICAL 一律 BLOCKED。
+- K5 外部能力未接入期间，相关 HIGH/CRITICAL 操作**保持 BLOCKED**（fail-closed），不以本地签名测试冒充完整审批系统投产。
+- K6 GitHub 服务端强制 / 远程 CI 运行证据仍待 Admin 授权 / 推送后采集（OB-15/16，本轮未改服务端设置）。

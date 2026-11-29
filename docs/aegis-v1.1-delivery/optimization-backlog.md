@@ -22,6 +22,9 @@
 | OB-15 | GitHub 服务端保护未启用（rulesets 确认无；classic protection 无 auth 未确认） | 本地 Hook/CI 不等于服务端强制 | 管理员授权后按 github-protection-report.md 启用 branch protection/ruleset + required check `aegis` | 高 |
 | OB-16 | 远程 GitHub Actions CI 实际运行证据未取得 | CI 模板仅代码级验证 | 推送触发后采集真实 job 运行/证据上传记录 | 中 |
 | OB-17 | CI 审批来源未集成 | HIGH/CRITICAL 变更在 CI 要求审批证据（exit 4 fail-closed） | 接入审批记录供给（如绑定 ApprovalRecord 来源） | 中 |
+| OB-18 | 外部审批服务（独立签发端）未接入 | 人工批准/私钥签发/责任人记录在外部系统；本轮仅 env/受保护文件接口边界 | 集成独立 Approval Issuer 服务（展示真实变更→收集人工批准→签发→供信任根/凭证） | 高 |
+| OB-19 | 人类身份认证（自然人↔公钥）未接入 | Ed25519 仅证明私钥持有，不证明自然人身份 | 外部审批端做身份认证（SSO/实名）并把公钥绑定到可信自然人 | 高 |
+| OB-20 | 信任根/防重放账本为受保护文件实现 | 生产级防篡改/可用性不足 | 接 KMS / OS keychain 信任根 + 外部持久化审批账本（事务/审计/高可用） | 中 |
 
 ## 本轮已立即解决（非 Backlog，符合"不能延期"清单）
 - Gate 静默放行风险：scheduler fail-closed（缺工具/崩溃/超时/零扫描→BLOCKED，非 PASS），6 态语义齐全，真实测试。
@@ -40,3 +43,13 @@
 
 > 仍留 Backlog：OB-13（opt-in 采用引导）；新增 OB-15（GitHub 服务端保护启用，待管理员授权）；
 > OB-16（远程 CI 实际运行证据）；OB-17（CI 审批来源集成，HIGH/CRITICAL 变更的审批证据供给）。
+
+## FINAL R1-B TRUST ROOT CLOSURE（基线 56841e5）本轮已立即解决（非 Backlog）
+- R1-B-01 项目内信任根可被 Agent 替换：信任根外置（env/项目外受保护文件），项目 yaml 仅声明，缺失/损坏 fail-closed。
+- R1-B-02 审批绑定任意字符串/变更后可重放：16 字段签名 + 真实 change_digest（排除引擎产物）+ 变更即失效 + 强制非空绑定。
+- R1-B-03 时间退化/未来时间/超期：时区感知严格校验 + 显式时钟偏差 + 有效期上限 + 过期拒绝。
+- R1-B-04 项目内 JSON 防重放/重复消费/撤销缺失：项目外受保护账本 + 唯一 approval_id/单次 nonce + 撤销 + 消费审计 + fail-closed。
+- R1-B-05 执行 Agent 可取签发能力：issue_signed_approval 定位 Issuer，执行端无私钥；Ed25519≠自然人身份。
+
+> 仍留 Backlog（外部能力，未冒充完成）：OB-18（外部审批服务集成）；OB-19（人类身份认证）；
+> OB-20（KMS/OS keychain 信任根 + 外部持久化账本）。OB-15/16/17 沿用。

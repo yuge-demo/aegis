@@ -109,3 +109,102 @@
   未移动 `aegis-v1.0.0` Tag（`220e326`）；未合并；未创建 Release；未触碰其他会话未跟踪 `.aegis/.aegis/`。
 - 远端说明：交付权威远端为 `github`=`https://github.com/yuge-demo/aegis.git`（feature 分支 `464de1c..d677e94`
   clean fast-forward，local/remote 0/0）；`origin`=`https://gitee.com/adees_undefined/aegis` 为镜像，同步推送一致。
+
+---
+
+# FINAL R1-B TRUST ROOT CLOSURE（基线 56841e5）
+
+> 关闭独立验收发现的**最后一项**核心安全缺陷：建立独立于 AI Agent、项目工作区与普通项目配置的
+> 可信人工审批机制。**只处理 R1-B**，不重建其他治理模块，不扩大产品范围。
+> 分支 `feature/aegis-v1.1-workflow-readiness` · 权威远端 `github`=yuge-demo/aegis。
+
+## 10. 提交清单（本轮）
+
+| # | 全 SHA | 范围 | 验证 |
+|---|---|---|---|
+| 22 | `4beae937d6c28ecdf6bf04d038ff47abd32f6e42` | R1-B-01~05：外部信任根 + 绑定完整性 + 严格时间窗 + 防重放/撤销 + 签发/验证分离（core 4 文件 + tests 4 文件） | test_r1b_trust_root 31 OK；canonical **1441 OK (skipped=6)**；真实 CLI/Hook + Core 攻击模拟 15/15 |
+| 23 | （本报告所在 docs 提交，见最终 HEAD） | 交付文档：ADR-0013 / known-gaps / optimization-backlog / commit-list / 本报告 | 文档与实现一致 |
+
+> core 与 tests 同一提交：拆开会产生红色中间态（历史 bind=True 正向用例依赖新契约），
+> 与上一轮 R1/R2「代码+测试同提交」纪律一致。每个提交均经完整回归绿灯。
+
+## 11. R1-B-01 — 独立信任根（已关闭）
+
+- 新增 `core/engine/approval_trust.py`：审批公钥由**外部可信源注入**——
+  `AEGIS_APPROVAL_TRUST_ROOT`（内联 JSON/YAML，CI Protected Secret）或
+  `AEGIS_APPROVAL_TRUST_ROOT_FILE`（项目工作区**之外**的受保护文件）。一个通用接口 + 一种可靠实现，不做多来源过度抽象。
+- 项目内 `approval-trust.yaml` **降级为公钥声明/标识**，`run_governance` 不再以其为信任根；
+  Agent 修改/替换项目公钥**无法自授信任**（真实攻击模拟：攻击者私钥签名 → `APPROVAL_UNTRUSTED_SIGNER`）。
+- 信任根缺失/损坏/不可验 → `APPROVAL_TRUST_ROOT_UNAVAILABLE`，HIGH/CRITICAL 一律 BLOCKED（fail-closed）。
+
+## 12. R1-B-02 — 签名绑定完整性（已关闭）
+
+- `ApprovalRecord` 与签名载荷扩至 **16 字段**：新增 `change_digest` / `approval_id` / `nonce`
+  （原 project_id/task_id/action/scope/risk/applicant/approver/approver_principal/approved_at/expires_at 等保留）。
+- `change_digest` 由 `risk.change_evidence_digest()` 从**真实** `resolve_change_evidence()` 输出计算
+  （`chg1:` + sha256(canonical_json{files,diff})），**非 Agent 自声明字符串**。审批后实际变更变化 →
+  重算摘要不符 → `APPROVAL_CHANGE_MISMATCH`，原审批立即失效。
+- **引擎自身运行时产物**（`.aegis/assessments/`、`.aegis/evidence/`）排除出变更摘要——否则每次运行都改写摘要、
+  任何外部签发凭证都无法绑定（`risk._is_engine_output`）。真实治理**配置**变更（policies/、governance/*.yaml）不排除。
+- HIGH/CRITICAL：`task_id`/`scope`/`change_digest` 非空（`APPROVAL_FIELD_MISSING:<f>`），`action` 必须明确，
+  通配范围（`*`/all/any）拒绝。
+
+## 13. R1-B-03 — 时间与有效期（已关闭）
+
+- `_parse_ts_aware`：必须含时区的合法 UTC 时间；**naive 拒绝**（`APPROVAL_TIMEZONE_MISSING:<f>`），
+  非法 → `APPROVAL_TIMESTAMP_INVALID:<f>`，**绝不退化成默认时间**。
+- `approved_at` 不得晚于当前（允许显式配置微小时钟偏差 `AEGIS_APPROVAL_CLOCK_SKEW_SECONDS`，默认 60s）→
+  `APPROVAL_APPROVED_AT_FUTURE`；`expires_at` 必填且晚于 `approved_at`（`APPROVAL_EXPIRY_BEFORE_APPROVAL`）；
+  有效期不超策略上限（`AEGIS_APPROVAL_MAX_VALIDITY_SECONDS`，默认 86400s）→ `APPROVAL_VALIDITY_TOO_LONG`；
+  过期 → `APPROVAL_EXPIRED`。所有失败拒绝 HIGH/CRITICAL。
+
+## 14. R1-B-04 — 防重放与撤销（已关闭）
+
+- 受保护消费/撤销账本 `ApprovalLedger`（`AEGIS_APPROVAL_LEDGER`，项目工作区**之外**）：
+  `approval_id` 唯一、`nonce` 单次使用、撤销列表、已消费审计记录保留。
+- 重复消费 → `APPROVAL_ALREADY_CONSUMED`；已撤销 → `APPROVAL_REVOKED`；跨项目/跨任务/跨操作重放 →
+  `APPROVAL_{PROJECT,TASK,SCOPE}_MISMATCH` / `APPROVAL_CHANGE_MISMATCH`。
+- 账本不可用 → `APPROVAL_LEDGER_UNAVAILABLE`；消费写失败 → `APPROVAL_LEDGER_WRITE_FAILED`，均 fail-closed。
+- **不能仅靠项目工作区普通 JSON 文件防重放**：账本路径在项目外，缺失/不可写一律 BLOCKED。
+
+## 15. R1-B-05 — 签发端与验证端分离（已关闭）
+
+- `issue_signed_approval` 明确定位为 **Approval Issuer** 能力（负责人工身份认证/展示真实变更/收集人工批准/私钥签发/记录责任人），
+  **非治理执行工具**；执行 Agent 不获得私钥。
+- AEGIS Verifier 只持公钥，验证签名/任务/操作/范围/变更摘要/时间窗/撤销与消费，输出统一审批结果。
+- **Ed25519 证明私钥持有，不自动证明自然人身份**；自然人身份认证由外部审批端负责（本轮未接入，见 §17）。
+
+## 16. 验证证据（真实执行）
+
+- **完整 canonical 回归**：`python3 -m unittest discover -s tests -t .`（workdir `.aegis`，裸命令无管道）
+  → **Ran 1441 tests … OK (skipped=6)**，108.6s，**exit 0**。基线 1410，**+31，无删减历史测试**。
+- **真实 CLI + Hook + Core 攻击模拟**（ad-hoc，非套件绿灯）：
+  `/private/var/folders/rz/ltvj5hy1551bhjpxh_why0p80000gp/T/hermes-verify-r1b-trust-root.py`（运行后已清理，日志同目录 `.log`）
+  → `HERMES_VERIFY_SECURITY_CLOSURE=PASS (15/15)`，exit 0。覆盖：
+  签发+验证、信任根替换攻击、完整伪造（无签名）、变更后重放、撤销、重复消费、时间窗 4 负向、
+  真实 CLI HIGH 无审批 exit 4、真实 CLI 可信凭证 exit 0、真实 CLI 缺外部信任根 exit 4（BLOCKED）、
+  真实 pre-commit Hook 拦暂存 HIGH exit 4、清洁 LOW 不误升档（exit 3，risk LOW）。
+- 历史夹具改造原则：仅正向 bind=True 用例补外部 root/ledger + 完整绑定 + 合法时间窗 + 真实 change digest；
+  **全部负向断言与 legacy bind=False 原样保留**，不放宽规则、不删测试。
+
+## 17. 外部能力接入状态（诚实区分，不以本地签名冒充完整审批系统投产）
+
+| 能力 | 状态 | 说明 |
+|---|---|---|
+| 密码学验证（Ed25519 签名/绑定/时间窗/防重放校验） | **已实现** | 纯标准库，真实执行路径，1441 回归 + 15/15 实证 |
+| 外部信任根注入接口 + 受保护文件/CI Secret 实现 | **已实现** | env 注入；项目内 yaml 仅声明 |
+| 防重放存储（项目外受保护文件账本） | **本地实现已接入** | 生产级外部持久化/审批服务账本未接入（OB-20） |
+| 人类身份认证（自然人 ↔ 公钥绑定） | **未接入** | 外部 Approval Issuer 责任；Ed25519 不证明自然人身份（OB-19） |
+| 外部审批服务（独立签发端流水线） | **未接入** | 接口边界已定（env/受保护文件）；真实服务未集成（OB-18） |
+| KMS / OS 密钥存储信任根 | **未接入** | 当前可靠实现为受保护文件/CI Secret；KMS/keychain 属后续（OB-20） |
+| GitHub 服务端强制 / 远程 CI 运行证据 | **未接入** | 仍待 Admin 授权（OB-15）/ 推送后采集（OB-16） |
+
+> 外部审批服务/人类身份认证未接入时，相关 HIGH/CRITICAL 操作**保持 BLOCKED**（缺外部信任根/账本即 fail-closed），
+> 不以本地签名测试冒充完整审批系统已投入使用。
+
+## 18. 安全边界（本轮）
+
+- 仅在 feature 分支提交（22→23）；**未修改 main**（GitHub `39626a0`；本地/Gitee 独立仓 `668b296`，均未动）；
+  未合并；未创建 Release；未移动 `aegis-v1.0.0` Tag（`220e326`）；未触碰其他会话未跟踪 `.aegis/.aegis/`。
+- R2 Artifact 契约 / R3 / R4 / 统一治理引擎**未重构**；既有 Hook/CI 契约保留；无新增第三方依赖。
+- 完成后推送权威远端 `github`，local/remote 0/0（见 commit-list）。
