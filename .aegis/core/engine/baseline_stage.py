@@ -254,7 +254,20 @@ def run_baseline_compare(config: Any, project_root: Any, outcomes: list,
 
     # Fail-closed gate contribution.
     block = False
-    if untrusted_scan:
+    # A valid-but-partial INCREMENTAL scan with NO formal baseline makes no
+    # acceptance claim (historical issues are NOT presumed exempt), so it must not
+    # wrongly block a normal clean hook commit (card §9 Fixture 3). This exemption
+    # is narrow: genuine evidence-integrity failures (missing/corrupt/mismatched
+    # artifacts -> build_issues/missues, or NOT_COMPARABLE) always fail closed, and
+    # a formal baseline always requires a trusted COMPLETE scan (card §F).
+    incremental_partial_no_baseline = (
+        mode == "incremental"
+        and state == P.BASELINE_NOT_INITIALIZED
+        and fr.status == SCAN_INCOMPLETE
+        and not missues
+        and not build_issues
+    )
+    if untrusted_scan and not incremental_partial_no_baseline:
         block = True
         issues.append(f"BASELINE_SCAN_UNTRUSTED:{fr.status}")
     if state == P.BASELINE_CORRUPT_OR_MISMATCHED:

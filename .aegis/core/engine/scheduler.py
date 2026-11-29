@@ -211,6 +211,10 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
         started_at=(art or {}).get("started_at") or _iso(start),
         completed_at=(art or {}).get("completed_at") or _iso(completed),
         artifact_digest=(art or {}).get("artifact_digest"),
+        # A domain the project did not adopt is genuinely NOT APPLICABLE: it must
+        # not drag an otherwise-clean gate to SKIPPED (card §9 Fixture 3 — a clean
+        # project can PASS). Required/core checkers never take the NOT_ADOPTED path.
+        applicable=(reason != "NOT_ADOPTED"),
         **base)
 
 
