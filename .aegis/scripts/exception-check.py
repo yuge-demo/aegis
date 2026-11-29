@@ -423,11 +423,9 @@ def build_report(status: str, *, project_id: str = "", registry_path: str = "",
 
 
 def write_artifact(project_root: Path, report: Dict[str, Any]) -> Path:
-    out = project_root / ARTIFACT_RELPATH
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8")
-    return out
+    from core.engine.artifact import finalize_artifact
+    return finalize_artifact(project_root, ARTIFACT_RELPATH, report,
+                             checker_id="exception")
 
 
 def emit(report: Dict[str, Any], as_json: bool) -> None:
@@ -570,4 +568,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as exc:  # R2: artifact write failure -> BLOCKED, never PASS
+        print(f"exception-check: BLOCKED (artifact write failed: {exc})", file=sys.stderr)
+        sys.exit(4)

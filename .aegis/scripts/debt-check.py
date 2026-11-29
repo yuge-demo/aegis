@@ -98,11 +98,9 @@ def _base_report(project_root, project_id, registry_path) -> dict:
 
 
 def _write_artifact(project_root: Path, report: dict) -> Path:
-    out = project_root / ARTIFACT_RELPATH
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-                   encoding="utf-8")
-    return out
+    from core.engine.artifact import finalize_artifact
+    return finalize_artifact(project_root, ARTIFACT_RELPATH, report,
+                             checker_id="debt")
 
 
 def _emit(report: dict, as_json: bool) -> None:
@@ -350,4 +348,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as exc:  # R2: artifact write failure -> BLOCKED, never PASS
+        print(f"DEBT_SCAN: BLOCKED (artifact write failed: {exc})", file=sys.stderr)
+        sys.exit(4)

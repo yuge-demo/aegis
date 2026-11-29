@@ -1189,11 +1189,9 @@ def _report(status, project_root, module_stats, findings, reasons, errors,
 
 
 def write_artifact(report, project_root):
-    out = Path(project_root) / ARTIFACT_RELPATH
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, ensure_ascii=False)
-    return out
+    from core.engine.artifact import finalize_artifact
+    return finalize_artifact(project_root, ARTIFACT_RELPATH, report,
+                             checker_id="health")
 
 
 def gate_stdout(report):
@@ -1421,4 +1419,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as exc:  # R2: artifact write failure -> BLOCKED, never PASS
+        print(f"health-check: BLOCKED (artifact write failed: {exc})", file=sys.stderr)
+        sys.exit(4)

@@ -352,14 +352,14 @@ def main(argv=None) -> int:
     )
     report = scan_project(config_path, registry_override=args.registry)
 
-    artifact = Path(report["project_root"]) / ARTIFACT_RELPATH
+    from core.engine.artifact import finalize_artifact
     try:
-        artifact.parent.mkdir(parents=True, exist_ok=True)
-        artifact.write_text(
-            json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        finalize_artifact(Path(report["project_root"]), ARTIFACT_RELPATH, report,
+                          checker_id="security")
     except OSError as exc:
-        print(f"WARNING: artifact could not be written: {exc}", file=sys.stderr)
+        print(f"SECURITY_SCAN: BLOCKED (artifact write failed: {exc})",
+              file=sys.stderr)
+        return 4
 
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

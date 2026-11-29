@@ -1445,11 +1445,9 @@ def emit_stdout(report):
 
 
 def write_artifact(report, project_root):
-    out = project_root / ARTIFACT_RELPATH
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-                   encoding="utf-8")
-    return out
+    from core.engine.artifact import finalize_artifact
+    return finalize_artifact(project_root, ARTIFACT_RELPATH, report,
+                             checker_id="mapper")
 
 
 def main(argv=None):
@@ -1478,4 +1476,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as exc:  # R2: artifact write failure -> BLOCKED, never PASS
+        print(f"mapper-check: BLOCKED (artifact write failed: {exc})", file=sys.stderr)
+        sys.exit(4)

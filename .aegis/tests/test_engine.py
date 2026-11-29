@@ -196,12 +196,14 @@ class TestSchedulerFailClosed(unittest.TestCase):
         self.assertFalse(out.applicable)
 
     def test_zero_scan_never_pass(self):
-        # checker exits 0 but reports zero scanned files -> BLOCKED, not PASS
-        art = self.project / ".aegis" / "assessments" / "architecture"
-        art.mkdir(parents=True)
-        (art / "fake-scan.json").write_text(json.dumps(
-            {"summary": {"scanned_files": 0}, "findings": []}), encoding="utf-8")
-        self._write_checker("import sys\nprint('FAKE_SCAN: PASS')\nsys.exit(0)\n")
+        # checker exits 0 but reports zero scanned files -> BLOCKED, not PASS.
+        # R2: the checker writes its OWN artifact this run (fresh evidence).
+        self._write_checker(
+            "import json,os,sys\n"
+            "os.makedirs('.aegis/assessments/architecture',exist_ok=True)\n"
+            "open('.aegis/assessments/architecture/fake-scan.json','w').write("
+            "json.dumps({'summary':{'scanned_files':0},'findings':[]}))\n"
+            "print('FAKE_SCAN: PASS')\nsys.exit(0)\n")
         spec = self._spec(scan_checker=True,
                           artifact_relpath=".aegis/assessments/architecture/fake-scan.json")
         out = run_checker(spec, self.scripts, self.project, {})
@@ -216,11 +218,13 @@ class TestSchedulerFailClosed(unittest.TestCase):
         self.assertEqual(out.reason, "EXECUTION_TIMEOUT")
 
     def test_clean_pass_with_files(self):
-        art = self.project / ".aegis" / "assessments" / "architecture"
-        art.mkdir(parents=True)
-        (art / "fake-scan.json").write_text(json.dumps(
-            {"summary": {"scanned_files": 3}, "findings": []}), encoding="utf-8")
-        self._write_checker("import sys\nprint('FAKE_SCAN: PASS')\nsys.exit(0)\n")
+        # R2: the checker writes its OWN fresh artifact this run.
+        self._write_checker(
+            "import json,os,sys\n"
+            "os.makedirs('.aegis/assessments/architecture',exist_ok=True)\n"
+            "open('.aegis/assessments/architecture/fake-scan.json','w').write("
+            "json.dumps({'summary':{'scanned_files':3},'findings':[]}))\n"
+            "print('FAKE_SCAN: PASS')\nsys.exit(0)\n")
         spec = self._spec(scan_checker=True,
                           artifact_relpath=".aegis/assessments/architecture/fake-scan.json")
         out = run_checker(spec, self.scripts, self.project, {})

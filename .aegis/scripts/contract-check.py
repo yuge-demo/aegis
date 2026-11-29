@@ -111,16 +111,8 @@ def _fallback_root(config_path: Path) -> Path:
 
 
 def _write_artifact(root: Path, artifact: dict) -> Optional[Path]:
-    path = root / ARTIFACT_RELPATH
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(artifact, indent=2, ensure_ascii=False)
-                        + "\n", encoding="utf-8")
-        return path
-    except OSError as exc:
-        print(f"contract-check: cannot write artifact {path}: {exc}",
-              file=sys.stderr)
-        return None
+    from core.engine.artifact import finalize_artifact
+    return finalize_artifact(root, ARTIFACT_RELPATH, artifact, checker_id="contract")
 
 
 def _exit_code(status: str, findings: List[dict]) -> int:
@@ -136,7 +128,12 @@ def _exit_code(status: str, findings: List[dict]) -> int:
 def _finish(root: Path, artifact: dict, as_json: bool) -> int:
     findings = artifact["findings"]
     code = _exit_code(artifact["execution_status"], findings)
-    path = _write_artifact(root, artifact)
+    try:
+        path = _write_artifact(root, artifact)
+    except OSError as exc:
+        print(f"contract-check: BLOCKED (artifact write failed: {exc})",
+              file=sys.stderr)
+        return EXIT_BLOCKED
     if as_json:
         print(json.dumps(artifact, indent=2, ensure_ascii=False))
     else:

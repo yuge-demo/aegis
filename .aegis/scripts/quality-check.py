@@ -433,11 +433,9 @@ def scan_project(config_path: Path, registry_override=None) -> dict:
 
 
 def write_artifact(report: dict, project_root: Path) -> Path:
-    artifact = Path(project_root) / ARTIFACT_RELPATH
-    artifact.parent.mkdir(parents=True, exist_ok=True)
-    artifact.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-                        encoding="utf-8")
-    return artifact
+    from core.engine.artifact import finalize_artifact
+    return finalize_artifact(project_root, ARTIFACT_RELPATH, report,
+                             checker_id="quality")
 
 
 def emit_stdout(report: dict) -> None:
@@ -483,4 +481,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as exc:  # R2: artifact write failure -> BLOCKED, never PASS
+        print(f"quality-check: BLOCKED (artifact write failed: {exc})", file=sys.stderr)
+        sys.exit(4)

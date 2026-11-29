@@ -503,10 +503,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         report, exit_code = evaluate(cfg, registry_path)
 
     try:
-        artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        artifact_path.write_text(
-            json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8")
+        from core.engine.artifact import finalize_artifact
+        finalize_artifact(cfg.project_root, ARTIFACT_RELPATH, report,
+                          checker_id="arch-role")
     except OSError as exc:
         report["execution_status"] = STATUS_BLOCKED
         report["reasons"].append(

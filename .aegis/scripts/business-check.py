@@ -73,13 +73,9 @@ def _relpath(target: Path, project_root: Path) -> str:
 
 
 def _write_artifact(project_root: Path, report: dict) -> Path:
-    artifact = project_root / ARTIFACT_RELPATH
-    artifact.parent.mkdir(parents=True, exist_ok=True)
-    artifact.write_text(
-        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    return artifact
+    from core.engine.artifact import finalize_artifact
+    return finalize_artifact(project_root, ARTIFACT_RELPATH, report,
+                             checker_id="business")
 
 
 def _emit(report: dict, as_json: bool, artifact: Optional[Path]) -> None:

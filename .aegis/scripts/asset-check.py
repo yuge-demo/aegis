@@ -1478,11 +1478,9 @@ def scan_project(config_path):
 
 
 def write_artifacts(report, project_root):
+    from core.engine.artifact import finalize_artifact
     root = Path(project_root)
-    new = root / ARTIFACT_RELPATH
-    new.parent.mkdir(parents=True, exist_ok=True)
-    with open(new, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, ensure_ascii=False)
+    new = finalize_artifact(root, ARTIFACT_RELPATH, report, checker_id="asset")
     # Legacy artifact: keep EXACTLY the five keys baseline-check consumes.
     legacy = {
         "version": VERSION, "checker": "asset",
@@ -1633,4 +1631,8 @@ def _self_test():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as exc:  # R2: artifact write failure -> BLOCKED, never PASS
+        print(f"asset-check: BLOCKED (artifact write failed: {exc})", file=sys.stderr)
+        sys.exit(4)

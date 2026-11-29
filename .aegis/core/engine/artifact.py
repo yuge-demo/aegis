@@ -1,0 +1,179 @@
+"""Unified evidence-delivery contract for checker artifacts (R2).
+
+Every checker artifact carries this-run identity (run_id / project_id /
+checker_id), timing, an execution_status and a content digest, and is written
+atomically. The scheduler quarantines the previous artifact before each run and
+verifies freshness + identity + integrity afterwards, so a stale, missing,
+corrupt, tampered or foreign artifact can never produce a trustworthy PASS.
+
+The digest REUSES core.finding.normalizer._artifact_digest (EQ-05 single
+authority) — no second hashing scheme. Stamping is ADDITIVE: it never alters the
+findings/summary/execution_status keys that gate-check.classify_gate and the
+finding normalizer already consume (frozen interfaces preserved).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..finding.normalizer import _artifact_digest
+
+
+class ArtifactWriteError(OSError):
+    """An artifact could not be durably written (fail-closed → BLOCKED)."""
+
+
+def new_run_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def run_context(checker_id: str = "", project_id: str = "") -> Dict[str, Any]:
+    """This-run identity from the scheduler env, or a fresh standalone run.
+
+    A checker invoked outside the unified engine still stamps a self-consistent
+    run_id so its artifact is verifiable; it never reuses a previous run's id.
+    """
+    return {
+        "run_id": os.environ.get("AEGIS_RUN_ID") or new_run_id(),
+        "project_id": os.environ.get("AEGIS_PROJECT_ID") or project_id,
+        "checker_id": os.environ.get("AEGIS_CHECKER_ID") or checker_id,
+        "run_start": os.environ.get("AEGIS_RUN_START") or "",
+    }
+
+
+def stamp_artifact(report: Dict[str, Any], *, run_id: str, project_id: str,
+                   checker_id: str, execution_status: Optional[str] = None,
+                   started_at: Optional[str] = None,
+                   completed_at: Optional[str] = None,
+                   exit_code: Optional[int] = None,
+                   scanned_files: Optional[int] = None) -> Dict[str, Any]:
+    """Add this-run identity + content digest to a report (additive)."""
+    out = dict(report)
+    out["run_id"] = run_id
+    out["project_id"] = project_id
+    out["checker_id"] = checker_id
+    out["started_at"] = started_at or _now_iso()
+    out["completed_at"] = completed_at or _now_iso()
+    if execution_status is not None:
+        out["execution_status"] = execution_status
+    if exit_code is not None:
+        out["exit_code"] = exit_code
+    if scanned_files is not None:
+        out.setdefault("summary", {})
+        if isinstance(out["summary"], dict):
+            out["summary"].setdefault("scanned_files", scanned_files)
+    payload = {k: v for k, v in out.items() if k != "artifact_digest"}
+    out["artifact_digest"] = _artifact_digest(payload)
+    return out
+
+
+def write_artifact_atomic(project_root: Path, relpath: str,
+                          report: Dict[str, Any]) -> Path:
+    """Atomically write an artifact (tmp + replace). Raises ArtifactWriteError."""
+    target = Path(project_root) / relpath
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                       encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError as exc:
+        raise ArtifactWriteError(f"cannot write artifact {relpath}: {exc}") from exc
+    return target
+
+
+def finalize_artifact(project_root: Path, relpath: str, report: Dict[str, Any],
+                      *, checker_id: str, execution_status: Optional[str] = None,
+                      scanned_files: Optional[int] = None,
+                      exit_code: Optional[int] = None) -> Path:
+    """The single contract entry a checker calls to deliver its artifact.
+
+    Stamps this-run identity + digest and writes atomically. A write failure
+    raises ArtifactWriteError so the checker maps it to BLOCKED (never a
+    WARNING followed by a successful exit).
+    """
+    ctx = run_context(checker_id, str(report.get("project_id", "")))
+    stamped = stamp_artifact(
+        report, run_id=ctx["run_id"], project_id=ctx["project_id"],
+        checker_id=ctx["checker_id"], execution_status=execution_status,
+        exit_code=exit_code, scanned_files=scanned_files)
+    # Stamp IN PLACE so the checker's --json stdout (the same report object)
+    # equals the on-disk artifact — the frozen "stdout == artifact" contract.
+    report.update(stamped)
+    return write_artifact_atomic(project_root, relpath, report)
+
+
+def quarantine_artifact(project_root: Path, relpath: Optional[str],
+                        run_id: str) -> Optional[Path]:
+    """Move a previous artifact aside (preserve history, never delete).
+
+    Returns the quarantine path, or None when there was nothing to isolate.
+    After this, any artifact at the fixed path must have been written this run.
+    """
+    if not relpath:
+        return None
+    src = Path(project_root) / relpath
+    if not src.is_file():
+        return None
+    dest_dir = Path(project_root) / ".aegis" / "state" / "runs" / run_id / "quarantine"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / Path(relpath).name
+    try:
+        os.replace(src, dest)
+    except OSError:
+        return None
+    return dest
+
+
+def verify_artifact(project_root: Path, relpath: Optional[str], *,
+                    run_id: str, project_id: str, checker_id: str,
+                    run_start_ts: float) -> Tuple[Optional[dict], List[str]]:
+    """Verify an artifact is fresh, well-formed, identity-matched and intact.
+
+    Returns (report, issues). Identity/digest checks apply when the artifact
+    carries those fields; freshness (mtime >= run start) always applies because
+    the previous artifact was quarantined before the run. Any issue means the
+    evidence is untrustworthy and must not yield PASS.
+    """
+    if not relpath:
+        return None, []
+    p = Path(project_root) / relpath
+    if not p.is_file():
+        return None, ["ARTIFACT_MISSING"]
+    issues: List[str] = []
+    try:
+        if p.stat().st_mtime < run_start_ts - 1.0:
+            issues.append("ARTIFACT_STALE")
+    except OSError:
+        issues.append("ARTIFACT_MISSING")
+        return None, issues
+    try:
+        report = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None, issues + ["ARTIFACT_CORRUPT"]
+    if not isinstance(report, dict):
+        return None, issues + ["ARTIFACT_CORRUPT"]
+    for field, expected, code in (
+        ("run_id", run_id, "ARTIFACT_RUN_MISMATCH"),
+        ("project_id", project_id, "ARTIFACT_PROJECT_MISMATCH"),
+        ("checker_id", checker_id, "ARTIFACT_CHECKER_MISMATCH"),
+    ):
+        val = report.get(field)
+        if expected and val is not None and val != expected:
+            issues.append(code)
+    digest = report.get("artifact_digest")
+    if digest:
+        payload = {k: v for k, v in report.items() if k != "artifact_digest"}
+        if _artifact_digest(payload) != digest:
+            issues.append("ARTIFACT_TAMPERED")
+    return report, issues

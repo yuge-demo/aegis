@@ -1,30 +1,39 @@
-"""Checker scheduling with fail-closed execution semantics (WP-H §4/§5).
+"""Checker scheduling with fail-closed execution + evidence semantics (WP-H, R2).
 
 Runs each registered checker as a real subprocess, captures structured output,
 and maps it to a unified CheckerOutcome. Classification is REUSED from
 gate-check.classify_gate (EQ-05 single authority) — the engine normalizes the
 legacy BLOCK token to FAIL but never invents a parallel classification scheme.
 
-Fail-closed rules (master-exec §WP-H):
+Fail-closed rules (master-exec §WP-H, hardened by R2):
   * required checker script missing        -> BLOCKED (TOOL_MISSING)
   * subprocess crash / timeout             -> BLOCKED (EXECUTION_FAILED)
   * scan checker, exit 0, zero files       -> BLOCKED (ZERO_SCAN)
   * artifact execution_status BLOCKED/UNKNOWN -> that state
+  * stale / missing / corrupt / tampered / foreign artifact -> never PASS
+    (required -> BLOCKED, optional -> UNKNOWN)
   * genuinely not applicable               -> SKIPPED (never a false PASS)
+
+R2 evidence trustworthiness: each run gets a unique run_id; the previous
+artifact is quarantined (preserved, never deleted) before the checker runs; the
+checker receives the run identity via env and stamps its artifact; afterwards
+the scheduler verifies freshness + identity + integrity. Every outcome carries
+run_id / project_id / execution_status / timing / artifact_digest.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .artifact import new_run_id, quarantine_artifact, verify_artifact
 from .registry import CheckerRegistry, CheckerSpec
-from .result import CheckerOutcome, GateState
+from .result import CheckerOutcome, GateState, GATE_PRECEDENCE
 
 _GATE_CLASSIFY = None
 
@@ -50,16 +59,9 @@ def _normalize(state: str) -> str:
     return GateState.FAIL if state == "BLOCK" else state
 
 
-def _read_artifact(project_root: Path, relpath: Optional[str]) -> Optional[dict]:
-    if not relpath:
-        return None
-    p = project_root / relpath
-    if not p.is_file():
-        return None
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+def _worse(a: str, b: str) -> str:
+    """Return the worse (higher-precedence) of two gate states."""
+    return a if GATE_PRECEDENCE.index(a) <= GATE_PRECEDENCE.index(b) else b
 
 
 def _artifact_counts(art: dict) -> Dict[str, Any]:
@@ -78,10 +80,19 @@ def _artifact_counts(art: dict) -> Dict[str, Any]:
     }
 
 
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
 def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
                 technology: Dict[str, Any], mode: str = "ci",
-                timeout: int = 120) -> CheckerOutcome:
-    base = dict(checker_id=spec.checker_id, required=spec.required)
+                timeout: int = 120, run_id: Optional[str] = None,
+                run_start_ts: Optional[float] = None,
+                project_id: str = "") -> CheckerOutcome:
+    run_id = run_id or new_run_id()
+    run_start_ts = run_start_ts if run_start_ts is not None else time.time()
+    base = dict(checker_id=spec.checker_id, required=spec.required,
+                run_id=run_id, project_id=project_id or None)
 
     if not spec.applicable(technology):
         return CheckerOutcome(state=GateState.SKIPPED, applicable=False,
@@ -93,24 +104,32 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
         return CheckerOutcome(state=state, reason="TOOL_MISSING",
                               command=spec.script, **base)
 
+    # R2-B: isolate the previous artifact (preserve history) so any artifact at
+    # the fixed path after this point must have been produced by THIS run.
+    quarantine_artifact(project_root, spec.artifact_relpath, run_id)
+
     cmd = ["python3", str(script_path), *spec.args,
            "--config", str(project_root / ".aegis" / "aegis-project.yaml")]
-    # arch-check / health-check accept --config; some checkers default to cwd.
-    # We pass --config uniformly; checkers that ignore it still run on cwd.
+    env = dict(os.environ)
+    env.update(AEGIS_RUN_ID=run_id, AEGIS_PROJECT_ID=project_id,
+               AEGIS_CHECKER_ID=spec.checker_id, AEGIS_RUN_START=str(run_start_ts))
     start = time.time()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout, cwd=str(project_root))
+                              timeout=timeout, cwd=str(project_root), env=env)
     except subprocess.TimeoutExpired:
         state = GateState.BLOCKED if spec.required else GateState.UNKNOWN
         return CheckerOutcome(state=state, reason="EXECUTION_TIMEOUT",
                               elapsed_ms=int((time.time() - start) * 1000),
+                              started_at=_iso(start), completed_at=_iso(time.time()),
                               command=" ".join(cmd), **base)
     except OSError as exc:
         state = GateState.BLOCKED if spec.required else GateState.UNKNOWN
         return CheckerOutcome(state=state, reason=f"EXECUTION_FAILED:{exc}",
+                              started_at=_iso(start), completed_at=_iso(time.time()),
                               command=" ".join(cmd), **base)
     elapsed = int((time.time() - start) * 1000)
+    completed = time.time()
 
     classify = _classify_fn(scripts_dir)
     status = "PASS" if proc.returncode == 0 else "FAIL"
@@ -118,7 +137,11 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
           "stderr": proc.stderr[:2000], "exit_code": proc.returncode}
     state = _normalize(classify(spec.checker_id, cr, mode))
 
-    art = _read_artifact(project_root, spec.artifact_relpath)
+    # R2-D: verify the artifact is fresh, identity-matched and intact.
+    art, art_issues = verify_artifact(
+        project_root, spec.artifact_relpath, run_id=run_id,
+        project_id=project_id, checker_id=spec.checker_id,
+        run_start_ts=run_start_ts)
     counts: Dict[str, Any] = {}
     reason = None
     if art is not None:
@@ -132,14 +155,23 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
             state, reason = GateState.SKIPPED, "NOT_ADOPTED"
         elif (exec_status == "COMPLETED_WITH_FINDINGS"
               and state == GateState.PASS):
-            # Advisory (non-blocking) findings surface as REVIEW, never a
-            # silent PASS — same semantics gate-check uses for health.
             state, reason = GateState.REVIEW, "ADVISORY_FINDINGS"
-        # Fail-closed: a scan checker that scanned zero files cannot PASS.
         if (spec.scan_checker and proc.returncode == 0
                 and counts.get("scanned_files") == 0
                 and state == GateState.PASS):
             state, reason = GateState.BLOCKED, "ZERO_SCAN"
+
+    # R2: untrustworthy evidence can never PASS. A required checker whose
+    # artifact is missing/corrupt/stale/tampered/foreign is BLOCKED even if the
+    # subprocess exited non-zero (no trustworthy evidence either way); an
+    # optional one may not PASS/REVIEW on untrustworthy evidence.
+    if art_issues:
+        if spec.required:
+            state = _worse(state, GateState.BLOCKED)
+            reason = "ARTIFACT_UNTRUSTED:" + ",".join(art_issues)
+        elif state in (GateState.PASS, GateState.REVIEW):
+            state = _worse(state, GateState.UNKNOWN)
+            reason = "ARTIFACT_UNTRUSTED:" + ",".join(art_issues)
 
     return CheckerOutcome(
         state=state, exit_code=proc.returncode, elapsed_ms=elapsed,
@@ -147,18 +179,29 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
         unknown_count=counts.get("unknown_count", 0),
         scanned_files=counts.get("scanned_files"),
         reason=reason, artifact=spec.artifact_relpath if art else None,
-        command=" ".join(cmd), raw={"stdout": proc.stdout[:5000]}, **base)
+        command=" ".join(cmd), raw={"stdout": proc.stdout[:5000],
+                                    "artifact_issues": art_issues},
+        execution_status=counts.get("execution_status"),
+        started_at=(art or {}).get("started_at") or _iso(start),
+        completed_at=(art or {}).get("completed_at") or _iso(completed),
+        artifact_digest=(art or {}).get("artifact_digest"),
+        **base)
 
 
 def schedule_checkers(registry: CheckerRegistry, scripts_dir: Path,
                       project_root: Path, technology: Dict[str, Any],
                       mode: str = "ci", timeout: int = 120,
-                      only: Optional[List[str]] = None) -> List[CheckerOutcome]:
-    """Run all applicable checkers (or a named subset for incremental runs)."""
+                      only: Optional[List[str]] = None,
+                      run_id: Optional[str] = None,
+                      project_id: str = "") -> List[CheckerOutcome]:
+    """Run all applicable checkers (or a named subset) under one run identity."""
+    run_id = run_id or new_run_id()
+    run_start_ts = time.time()
     outcomes: List[CheckerOutcome] = []
     for spec in registry.all():
         if only is not None and spec.checker_id not in only:
             continue
         outcomes.append(run_checker(spec, scripts_dir, project_root,
-                                    technology, mode, timeout))
+                                    technology, mode, timeout, run_id=run_id,
+                                    run_start_ts=run_start_ts, project_id=project_id))
     return outcomes

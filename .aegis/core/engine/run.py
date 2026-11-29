@@ -16,6 +16,7 @@ from ..errors import ConfigValidationError
 from .approval import (ApprovalRecord, ApprovalRequirement, approval_required,
                        validate_approval, AI_PRINCIPAL)
 from .evidence import build_evidence, make_trace_id
+from .artifact import new_run_id
 from .registry import CheckerRegistry, default_registry, full_registry
 from .result import GovernanceResult, GateState, aggregate_gate
 from .risk import (assess_risk, identify_change_risk, load_risk_policy,
@@ -40,6 +41,7 @@ def run_governance(config_path: Path, mode: str = "full",
     project_root = Path(config.project_root)
     scripts_dir = Path(__file__).resolve().parent.parent.parent / "scripts"
     reg = registry or full_registry()
+    run_id = new_run_id()
 
     technology = {
         k: {"enabled": (v.get("enabled", False) if hasattr(v, "get")
@@ -47,7 +49,8 @@ def run_governance(config_path: Path, mode: str = "full",
         for k, v in config.technology.items()
     }
     outcomes = schedule_checkers(reg, scripts_dir, project_root, technology,
-                                 mode="ci", timeout=timeout, only=only)
+                                 mode="ci", timeout=timeout, only=only,
+                                 run_id=run_id, project_id=config.project_id)
     overall = aggregate_gate(outcomes)
 
     issues: List[str] = []
@@ -92,4 +95,4 @@ def run_governance(config_path: Path, mode: str = "full",
         outcomes=tuple(outcomes), risk_tier=tier,
         approval_required=requirement.required,
         approval_satisfied=appr["satisfied"] if requirement.required else True,
-        evidence=evidence, trace_id=trace_id, issues=tuple(issues))
+        evidence=evidence, trace_id=trace_id, issues=tuple(issues), run_id=run_id)

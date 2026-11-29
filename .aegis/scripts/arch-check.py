@@ -807,12 +807,10 @@ def run_check(config_path: Optional[Path]) -> Dict[str, Any]:
 
 def write_artifact(report: Dict[str, Any], project_root: Path) -> Optional[str]:
     """Persist phase2.1-scan.json (COMPLETED scans only). Returns error or None."""
-    target = project_root / ARTIFACT_RELPATH
+    from core.engine.artifact import finalize_artifact, ArtifactWriteError
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
-    except OSError as exc:
+        finalize_artifact(project_root, ARTIFACT_RELPATH, report, checker_id="arch")
+    except ArtifactWriteError as exc:
         return str(exc)
     return None
 

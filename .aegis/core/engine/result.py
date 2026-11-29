@@ -65,6 +65,13 @@ class CheckerOutcome:
     artifact: Optional[str] = None   # artifact relpath, when produced
     command: Optional[str] = None
     raw: Dict[str, Any] = field(default_factory=dict)
+    # R2 execution identity / evidence trustworthiness
+    run_id: Optional[str] = None
+    project_id: Optional[str] = None
+    execution_status: Optional[str] = None
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    artifact_digest: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -82,6 +89,12 @@ class CheckerOutcome:
             "reason": self.reason,
             "artifact": self.artifact,
             "command": self.command,
+            "run_id": self.run_id,
+            "project_id": self.project_id,
+            "execution_status": self.execution_status,
+            "started_at": self.started_at,
+            "completed_at": self.completed_at,
+            "artifact_digest": self.artifact_digest,
         }
 
 
@@ -117,6 +130,7 @@ class GovernanceResult:
     evidence: Dict[str, Any] = field(default_factory=dict)
     trace_id: Optional[str] = None
     issues: Tuple[str, ...] = ()
+    run_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -131,4 +145,5 @@ class GovernanceResult:
             "evidence": dict(self.evidence),
             "trace_id": self.trace_id,
             "issues": list(self.issues),
+            "run_id": self.run_id,
         }
