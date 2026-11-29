@@ -1,0 +1,43 @@
+{
+  "project_root": "/Users/lianyu_1/GHXXB/aegis",
+  "read_only": true,
+  "nested_aegis_count": 1,
+  "nested": [
+    {
+      "path": ".aegis/.aegis",
+      "git_tracked": false,
+      "file_count": 5,
+      "total_bytes": 3941,
+      "classification": "runtime-exhaust",
+      "has_project_config": false,
+      "files": [
+        {
+          "relpath": "assessments/contract/contract-scan.json",
+          "bytes": 849,
+          "mtime": "2026-11-29T04:49:05Z"
+        },
+        {
+          "relpath": "state/ci/phase5-1795746954.json",
+          "bytes": 773,
+          "mtime": "2026-11-27T02:35:54Z"
+        },
+        {
+          "relpath": "state/ci/phase5-1795748447.json",
+          "bytes": 773,
+          "mtime": "2026-11-27T03:00:47Z"
+        },
+        {
+          "relpath": "state/ci/phase5-1795750457.json",
+          "bytes": 773,
+          "mtime": "2026-11-27T03:34:17Z"
+        },
+        {
+          "relpath": "state/ci/phase5-1795750463.json",
+          "bytes": 773,
+          "mtime": "2026-11-27T03:34:23Z"
+        }
+      ],
+      "recommendation": "LEAVE_UNTOUCHED_PENDING_AUTHORIZATION: untracked runtime exhaust from another session; do not delete without explicit owner authorization (task §1)."
+    }
+  ]
+}
