@@ -1,0 +1,102 @@
+# AEGIS Technical Debt & Historical Exception Registry — EXAMPLE (WP-E)
+#
+# Opt-in registry consumed by scripts/debt-check.py (EQ-16 debt lifecycle,
+# EQ-15 bounded exceptions). Copy to <project>/.aegis/governance/registries/
+# debt.yaml and adapt. Absent registry => checker SKIPPED (exit 0); malformed
+# registry => BLOCKED (exit 4). The checker is READ-ONLY: it never rewrites
+# this file. Recording lifecycle transitions (e.g. resolved -> reintroduced)
+# is the owner's edit, and history entries must be APPENDED, never deleted —
+# historical issues must not silently disappear.
+#
+# This example governs the AEGIS framework itself; paths are relative to the
+# project root (here: the .aegis/ directory). See ADR-0008 for the contract.
+#
+# Field contract (debt item):
+#   id (unique), title, priority (low|medium|high|critical), owner,
+#   created (ISO date), fix_condition, review_date (ISO date),
+#   status (open|accepted|resolved|reintroduced)
+#   optional: links {findings, commits, files, tests, adrs}, patterns
+#   (regex, optionally file-scoped; used for reintroduction detection on
+#   resolved items), history [{status, date, evidence}], resolution_evidence
+#   (REQUIRED in effect when status=resolved), notes.
+# Field contract (exception item):
+#   id (unique), reason, created, expires (ISO date), review_condition;
+#   optional: status (active|closed, default active), debt_id, rule_id, notes.
+
+version: 1
+
+debts:
+  - id: DEBT-0001
+    title: "Debt finding-links are format-validated only, not existence-reconciled"
+    priority: medium
+    owner: aegis-core
+    created: 2026-11-29
+    fix_condition: >-
+      P2-E.2/E.3 lifecycle engine reconciles links.findings against real
+      checker findings; debt-check then verifies existence, not just format.
+    review_date: 2027-06-30
+    status: open
+    links:
+      files: ["core/debt/linkage.py"]
+      tests: ["tests/test_debt_check.py"]
+      adrs: ["ADR-0008"]
+    notes: "Deferred by design (ADR-0008 §Deferred); tracked, not forgotten."
+
+  - id: DEBT-0002
+    title: "Duplicate YAML mapping keys silently accepted (historical F-26)"
+    priority: high
+    owner: aegis-core
+    created: 2026-11-20
+    fix_condition: "Safe loader rejects duplicate keys before construction (F-26)."
+    review_date: 2027-06-30
+    status: resolved
+    resolution_evidence:
+      - "test:tests/test_project_config.py"
+      - "code:core/loader.py (_AegisSafeLoader duplicate-key pre-pass)"
+    links:
+      files: ["core/loader.py"]
+      tests: ["tests/test_project_config.py"]
+    patterns:
+      # Marker that must NEVER reappear; if this regex matches again the
+      # checker flags DEBT_REINTRODUCTION_DETECTED (history preserved).
+      - pattern: "DUPLICATE_KEY_SILENT_OVERRIDE"
+        file: "core/loader.py"
+    history:
+      - status: open
+        date: 2026-11-20
+      - status: resolved
+        date: 2026-11-25
+        evidence: ["test:tests/test_project_config.py"]
+
+  - id: DEBT-0003
+    title: "Reintroduction scan scope falls back to full tree when no roots declared"
+    priority: low
+    owner: aegis-core
+    created: 2026-11-29
+    fix_condition: >-
+      Projects declare module source/test roots so the scan scope is bounded;
+      revisit if full-tree fallback proves too slow on large repositories.
+    review_date: 2027-06-30
+    status: accepted
+    links:
+      files: ["core/debt/reintroduction.py"]
+      adrs: ["ADR-0008"]
+
+exceptions:
+  - id: EXC-0001
+    reason: >-
+      links.findings existence reconciliation deferred to the lifecycle
+      engine; format validation is the compensating control until then.
+    created: 2026-11-29
+    expires: 2027-06-30
+    review_condition: "Re-evaluate when P2-E.2/E.3 lands or at expires, whichever first."
+    status: active
+    debt_id: DEBT-0001
+    rule_id: EQ-16
+
+  - id: EXC-0002
+    reason: "Example of a CLOSED exception: kept for history, never re-honored."
+    created: 2026-11-01
+    expires: 2026-11-20
+    review_condition: "Closed after the underlying issue was resolved."
+    status: closed
