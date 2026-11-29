@@ -32,6 +32,19 @@ from .artifact_paths import validate_relpath
 from .runtime_paths import quarantine_dir
 
 
+def _runtime_base(project_root: Any) -> Path:
+    """WP-05 FINAL: isolated runtime base for artifacts/evidence/quarantine.
+
+    The trusted runner may inject AEGIS_RUNTIME_ROOT (env ONLY, never PR yaml) to
+    keep artifacts out of both the trusted engine dir and the untrusted source
+    root. Absent -> project_root (trusted), preserving historical behavior.
+    """
+    injected = os.environ.get("AEGIS_RUNTIME_ROOT")
+    if injected and injected.strip():
+        return Path(os.path.normpath(os.path.abspath(injected.strip())))
+    return Path(project_root)
+
+
 class ArtifactWriteError(OSError):
     """An artifact could not be durably written (fail-closed → BLOCKED)."""
 
@@ -106,7 +119,7 @@ def write_artifact_atomic(project_root: Path, relpath: str,
         relpath = validate_relpath(relpath)
     except ValueError as exc:
         raise ArtifactWriteError(f"invalid artifact path: {exc}") from exc
-    target = Path(project_root) / relpath
+    target = _runtime_base(project_root) / relpath
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + f".tmp.{os.getpid()}")
@@ -154,10 +167,11 @@ def quarantine_artifact(project_root: Path, relpath: Optional[str],
         relpath = validate_relpath(relpath)
     except ValueError as exc:
         raise QuarantineError(f"invalid artifact path: {exc}") from exc
-    src = Path(project_root) / relpath
+    base = _runtime_base(project_root)
+    src = base / relpath
     if not src.is_file():
         return None
-    dest_dir = quarantine_dir(project_root, run_id)
+    dest_dir = quarantine_dir(base, run_id)
     dest = dest_dir / Path(relpath).name
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -184,7 +198,7 @@ def verify_artifact(project_root: Path, relpath: Optional[str], *,
         relpath = validate_relpath(relpath)
     except ValueError:
         return None, ["ARTIFACT_PATH_INVALID"]
-    p = Path(project_root) / relpath
+    p = _runtime_base(project_root) / relpath
     if not p.is_file():
         return None, ["ARTIFACT_MISSING"]
     issues: List[str] = []

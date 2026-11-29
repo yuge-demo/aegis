@@ -324,6 +324,18 @@ def _norm(base: str, relative: str) -> str:
     return os.path.normpath(os.path.join(base, relative))
 
 
+def _resolve_env_root(value: Optional[str]) -> Optional[str]:
+    """Resolve a trusted-runner-injected root (AEGIS_SOURCE_ROOT / AEGIS_RUNTIME_ROOT)
+    to an absolute normalized path. Empty/whitespace -> None (single-root fallback).
+    The value comes ONLY from the trusted execution environment, never the PR yaml."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    return os.path.normpath(os.path.abspath(value))
+
+
 def _materialize_checker_settings(schema: dict, user: dict) -> dict:
     """Fill every known checker with schema defaults, overlaying user values."""
     spec = schema.get("fields", {}).get("governance", {}).get("fields", {}).get(
@@ -420,10 +432,21 @@ def load_config(config_path: Any, *, check_environment: bool = False) -> ConfigR
     config_dir = str(path.parent)
     project_root = _norm(config_dir, data["project"]["root"])
 
+    # WP-05 FINAL dual-root: the UNTRUSTED scan target and isolated runtime base
+    # are injected ONLY by the trusted runner via environment (AEGIS_SOURCE_ROOT /
+    # AEGIS_RUNTIME_ROOT) — NEVER read from the project yaml, so an untrusted PR
+    # config cannot redirect the trusted execution path. Absent -> single-root
+    # (scan_base == project_root), preserving historical behavior.
+    source_root = _resolve_env_root(os.environ.get("AEGIS_SOURCE_ROOT"))
+    runtime_root = _resolve_env_root(os.environ.get("AEGIS_RUNTIME_ROOT"))
+    scan_base = source_root if source_root is not None else project_root
+
     modules: List[Module] = []
     for i, mod in enumerate(data.get("modules", [])):
-        module_dir = _norm(project_root, mod["module_path"])
-        validator.ensure_within(module_dir, project_root, f"modules[{i}].module_path",
+        # Module SOURCE roots rebase onto the untrusted scan_base; governance
+        # metadata (owned_tables/allowed_dependencies/...) stays declarative.
+        module_dir = _norm(scan_base, mod["module_path"])
+        validator.ensure_within(module_dir, scan_base, f"modules[{i}].module_path",
                                 Code.MODULE_ESCAPE, issues)
         roots = {}
         for key in ("source_roots", "test_roots", "mapper_roots"):
@@ -492,12 +515,14 @@ def load_config(config_path: Any, *, check_environment: bool = False) -> ConfigR
         modules=tuple(modules),
         commands=tuple(commands),
         governance=governance,
+        source_root=Path(source_root) if source_root is not None else None,
+        runtime_root=Path(runtime_root) if runtime_root is not None else None,
     )
 
     # Phase 4: optional environment existence probes (never commands).
     if check_environment:
         issues.extend(validator.check_environment(
-            project_root,
+            scan_base,
             [str(m.module_path) for m in config.modules],
             list(config.governance.applicable_profiles),
             _PROFILES_DIR,

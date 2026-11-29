@@ -39,6 +39,17 @@ from .result import CheckerOutcome, GateState, GATE_PRECEDENCE
 _GATE_CLASSIFY = None
 
 
+def _scan_cwd(project_root: Path) -> Path:
+    """WP-05 FINAL: cwd for the checker subprocess = the UNTRUSTED source_root when
+    the trusted runner injected AEGIS_SOURCE_ROOT (env only), else project_root.
+    The checker's loader rebases module source roots onto the same env value, so
+    cwd and scan target agree. --config remains the trusted project_root config."""
+    injected = os.environ.get("AEGIS_SOURCE_ROOT")
+    if injected and injected.strip():
+        return Path(os.path.normpath(os.path.abspath(injected.strip())))
+    return Path(project_root)
+
+
 def _classify_fn(scripts_dir: Path):
     """Load gate-check.classify_gate once (reuse, do not reimplement)."""
     global _GATE_CLASSIFY
@@ -137,7 +148,7 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
     start = time.time()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout, cwd=str(project_root), env=env)
+                              timeout=timeout, cwd=str(_scan_cwd(project_root)), env=env)
     except subprocess.TimeoutExpired:
         state = GateState.BLOCKED if eff_req else GateState.UNKNOWN
         return CheckerOutcome(state=state, reason="EXECUTION_TIMEOUT",

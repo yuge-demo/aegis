@@ -183,9 +183,28 @@ class ProjectConfig:
     modules: Tuple[Module, ...]
     commands: Tuple[Command, ...]
     governance: Governance
+    # WP-05 FINAL dual-root (additive, opt-in). source_root = UNTRUSTED PR scan
+    # target, injected ONLY by the trusted runner via env AEGIS_SOURCE_ROOT (never
+    # from PR yaml). runtime_root = isolated artifact/evidence base (env
+    # AEGIS_RUNTIME_ROOT). Both default None -> fall back to project_root, so the
+    # single-root behavior (and the historical test baseline) is unchanged.
+    source_root: Optional[Path] = None
+    runtime_root: Optional[Path] = None
 
     def __post_init__(self) -> None:
         _freeze_container_fields(self)
+
+    @property
+    def scan_root(self) -> Path:
+        """Root whose SOURCE files checkers scan: untrusted source_root when the
+        trusted runner injected one, else the trusted project_root (single-root)."""
+        return self.source_root if self.source_root is not None else self.project_root
+
+    @property
+    def artifact_root(self) -> Path:
+        """Isolated runtime base for artifacts/evidence/quarantine. Defaults to
+        project_root (trusted) when no runtime_root was injected."""
+        return self.runtime_root if self.runtime_root is not None else self.project_root
 
     def to_dict(self) -> Dict[str, Any]:
         """Full JSON-serializable representation (recursive thaw, F-28)."""
@@ -195,6 +214,9 @@ class ProjectConfig:
             "project_name": self.project_name,
             "project_root": str(self.project_root),
             "config_file": str(self.config_file),
+            "source_root": str(self.source_root) if self.source_root is not None else None,
+            "runtime_root": str(self.runtime_root) if self.runtime_root is not None else None,
+            "scan_root": str(self.scan_root),
             "technology": thaw(self.technology),
             "modules": [m.to_dict() for m in self.modules],
             "commands": [c.to_dict() for c in self.commands],
