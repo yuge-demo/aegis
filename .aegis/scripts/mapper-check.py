@@ -439,6 +439,22 @@ def _skip_on(toks, j, n, parens):
     return j
 
 
+def _at_assignment(toks, j, n):
+    """B4/ADR-0003 D4: True if toks[j] begins a SET assignment LHS (`col = ...` or
+    `alias.col = ...`) — an implicit SET boundary even when the SET keyword was lost.
+    A real table reference is never immediately followed by `=` at top level."""
+    if j >= n or toks[j][0] not in ("word", "qident"):
+        return False
+    k = j
+    while k < n and toks[k][0] in ("word", "qident"):
+        k += 1
+        if k < n and toks[k][0] == "sym" and toks[k][1] == ".":
+            k += 1
+            continue
+        break
+    return k < n and toks[k][0] == "sym" and toks[k][1] == "="
+
+
 def _collect_table_scope(toks, j, n, parens, cte_names, out, stop_words):
     """Collect (ref, alias) table refs in an UPDATE-target / FROM scope, walking
     JOIN/ON and derived-table subqueries (READ). Stops at stop_words."""
@@ -447,6 +463,8 @@ def _collect_table_scope(toks, j, n, parens, cte_names, out, stop_words):
         k, u, r = toks[j]
         if k == "word" and u in stop_words:
             break
+        if _at_assignment(toks, j, n):
+            break   # implicit SET boundary: columns are fields, never tables
         if k == "word" and (u in _JOINERS or u == "JOIN"):
             j += 1
             continue
@@ -671,6 +689,54 @@ _DYNAMIC_TAGS = {"if", "choose", "when", "otherwise", "foreach", "where",
 
 _MAX_INCLUDE_DEPTH = 20
 
+_LEADING_AND_OR = re.compile(r"(?i)^(?:AND|OR)\b\s*")
+
+
+def _apply_dynamic_tag(tag, elem, inner):
+    """B4/ADR-0003 D4: restore the MyBatis dynamic-tag SQL affixes that plain text
+    flattening drops. <set> contributes SET (trailing comma trimmed); <where>
+    contributes WHERE (leading AND/OR trimmed); <trim> applies its
+    prefix/suffix/prefixOverrides/suffixOverrides; <foreach> applies open/close.
+    Other tags (if/choose/when/otherwise/bind/unknown) pass through unchanged. An
+    empty body contributes no keyword (MyBatis omits it). Without this, an UPDATE
+    whose SET comes from <set>/<trim> loses the SET keyword and its column names
+    are misread as tables (the field-name-as-table defect)."""
+    body = inner.strip()
+    if tag == "set":
+        if not body:
+            return " "
+        return " SET " + body.rstrip().rstrip(",").rstrip() + " "
+    if tag == "where":
+        if not body:
+            return " "
+        return " WHERE " + _LEADING_AND_OR.sub("", body) + " "
+    if tag == "trim":
+        if not body:
+            return " "
+        b = body
+        po = (elem.get("prefixOverrides", "") or "").strip()
+        if po:
+            for ov in po.split("|"):
+                ov = ov.strip()
+                if ov and re.match(r"(?i)^" + re.escape(ov) + r"(?:\b|\s)", b):
+                    b = b[len(ov):].lstrip()
+                    break
+        so = (elem.get("suffixOverrides", "") or "").strip()
+        if so:
+            for ov in so.split("|"):
+                ov = ov.strip()
+                if ov and b.rstrip().lower().endswith(ov.lower()):
+                    b = b.rstrip()[: -len(ov)].rstrip()
+                    break
+        prefix = elem.get("prefix", "") or ""
+        suffix = elem.get("suffix", "") or ""
+        return " " + prefix + " " + b + " " + suffix + " "
+    if tag == "foreach":
+        open_ = elem.get("open", "") or ""
+        close_ = elem.get("close", "") or ""
+        return " " + open_ + " " + inner + " " + close_ + " "
+    return inner
+
 
 def _flatten(elem, global_fragments, namespace, unresolved, depth=0, stack=(),
              include_errors=None):
@@ -723,9 +789,12 @@ def _flatten(elem, global_fragments, namespace, unresolved, depth=0, stack=(),
                                           unresolved, depth + 1,
                                           stack + (key,), include_errors))
         else:
-            # dynamic tags / nested statements / unknown tags: still unfold text
-            parts.append(_flatten(child, global_fragments, namespace,
-                                  unresolved, depth + 1, stack, include_errors))
+            # dynamic tags / nested statements / unknown tags: unfold text, then
+            # restore the MyBatis SQL affixes (B4/ADR-0003 D4) so <set>/<where>/<trim>
+            # contribute their SET/WHERE/prefix keywords.
+            inner = _flatten(child, global_fragments, namespace,
+                             unresolved, depth + 1, stack, include_errors)
+            parts.append(_apply_dynamic_tag(tag, child, inner))
         if child.tail:
             parts.append(child.tail)
     return " ".join(parts)
@@ -840,6 +909,16 @@ def _norm_table(name: str) -> str:
     return bare.strip("`\"[] ").lower()
 
 
+def _is_system_ref(ref, key, system_set):
+    """B4/ADR-0003 D3: a system-schema / pseudo-table reference. information_schema
+    is detected by its RAW schema prefix (ownership normalization strips schema);
+    dual and configured system_tables are matched by bare normalized name."""
+    raw = (ref.get("raw") or "").lower()
+    if raw == "information_schema" or raw.startswith("information_schema."):
+        return True
+    return key in system_set
+
+
 def _discover_resource_mappers(java_modules, project_root):
     """Candidate production-resource XML under each java module's Maven
     src/main/resources (excludes target/build/test). Uses the existing
@@ -901,6 +980,17 @@ def scan_project(config_path: Path):
     owner_map, owner_conflicts = build_table_owner(cfg)
     for c in owner_conflicts:
         sf("DUPLICATE_TABLE_OWNER", c["detail"], table=c.get("table"))
+
+    # B4/ADR-0003: shared-read + system-table governance (config-driven, generic;
+    # no RuoYi/business hardcoding). shared_read_modules must reference declared modules.
+    msettings = (cfg.governance.checker_settings or {}).get("mapper") or {}
+    shared_set = {_norm_table(t) for t in (msettings.get("shared_read_tables") or [])}
+    shared_modules = set(msettings.get("shared_read_modules") or [])
+    all_module_ids = {m.module_id for m in cfg.modules}
+    for mid in sorted(shared_modules - all_module_ids):
+        sf("SHARED_READ_MODULE_UNKNOWN",
+           f"shared_read_modules references undeclared module: {mid}", module=mid)
+    system_set = {_norm_table(t) for t in (msettings.get("system_tables") or [])} | {"dual"}
 
     classifier = build_classifier(java_modules)
     exceptions, exc_blocking, exc_struct = load_exceptions(cfg)
@@ -1095,6 +1185,39 @@ def scan_project(config_path: Path):
                         exception_status="NONE"))
                     continue
                 key = _norm_table(ref["name"])
+                # B4-B: system tables — READ is compliant; WRITE / unknown is fail-closed
+                # UNKNOWN (never a silent PASS). Detected before ownership lookup.
+                if _is_system_ref(ref, key, system_set):
+                    if op == READ:
+                        compliant_count += 1
+                        findings.append(_finding(
+                            source_module=src.module_id, target_module=None,
+                            table=ref["raw"], operation=op, classification="SYSTEM_READ",
+                            file=rel, line=line, sql_id=st["sql_id"],
+                            evidence=f"READ on system table {ref['raw']}",
+                            exception_status="NONE"))
+                    else:
+                        findings.append(_finding(
+                            source_module=src.module_id, target_module=None,
+                            table=ref["raw"], operation=op, classification="UNKNOWN",
+                            file=rel, line=line, sql_id=st["sql_id"],
+                            evidence=f"WRITE on system table {ref['raw']} — "
+                                     f"not permitted / ownership undeterminable",
+                            exception_status="NONE"))
+                    continue
+                # B4-A: shared read-only tables — a READ by an authorized module is
+                # SHARED_READ (compliant). A WRITE NEVER bypasses normal ownership.
+                if (op == READ and key in shared_set
+                        and (not shared_modules or src.module_id in shared_modules)):
+                    compliant_count += 1
+                    findings.append(_finding(
+                        source_module=src.module_id, target_module=None,
+                        table=ref["raw"], operation=op, classification="SHARED_READ",
+                        file=rel, line=line, sql_id=st["sql_id"],
+                        evidence=f"READ on shared table {ref['raw']} "
+                                 f"(registered shared_read_tables)",
+                        exception_status="NONE"))
+                    continue
                 owner = owner_map.get(key)
                 if owner is None:
                     findings.append(_finding(

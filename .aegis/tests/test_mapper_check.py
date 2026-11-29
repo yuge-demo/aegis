@@ -1252,5 +1252,244 @@ class GateLinkageP2B2Tests(unittest.TestCase):
         self.assertNotEqual(g, "PASS")
 
 
+# ---- B4: Mapper shared infrastructure & SQL semantic classification (ADR-0003) --
+# Real-subprocess fixtures for shared-read / system-table / field-name / SQL-shape /
+# multi-schema / gate-consumption. No RuoYi or business hardcoding.
+
+def b4_project(pid="b4"):
+    p = Project(pid)
+    p.put("pom.xml", pom("parent", "pom", ["system", "biz", "common"]))
+    for m in ("system", "biz", "common"):
+        p.put(f"{m}/pom.xml", pom(m, "jar"))
+    p.add_module("system", "system", ["sys_user", "sys_dept", "sys_dict_data"],
+                 ["com.demo.system"], mapper_roots=("src/main/resources/mapper",))
+    p.add_module("biz", "biz", ["biz_table"], ["com.demo.biz"],
+                 mapper_roots=("src/main/resources/mapper",), deps=("system",))
+    p.add_module("common", "common", [], ["com.demo.common"],
+                 mapper_roots=("src/main/resources/mapper",))
+    p.java_iface("system", "com.demo.system", "SysMapper")
+    p.java_iface("biz", "com.demo.biz", "BizMapper")
+    p.java_iface("common", "com.demo.common", "CommonMapper")
+    for m in ("system", "biz", "common"):
+        (p.tmp / m / "src/main/resources/mapper").mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def b4_run(p, mapper_settings=""):
+    cfg = p.write_config()
+    if mapper_settings:
+        cfg.write_text(cfg.read_text()
+                       + "  checker_settings:\n    mapper: {" + mapper_settings + "}\n")
+    r = subprocess.run([sys.executable, str(SCRIPT), "--config", str(cfg)],
+                       capture_output=True, text=True)
+    art_path = p.tmp / ".aegis/assessments/architecture/p3c-scan.json"
+    art = json.loads(art_path.read_text()) if art_path.is_file() else None
+    return r.returncode, r.stdout, r.stderr, art
+
+
+def b4_dyn_mapper(ns, sid, body, tag="update"):
+    return ('<?xml version="1.0"?>\n<mapper namespace="%s">\n'
+            '  <%s id="%s">%s</%s>\n</mapper>\n' % (ns, tag, sid, body, tag))
+
+
+SHARED_CFG = "shared_read_tables: [sys_user, sys_dept, sys_dict_data]"
+
+
+class TestB4MapperSemantic(unittest.TestCase):
+    def _gate(self, rc, out):
+        cr = {"status": "PASS" if rc == 0 else "FAIL", "output": out[:5000], "exit_code": rc}
+        return gate.classify_gate("mapper", cr, "ci")
+
+    def _biz(self, p, statements):
+        p.put("biz/src/main/resources/mapper/BizMapper.xml",
+              mapper_xml("com.demo.biz.mapper.BizMapper", statements))
+
+    # --- B4-A shared read ---
+    def test_shared_read_compliant(self):
+        p = b4_project("b4sr")
+        self._biz(p, [("select", "r", "SELECT user_name FROM sys_user")])
+        rc, out, err, art = b4_run(p, SHARED_CFG)
+        self.assertEqual(rc, 0, out + err)
+        f = findings_by_sql(art, "r")[0]
+        self.assertEqual(f["classification"], "SHARED_READ")
+        self.assertNotIn("CROSS_MODULE_READ:", out)
+        self.assertEqual(self._gate(rc, out), "PASS")
+
+    def test_shared_read_write_still_blocked(self):
+        p = b4_project("b4sw")
+        self._biz(p, [("update", "w", "UPDATE sys_user SET user_name = 'x'")])
+        rc, out, err, art = b4_run(p, SHARED_CFG)
+        self.assertEqual(rc, 4, out + err)
+        self.assertEqual(findings_by_sql(art, "w")[0]["classification"], "ARCH_003_VIOLATION")
+        self.assertIn("ARCH_003_VIOLATION:", out)
+        self.assertNotEqual(self._gate(rc, out), "PASS")
+
+    def test_shared_read_module_restriction(self):
+        p = b4_project("b4sm")
+        self._biz(p, [("select", "r", "SELECT user_name FROM sys_user")])
+        p.put("common/src/main/resources/mapper/CommonMapper.xml",
+              mapper_xml("com.demo.common.mapper.CommonMapper",
+                         [("select", "c", "SELECT user_name FROM sys_user")]))
+        # only common is authorized; biz read falls through to CROSS_MODULE_READ
+        rc, out, err, art = b4_run(p, SHARED_CFG + ", shared_read_modules: [common]")
+        self.assertEqual(findings_by_sql(art, "r")[0]["classification"], "CROSS_MODULE_READ")
+        self.assertEqual(findings_by_sql(art, "c")[0]["classification"], "SHARED_READ")
+
+    def test_shared_read_unknown_module_structure(self):
+        p = b4_project("b4su")
+        self._biz(p, [("select", "r", "SELECT user_name FROM sys_user")])
+        rc, out, err, art = b4_run(p, SHARED_CFG + ", shared_read_modules: [ghost]")
+        self.assertIn("SHARED_READ_MODULE_UNKNOWN", struct_rules(art))
+
+    def test_non_shared_table_cross_module_not_masked(self):
+        p = b4_project("b4ns")
+        # only sys_user is shared; sys_dept is NOT registered -> still cross-module
+        self._biz(p, [("select", "r", "SELECT dept_name FROM sys_dept")])
+        rc, out, err, art = b4_run(p, "shared_read_tables: [sys_user]")
+        self.assertEqual(findings_by_sql(art, "r")[0]["classification"], "CROSS_MODULE_READ")
+        self.assertIn("CROSS_MODULE_READ:", out)
+        self.assertEqual(self._gate(rc, out), "REVIEW")
+
+    # --- B4-B system tables ---
+    def test_system_read_information_schema(self):
+        p = b4_project("b4is")
+        self._biz(p, [("select", "i", "SELECT table_name FROM information_schema.tables")])
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(findings_by_sql(art, "i")[0]["classification"], "SYSTEM_READ")
+        self.assertEqual(art["summary"]["unknown_count"], 0)
+
+    def test_system_read_dual(self):
+        p = b4_project("b4du")
+        self._biz(p, [("select", "d", "SELECT 1 FROM dual")])
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(findings_by_sql(art, "d")[0]["classification"], "SYSTEM_READ")
+
+    def test_system_write_not_silent_pass(self):
+        p = b4_project("b4dw")
+        self._biz(p, [("update", "w", "UPDATE dual SET x = 1")])
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 3, out + err)
+        self.assertEqual(findings_by_sql(art, "w")[0]["classification"], "UNKNOWN")
+        self.assertNotEqual(self._gate(rc, out), "PASS")
+
+    def test_system_tables_configurable(self):
+        p = b4_project("b4sc")
+        self._biz(p, [("select", "s", "SELECT x FROM sys_config")])
+        rc, out, err, art = b4_run(p, "system_tables: [sys_config]")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(findings_by_sql(art, "s")[0]["classification"], "SYSTEM_READ")
+
+    # --- B4-C field-name-as-table (MyBatis dynamic affixes) ---
+    def test_field_name_set_tag_not_table(self):
+        p = b4_project("b4fs")
+        p.put("biz/src/main/resources/mapper/BizMapper.xml",
+              b4_dyn_mapper("com.demo.biz.mapper.BizMapper", "u",
+                            'update biz_table <set><if test="v != null">x = #{v},</if>'
+                            '<if test="w != null">y = #{w},</if></set> where id = #{id}'))
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        tables = {f["table"] for f in findings_by_sql(art, "u")}
+        self.assertEqual(tables, {"biz_table"})
+        self.assertEqual(art["summary"]["unknown_count"], 0)
+
+    def test_field_name_trim_tag_not_table(self):
+        p = b4_project("b4ft")
+        p.put("biz/src/main/resources/mapper/BizMapper.xml",
+              b4_dyn_mapper("com.demo.biz.mapper.BizMapper", "u",
+                            'update biz_table <trim prefix="SET" suffixOverrides=",">'
+                            'x = #{v}, y = #{w},</trim> where id = #{id}'))
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual({f["table"] for f in findings_by_sql(art, "u")}, {"biz_table"})
+
+    def test_setless_update_unknown_not_field_tables(self):
+        p = b4_project("b4sl")
+        self._biz(p, [("update", "u", "update biz_table x = 1 where id = 1")])
+        rc, out, err, art = b4_run(p)
+        self.assertNotEqual(rc, 0)            # fail-closed, never PASS
+        self.assertIn("UNKNOWN", classifications(art))
+        self.assertNotIn("x", {f["table"] for f in art["findings"]})
+
+    def test_where_tag_leading_and_stripped(self):
+        p = b4_project("b4wh")
+        p.put("biz/src/main/resources/mapper/BizMapper.xml",
+              b4_dyn_mapper("com.demo.biz.mapper.BizMapper", "s",
+                            'select x from biz_table <where><if test="id != null">'
+                            'AND id = #{id}</if></where>', tag="select"))
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(findings_by_sql(art, "s")[0]["table"], "biz_table")
+
+    # --- B4-C SQL shapes (production extract_tables) ---
+    def test_sql_shapes_battery(self):
+        cases = {
+            "WITH c AS (SELECT id FROM biz_table) SELECT id FROM c": {"BIZ_TABLE": "READ"},
+            "SELECT a.x FROM biz_table a JOIN sys_user b ON a.id=b.id":
+                {"BIZ_TABLE": "READ", "SYS_USER": "READ"},
+            "SELECT id FROM biz_table UNION SELECT id FROM sys_user":
+                {"BIZ_TABLE": "READ", "SYS_USER": "READ"},
+            "INSERT INTO biz_table (a) SELECT a FROM sys_user":
+                {"BIZ_TABLE": "WRITE", "SYS_USER": "READ"},
+            "UPDATE biz_table a JOIN sys_user b ON a.id=b.id SET a.x=b.y":
+                {"BIZ_TABLE": "WRITE", "SYS_USER": "READ"},
+            "DELETE biz_table FROM biz_table JOIN sys_user ON biz_table.id=sys_user.id":
+                {"BIZ_TABLE": "WRITE", "SYS_USER": "READ"},
+            "REPLACE INTO biz_table (a) VALUES (1)": {"BIZ_TABLE": "WRITE"},
+            "MERGE INTO biz_table USING sys_user ON biz_table.id=sys_user.id "
+            "WHEN MATCHED THEN UPDATE SET biz_table.x=1":
+                {"BIZ_TABLE": "WRITE", "SYS_USER": "READ"},
+        }
+        for sql, want in cases.items():
+            got = {t["name"]: t["operation"] for t in mc.extract_tables(sql)}
+            self.assertEqual(got, want, sql)
+
+    def test_dynamic_table_unknown_even_with_shared(self):
+        p = b4_project("b4dy")
+        self._biz(p, [("select", "d", "SELECT x FROM ${tableName}")])
+        rc, out, err, art = b4_run(p, SHARED_CFG)
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("UNKNOWN", classifications(art))
+
+    def test_multi_schema_same_name_resolves_bare_owner(self):
+        # ownership is schema-agnostic (bare name): db1/db2.biz_table -> biz owner
+        p = b4_project("b4ms")
+        self._biz(p, [("select", "m",
+                       "SELECT a.x FROM db1.biz_table a JOIN db2.biz_table b ON a.id=b.id")])
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        f = findings_by_sql(art, "m")[0]
+        self.assertEqual(f["table"], "db1.biz_table")
+        self.assertEqual(f["classification"], "COMPLIANT")
+        ops = {t["name"] for t in mc.extract_tables(
+            "SELECT a.x FROM db1.biz_table a JOIN db2.biz_table b ON a.id=b.id")}
+        self.assertEqual(ops, {"BIZ_TABLE"})   # dedup by bare name (documented)
+
+    # --- multi-checker gate consumption (frozen contract preserved) ---
+    def test_gate_consumes_shared_read_as_pass(self):
+        p = b4_project("b4g1")
+        self._biz(p, [("select", "r", "SELECT user_name FROM sys_user")])
+        rc, out, err, art = b4_run(p, SHARED_CFG)
+        self.assertEqual(self._gate(rc, out), "PASS")
+        self.assertNotIn("CROSS_MODULE", out[:5000])
+
+    def test_gate_consumes_cross_module_write_as_non_pass(self):
+        p = b4_project("b4g2")
+        self._biz(p, [("update", "w", "UPDATE sys_user SET user_name = 'x'")])
+        rc, out, err, art = b4_run(p, SHARED_CFG)
+        self.assertEqual(rc, 4)
+        self.assertIn("ARCH_003_VIOLATION", out[:5000])
+        self.assertNotEqual(self._gate(rc, out), "PASS")
+
+    def test_gate_consumes_cross_module_read_as_review(self):
+        p = b4_project("b4g3")
+        self._biz(p, [("select", "r", "SELECT dept_name FROM sys_dept")])
+        rc, out, err, art = b4_run(p)   # no shared config
+        self.assertEqual(rc, 0)
+        self.assertIn("CROSS_MODULE_READ", out[:5000])
+        self.assertEqual(self._gate(rc, out), "REVIEW")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

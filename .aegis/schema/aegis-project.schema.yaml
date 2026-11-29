@@ -254,6 +254,32 @@ fields:
             fields:
               enabled: {type: boolean, required: false, default: true}
               timeout_seconds: {type: integer, required: false, default: 60, minimum: 1}
+              shared_read_tables:
+                # B4 / ADR-0003: registered read-shared infrastructure tables. A READ
+                # by an authorized module is SHARED_READ (compliant); a WRITE ALWAYS
+                # goes through normal ownership (never a write whitelist). Additive
+                # optional extension; schema_version stays 1. Default [] = none shared.
+                type: list
+                required: false
+                default: []
+                items: {type: string, min_length: 1}
+              shared_read_modules:
+                # B4 / ADR-0003: module_ids authorized to read shared_read_tables.
+                # Non-empty restricts authorization to these modules; empty = all
+                # declared modules. Every entry must reference a declared module
+                # (checker validates; unknown -> SHARED_READ_MODULE_UNKNOWN).
+                type: list
+                required: false
+                default: []
+                items: {type: string, min_length: 1}
+              system_tables:
+                # B4 / ADR-0003: extra system pseudo-tables beyond the built-in
+                # information_schema schema and dual. A READ is SYSTEM_READ; a WRITE
+                # or unknown system access is UNKNOWN (never silent PASS).
+                type: list
+                required: false
+                default: []
+                items: {type: string, min_length: 1}
           health:
             type: map
             required: false
