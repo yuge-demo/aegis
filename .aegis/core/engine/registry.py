@@ -8,12 +8,19 @@ engine from a shell script that lists commands.
 
 Applicability is declarative (a technology gate), evaluated against the resolved
 ProjectConfig — never against the executing agent's preference.
+
+WP-01: artifact_relpath for every checker is sourced from the single authoritative
+Artifact Contract map (core.engine.artifact_paths.ARTIFACT_RELPATHS) — the SAME
+string the production script writes. The registry never declares a path the
+checker does not write (no ARTIFACT_MISSING -> BLOCKED on the real main chain).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
+
+from .artifact_paths import ARTIFACT_RELPATHS
 
 
 @dataclass(frozen=True)
@@ -77,19 +84,19 @@ def default_registry() -> CheckerRegistry:
     specs = [
         CheckerSpec("arch", "arch-check.py", required=True,
                     requires_technology="java", scan_checker=True,
-                    artifact_relpath=".aegis/assessments/architecture/arch-scan.json",
+                    artifact_relpath=ARTIFACT_RELPATHS["arch"],
                     description="Module dependency / data ownership (ARCH-001/002/003)"),
         CheckerSpec("mapper", "mapper-check.py", args=("scan",), required=True,
                     requires_technology="mybatis", scan_checker=True,
-                    artifact_relpath=".aegis/assessments/architecture/p3c-scan.json",
+                    artifact_relpath=ARTIFACT_RELPATHS["mapper"],
                     description="MyBatis XML structural + table-ownership scan"),
         CheckerSpec("asset", "asset-check.py", args=("scan",), required=True,
                     scan_checker=True,
-                    artifact_relpath=".aegis/assessments/assets/asset-scan.json",
+                    artifact_relpath=ARTIFACT_RELPATHS["asset"],
                     description="Test/SQL asset integrity & reference resolution"),
         CheckerSpec("health", "health-check.py", args=("scan", "--json"), required=False,
                     scan_checker=True,
-                    artifact_relpath=".aegis/assessments/health/health-scan.json",
+                    artifact_relpath=ARTIFACT_RELPATHS["health"],
                     description="Code complexity / health tiering"),
     ]
     return CheckerRegistry(specs)
@@ -103,31 +110,31 @@ def default_registry() -> CheckerRegistry:
 # scheduler/classifier need no domain-specific branches (EQ-05 single authority).
 DOMAIN_SPECS = [
     CheckerSpec("arch_role", "arch-role-check.py", args=("scan",), required=False,
-                artifact_relpath=".aegis/assessments/architecture/architecture-scan.json",
+                artifact_relpath=ARTIFACT_RELPATHS["arch_role"],
                 adopted_registry_relpath=".aegis/governance/registries/architecture.yaml",
                 description="Module role model / dependency direction / drift (ARCH-001/002)"),
     CheckerSpec("business", "business-check.py", args=("scan",), required=False,
-                artifact_relpath=".aegis/assessments/business/business-scan.json",
+                artifact_relpath=ARTIFACT_RELPATHS["business"],
                 adopted_registry_relpath=".aegis/governance/registries/business.yaml",
                 description="Business invariant registry / state machine / ownership (WP-B)"),
     CheckerSpec("contract", "contract-check.py", args=("scan",), required=False,
-                artifact_relpath=".aegis/assessments/contract/contract-scan.json",
+                artifact_relpath=ARTIFACT_RELPATHS["contract"],
                 adopted_registry_relpath=".aegis/governance/registries/contract.yaml",
                 description="Interface & contract breaking-change / consumer impact (WP-C)"),
     CheckerSpec("quality", "quality-check.py", args=("scan",), required=False,
-                artifact_relpath=".aegis/assessments/quality/quality-scan.json",
+                artifact_relpath=ARTIFACT_RELPATHS["quality"],
                 adopted_registry_relpath=".aegis/governance/registries/quality.yaml",
                 description="Change coupling / hotspots / quality trend (WP-D)"),
     CheckerSpec("debt", "debt-check.py", args=("scan",), required=False,
-                artifact_relpath=".aegis/assessments/debt/debt-scan.json",
+                artifact_relpath=ARTIFACT_RELPATHS["debt"],
                 adopted_registry_relpath=".aegis/governance/registries/debt.yaml",
                 description="Technical-debt lifecycle / reintroduction / exceptions (WP-E)"),
     CheckerSpec("security", "security-check.py", args=("scan",), required=False,
-                artifact_relpath=".aegis/assessments/security/security-scan.json",
+                artifact_relpath=ARTIFACT_RELPATHS["security"],
                 adopted_registry_relpath=".aegis/governance/registries/security.yaml",
                 description="Secrets / generic advisories / migration risk (WP-F)"),
     CheckerSpec("behavior", "exception-check.py", args=("scan",), required=False,
-                artifact_relpath=".aegis/assessments/behavior/exception-scan.json",
+                artifact_relpath=ARTIFACT_RELPATHS["behavior"],
                 adopted_registry_relpath=".aegis/governance/registries/exceptions.yaml",
                 description="Exception lifecycle / AI self-approval guard (WP-G)"),
 ]

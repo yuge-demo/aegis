@@ -39,7 +39,8 @@ from core.models import Module                       # noqa: E402
 
 VERSION = "1.1.0-p2c"
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/architecture/phase4-health-gate.json"
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["health"]
 PREV_SNAPSHOT_RELPATH = ".aegis/assessments/architecture/phase4-scan.json"
 
 STATUS_PASS = "PASS"

@@ -63,7 +63,8 @@ _line_of = _arch._line_of
 
 VERSION = "1.1.2-p2b2"
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/architecture/p3c-scan.json"
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["mapper"]
 
 STATUS_COMPLETED = "COMPLETED"
 STATUS_BLOCKED = "BLOCKED"

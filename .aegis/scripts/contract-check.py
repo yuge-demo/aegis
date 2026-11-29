@@ -76,7 +76,8 @@ VERSION = "1.1.0-wpc"
 CHECKER_ID = "contract"
 RULE_ID = "UER-08"
 DEFAULT_REGISTRY_RELPATH = ".aegis/governance/registries/contract.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/contract/contract-scan.json"
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["contract"]
 
 EXIT_OK = 0
 EXIT_BLOCKING = 2

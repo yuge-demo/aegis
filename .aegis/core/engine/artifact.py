@@ -10,6 +10,11 @@ The digest REUSES core.finding.normalizer._artifact_digest (EQ-05 single
 authority) — no second hashing scheme. Stamping is ADDITIVE: it never alters the
 findings/summary/execution_status keys that gate-check.classify_gate and the
 finding normalizer already consume (frozen interfaces preserved).
+
+WP-01: every artifact relpath is normalized + containment-checked against
+``.aegis/assessments/`` (core.engine.artifact_paths.validate_relpath) before
+write / quarantine / verify. An absolute path or ``..`` traversal is rejected
+fail-closed (ArtifactWriteError / QuarantineError / ARTIFACT_PATH_INVALID).
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..finding.normalizer import _artifact_digest
+from .artifact_paths import validate_relpath
 
 
 class ArtifactWriteError(OSError):
@@ -95,6 +101,10 @@ def stamp_artifact(report: Dict[str, Any], *, run_id: str, project_id: str,
 def write_artifact_atomic(project_root: Path, relpath: str,
                           report: Dict[str, Any]) -> Path:
     """Atomically write an artifact (tmp + replace). Raises ArtifactWriteError."""
+    try:
+        relpath = validate_relpath(relpath)
+    except ValueError as exc:
+        raise ArtifactWriteError(f"invalid artifact path: {exc}") from exc
     target = Path(project_root) / relpath
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -139,6 +149,10 @@ def quarantine_artifact(project_root: Path, relpath: Optional[str],
     """
     if not relpath:
         return None
+    try:
+        relpath = validate_relpath(relpath)
+    except ValueError as exc:
+        raise QuarantineError(f"invalid artifact path: {exc}") from exc
     src = Path(project_root) / relpath
     if not src.is_file():
         return None
@@ -165,6 +179,10 @@ def verify_artifact(project_root: Path, relpath: Optional[str], *,
     """
     if not relpath:
         return None, []
+    try:
+        relpath = validate_relpath(relpath)
+    except ValueError:
+        return None, ["ARTIFACT_PATH_INVALID"]
     p = Path(project_root) / relpath
     if not p.is_file():
         return None, ["ARTIFACT_MISSING"]

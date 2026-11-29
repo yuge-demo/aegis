@@ -61,8 +61,8 @@ EXIT_BLOCKED = 2
 EXIT_UNKNOWN = 3
 
 DEFAULT_CONFIG_RELPATH = os.path.join(".aegis", "aegis-project.yaml")
-ARTIFACT_RELPATH = os.path.join(
-    ".aegis", "assessments", "architecture", "phase2.1-scan.json")
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["arch"]
 
 Classifier = Callable[[str], Optional[str]]
 
@@ -809,7 +809,8 @@ def write_artifact(report: Dict[str, Any], project_root: Path) -> Optional[str]:
     """Persist phase2.1-scan.json (COMPLETED scans only). Returns error or None."""
     from core.engine.artifact import finalize_artifact, ArtifactWriteError
     try:
-        finalize_artifact(project_root, ARTIFACT_RELPATH, report, checker_id="arch")
+        finalize_artifact(project_root, ARTIFACT_RELPATH, report, checker_id="arch",
+                          scanned_files=report.get("summary", {}).get("files_scanned"))
     except ArtifactWriteError as exc:
         return str(exc)
     return None

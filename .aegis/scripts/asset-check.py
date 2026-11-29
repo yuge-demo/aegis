@@ -46,7 +46,8 @@ from core.loader import load_config            # noqa: E402
 
 VERSION = "1.1.0-p2d2"
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/architecture/phase3-asset-gate.json"
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["asset"]
 LEGACY_ARTIFACT_RELPATH = ".aegis/assessments/architecture/p3a-scan.json"
 
 STATUS_PASS = "PASS"
@@ -1480,7 +1481,9 @@ def scan_project(config_path):
 def write_artifacts(report, project_root):
     from core.engine.artifact import finalize_artifact
     root = Path(project_root)
-    new = finalize_artifact(root, ARTIFACT_RELPATH, report, checker_id="asset")
+    new = finalize_artifact(root, ARTIFACT_RELPATH, report, checker_id="asset",
+                            scanned_files=(report.get("assets_scanned", 0)
+                                           + report.get("test_files_scanned", 0)))
     # Legacy artifact: keep EXACTLY the five keys baseline-check consumes.
     legacy = {
         "version": VERSION, "checker": "asset",

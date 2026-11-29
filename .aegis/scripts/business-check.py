@@ -62,7 +62,8 @@ from core.business import (  # noqa: E402
 
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
 REGISTRY_RELPATH = ".aegis/governance/registries/business.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/business/business-scan.json"
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["business"]
 
 
 def _relpath(target: Path, project_root: Path) -> str:

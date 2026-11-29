@@ -93,7 +93,8 @@ EXIT_BLOCKED = 4
 DEFAULT_REGISTRY_RELPATH = ".aegis/governance/registries/architecture.yaml"
 DEFAULT_POLICY_RELPATH = "governance/role-policy.yaml"   # relative to AEGIS_DIR
 DEFAULT_SNAPSHOT_RELPATH = ".aegis/assessments/architecture/architecture-snapshot.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/architecture/architecture-scan.json"
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["arch_role"]
 
 SEV_BLOCKING = "blocking"
 SEV_ADVISORY = "advisory"

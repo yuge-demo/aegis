@@ -67,7 +67,8 @@ from core.security import migrations, registry, secrets  # noqa: E402
 VERSION = "1.1.0-wpf"
 CHECKER_ID = "security"
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/security/security-scan.json"
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["security"]
 
 STATUS_COMPLETED = "COMPLETED"
 STATUS_WITH_FINDINGS = "COMPLETED_WITH_FINDINGS"

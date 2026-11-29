@@ -47,7 +47,6 @@ from pathlib import Path
 VERSION = "1.1.0-wpe"
 CHECKER = "debt-check"
 DEFAULT_REGISTRY_RELPATH = ".aegis/governance/registries/debt.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/debt/debt-scan.json"
 
 # ---- Bootstrap: project root comes from the CONFIG FILE, never cwd ----------
 AEGIS_DIR = Path(__file__).resolve().parent.parent
@@ -55,6 +54,8 @@ sys.path.insert(0, str(AEGIS_DIR))
 
 from core.loader import load_config_or_raise  # noqa: E402
 from core.errors import ConfigValidationError  # noqa: E402
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["debt"]
 from core.finding.identity import (  # noqa: E402  (frozen identity — reuse)
     build_logical_key,
     finding_id_from_logical_key,

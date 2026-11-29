@@ -55,7 +55,8 @@ from core.quality import registry as qregistry         # noqa: E402
 
 VERSION = "1.1.0-wpd"
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/quality/quality-scan.json"
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["quality"]
 
 STATUS_COMPLETED = "COMPLETED"
 STATUS_COMPLETED_WITH_FINDINGS = "COMPLETED_WITH_FINDINGS"

@@ -73,7 +73,8 @@ from core.engine.approval import (  # noqa: E402
 VERSION = "1.1.0-wpg"
 CHECKER_ID = "behavior"
 DEFAULT_REGISTRY_RELPATH = ".aegis/governance/registries/exceptions.yaml"
-ARTIFACT_RELPATH = ".aegis/assessments/behavior/exception-scan.json"
+from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+ARTIFACT_RELPATH = ARTIFACT_RELPATHS["behavior"]
 
 # The 8 mandatory lifecycle fields (WP-G exception contract).
 REQUIRED_FIELDS = (
