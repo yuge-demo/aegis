@@ -128,6 +128,13 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
             state, reason = GateState.BLOCKED, "CHECKER_BLOCKED"
         elif exec_status == "UNKNOWN":
             state, reason = GateState.UNKNOWN, "CHECKER_UNKNOWN"
+        elif exec_status == "SKIPPED" and state == GateState.PASS:
+            state, reason = GateState.SKIPPED, "NOT_ADOPTED"
+        elif (exec_status == "COMPLETED_WITH_FINDINGS"
+              and state == GateState.PASS):
+            # Advisory (non-blocking) findings surface as REVIEW, never a
+            # silent PASS — same semantics gate-check uses for health.
+            state, reason = GateState.REVIEW, "ADVISORY_FINDINGS"
         # Fail-closed: a scan checker that scanned zero files cannot PASS.
         if (spec.scan_checker and proc.returncode == 0
                 and counts.get("scanned_files") == 0
