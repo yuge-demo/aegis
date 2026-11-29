@@ -1,33 +1,43 @@
-"""External approval trust root + protected consumption ledger (R1-B TRUST ROOT).
+"""External approval trust root + protected consumption ledger.
 
-The trust root (trusted approver PUBLIC keys) and the anti-replay / revocation
-ledger MUST live OUTSIDE the agent-modifiable project workspace. They are injected
-by a trusted runner — CI Protected Variables/Secrets, an OS-protected key store, an
-external KMS or an independent approval service — via environment configuration:
+F1 (FINAL TRUST BOUNDARY HARDENING): the AUTHORITATIVE trust source is a
+``TrustContext`` injected by a TRUSTED RUNNER — never plain project config and
+never an unattested agent-set environment variable. The runner provides a trust
+bundle (public keys + source identity + trusted run id + ledger reference) plus an
+HMAC attestation keyed by a protected runner secret. The engine verifies the
+attestation AND the source constraints (path outside the project, restrictive file
+permissions, trusted owner uid). A forged inline root, an agent-owned file, an
+in-project path, a swapped ledger reference or a missing/unverifiable attestation
+all fail closed (``ok=False``) so HIGH/CRITICAL stay BLOCKED. The ledger reference
+is taken FROM the attested bundle, so the agent cannot independently point the
+ledger at a store it controls.
 
-    AEGIS_APPROVAL_TRUST_ROOT        inline JSON/YAML trust root (CI secret)
-    AEGIS_APPROVAL_TRUST_ROOT_FILE   path to a protected trust-root file (outside project)
-    AEGIS_APPROVAL_LEDGER            path to a protected consumption/revocation ledger
-    AEGIS_APPROVAL_MAX_VALIDITY_SECONDS   policy: max approval lifetime (default 86400)
-    AEGIS_APPROVAL_CLOCK_SKEW_SECONDS     policy: allowed clock skew (default 60)
+    AEGIS_TRUST_PROVIDER_FILE        protected trust-bundle file (outside project)
+    AEGIS_TRUST_PROVIDER             inline trust bundle (CI protected secret)
+    AEGIS_TRUST_RUNNER_SECRET        protected runner secret (CI protected variable)
+    AEGIS_TRUST_PROVIDER_ATTESTATION hex HMAC-SHA256(secret, canonical(bundle))
+    AEGIS_TRUST_OWNER_UID            trusted owner uid for the bundle file (default 0)
 
-AEGIS Core only VERIFIES signatures against these public keys; it never holds a
-private seed. The project's ``approval-trust.yaml`` may remain as a public-key
-DECLARATION / key-id hint, but it is never the authority: an agent that can edit
-project config cannot grant itself a trusted approver. Missing, corrupt, in-project
-or otherwise unverifiable trust root / ledger => HIGH/CRITICAL stay BLOCKED.
+The boundary rests on the runner protecting its secret / bundle file from the
+agent (CI protected variables, root-owned read-only files). The engine ENFORCES
+verification and fails closed; it never holds an approval private seed.
 
-This is deliberately one general injection interface plus reliable implementations
-(env-injected secret and protected file); it is not a plugin framework for many
-backends. External services that are not yet connected are reported as unavailable
-so the caller fails closed rather than pretending approval is verifiable.
+F2: the consumption / revocation ledger is SQLite-backed so check-and-consume is
+ATOMIC across processes (BEGIN IMMEDIATE + UNIQUE constraints). A plain
+project-workspace JSON file is rejected as a backing store (agent-modifiable).
+
+Legacy ``load_trust_root`` / ``load_ledger`` remain as low-level primitives (used
+by isolated unit tests); ``run_governance`` uses the attested ``load_trust_context``.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
-import tempfile
+import sqlite3
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Tuple
@@ -87,7 +97,7 @@ class TrustRoot:
 
 def load_trust_root(env: Optional[Mapping[str, str]] = None,
                     project_root: Optional[Any] = None) -> TrustRoot:
-    """Load the EXTERNAL trust root. Never reads project config for authority.
+    """Low-level EXTERNAL trust-root primitive (legacy; not the run authority).
 
     ok=False (fail-closed) when absent, corrupt, or pointed inside the project
     workspace (agent-modifiable). provenance records why, for audit/diagnostics.
@@ -115,80 +125,258 @@ def load_trust_root(env: Optional[Mapping[str, str]] = None,
     return TrustRoot({}, "absent", False, ())
 
 
+# --------------------------------------------------------------------------- #
+# F1 — Trusted-runner Trust Provider (attested injection boundary)
+# --------------------------------------------------------------------------- #
+def _canonical_bundle(bundle: Any) -> str:
+    return json.dumps(bundle, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def compute_attestation(bundle: Any, secret: str) -> str:
+    """HMAC-SHA256 over the canonical trust bundle, keyed by the runner secret.
+
+    The trusted runner computes this; the engine recomputes and compares. An agent
+    that cannot read the protected runner secret cannot forge a valid attestation
+    for a bundle it controls.
+    """
+    return hmac.new(secret.encode("utf-8"),
+                    _canonical_bundle(bundle).encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
+@dataclass(frozen=True)
+class TrustContext:
+    keys: Dict[str, str] = field(default_factory=dict)
+    source_identity: str = ""
+    trusted_run_id: str = ""
+    ledger_path: Optional[str] = None
+    provenance: str = "absent"
+    ok: bool = False
+    revoked: Tuple[str, ...] = ()
+    reason: str = "absent"
+
+
+def load_trust_context(env: Optional[Mapping[str, str]] = None,
+                       project_root: Optional[Any] = None) -> TrustContext:
+    """Load the ATTESTED trust context injected by a trusted runner (F1).
+
+    Fail-closed (ok=False) unless ALL hold: a provider source is present; a runner
+    secret + attestation are present and the HMAC matches; source_identity and
+    trusted_run_id are non-empty; for a file source the path is outside the project,
+    the file is not group/world-writable and is owned by the trusted uid. The ledger
+    reference is read from the attested bundle (not a separate agent-set variable).
+    """
+    env = os.environ if env is None else env
+    root = Path(project_root) if project_root is not None else None
+    inline = env.get("AEGIS_TRUST_PROVIDER")
+    file_path = env.get("AEGIS_TRUST_PROVIDER_FILE")
+    secret = env.get("AEGIS_TRUST_RUNNER_SECRET")
+    attestation = env.get("AEGIS_TRUST_PROVIDER_ATTESTATION")
+
+    def fail(reason: str, prov: str = "absent") -> TrustContext:
+        return TrustContext({}, "", "", None, prov, False, (), reason)
+
+    if not inline and not file_path:
+        return fail("absent")
+    if not secret or not attestation:
+        return fail("attestation-missing", "unverified")
+    try:
+        if file_path:
+            p = Path(file_path)
+            if _inside(p, root):
+                return fail("in-project-rejected", "in-project-rejected")
+            if not p.is_file():
+                return fail("absent")
+            st = p.stat()
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return fail("permission-rejected", "permission-rejected")
+            owner = env.get("AEGIS_TRUST_OWNER_UID")
+            try:
+                trusted_uid = int(owner) if owner else 0
+            except (ValueError, TypeError):
+                return fail("owner-rejected", "owner-rejected")
+            if st.st_uid != trusted_uid:
+                return fail("owner-rejected", "owner-rejected")
+            data = load_yaml_file(p)
+        else:
+            data = json.loads(inline or "")
+    except (ValueError, RegistryParseError, OSError, json.JSONDecodeError):
+        return fail("corrupt", "corrupt")
+    if not isinstance(data, dict):
+        return fail("corrupt", "corrupt")
+    expected = compute_attestation(data, secret)
+    if not hmac.compare_digest(expected, str(attestation)):
+        return fail("attestation-invalid", "unverified")
+    source_identity = data.get("source_identity")
+    trusted_run_id = data.get("trusted_run_id")
+    if (not isinstance(source_identity, str) or not source_identity.strip()
+            or not isinstance(trusted_run_id, str) or not trusted_run_id.strip()):
+        return fail("source-unidentified", "unverified")
+    try:
+        keys, revoked = _parse_keys(data)
+    except ValueError:
+        return fail("corrupt", "corrupt")
+    ledger_path = data.get("ledger_path")
+    ledger_path = str(ledger_path) if ledger_path else None
+    return TrustContext(keys, source_identity, trusted_run_id, ledger_path,
+                        "trusted-runner", True, revoked, "ok")
+
+
 class LedgerError(Exception):
-    """Raised when the protected ledger cannot be read or written."""
+    """Raised when the protected ledger cannot be read/written or a credential is replayed."""
 
 
 class ApprovalLedger:
-    """Protected consumption / revocation ledger (anti-replay), outside project.
+    """Protected SQLite consumption / revocation ledger (F2 atomic cross-process).
 
-    Stores consumed approval_ids + nonces (with an audit record) and a revocation
-    list. If the backing protected store is unavailable the ledger reports
-    ``available=False`` so the verifier fails closed — replay/revocation cannot be
-    checked, therefore HIGH/CRITICAL must not proceed. A plain project-workspace
-    JSON file is rejected as a backing store (agent-modifiable).
+    Check-and-consume runs in a single ``BEGIN IMMEDIATE`` transaction with UNIQUE
+    constraints on approval_id and nonce, so concurrent processes racing the same
+    credential have exactly ONE winner. Revocation is checked before consumption.
+    A write failure / corrupt / read-only / in-project store fails closed
+    (``available=False`` or ``LedgerError``). Audit rows are preserved.
     """
 
     def __init__(self, path: Optional[Any], project_root: Optional[Any] = None):
         self.path: Optional[Path] = Path(path) if path else None
         self.available = False
         self.provenance = "absent"
-        self._data: Dict[str, Any] = {"consumed": {}, "revoked": [], "nonces": []}
+        self._data: Dict[str, Any] = {"revoked": []}
+        self._db: Optional[sqlite3.Connection] = None
         if self.path is None:
             return
         root = Path(project_root) if project_root is not None else None
         if _inside(self.path, root):
             self.provenance = "in-project-rejected"
             return
+        parent = self.path.parent
+        if not parent.is_dir() or not os.access(parent, os.W_OK):
+            self.provenance = "unwritable"
+            return
         try:
-            if self.path.exists():
-                with open(self.path, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-                if not isinstance(data, dict):
-                    self.provenance = "corrupt"
-                    return
-                self._data = {
-                    "consumed": data.get("consumed") or {},
-                    "revoked": list(data.get("revoked") or []),
-                    "nonces": list(data.get("nonces") or []),
-                }
-            parent = self.path.parent
-            if not parent.is_dir() or not os.access(parent, os.W_OK):
-                self.provenance = "unwritable"
-                return
+            self._db = sqlite3.connect(str(self.path), timeout=30)
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.executescript(
+                "CREATE TABLE IF NOT EXISTS consumed("
+                "approval_id TEXT PRIMARY KEY, nonce TEXT, action TEXT,"
+                "change_digest TEXT, approver TEXT, consumed_at REAL);"
+                "CREATE TABLE IF NOT EXISTS nonces(nonce TEXT PRIMARY KEY);"
+                "CREATE TABLE IF NOT EXISTS revoked(approval_id TEXT PRIMARY KEY);"
+                "CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "approval_id TEXT, nonce TEXT, action TEXT, change_digest TEXT,"
+                "approver TEXT, consumed_at REAL, event TEXT);")
+            # Probe writeability: a read-only / locked store must fail closed.
+            self._db.execute("BEGIN IMMEDIATE")
+            self._db.execute("ROLLBACK")
+            self._data["revoked"] = [
+                r[0] for r in self._db.execute("SELECT approval_id FROM revoked")]
             self.available = True
-            self.provenance = "protected-file"
-        except (OSError, ValueError, json.JSONDecodeError):
+            self.provenance = "protected-sqlite"
+        except sqlite3.DatabaseError:
             self.provenance = "corrupt"
             self.available = False
+            self._close()
+        except OSError:
+            self.provenance = "unwritable"
+            self.available = False
+            self._close()
+
+    def _close(self) -> None:
+        if self._db is not None:
+            try:
+                self._db.close()
+            except sqlite3.Error:
+                pass
+            self._db = None
+
+    def _rollback(self) -> None:
+        if self._db is not None:
+            try:
+                self._db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
 
     def is_revoked(self, approval_id: str) -> bool:
-        return bool(approval_id) and approval_id in self._data["revoked"]
+        if not approval_id:
+            return False
+        if approval_id in self._data["revoked"]:
+            return True
+        if self._db is not None:
+            try:
+                return self._db.execute(
+                    "SELECT 1 FROM revoked WHERE approval_id=?",
+                    (approval_id,)).fetchone() is not None
+            except sqlite3.DatabaseError:
+                return False
+        return False
 
     def is_consumed(self, approval_id: str, nonce: str) -> bool:
-        return (bool(approval_id) and approval_id in self._data["consumed"]) or \
-               (bool(nonce) and nonce in self._data["nonces"])
+        if self._db is None:
+            return False
+        try:
+            if approval_id and self._db.execute(
+                    "SELECT 1 FROM consumed WHERE approval_id=?",
+                    (approval_id,)).fetchone():
+                return True
+            if nonce and self._db.execute(
+                    "SELECT 1 FROM nonces WHERE nonce=?", (nonce,)).fetchone():
+                return True
+        except sqlite3.DatabaseError:
+            return False
+        return False
+
+    def revoke(self, approval_id: str) -> None:
+        """Record a revocation (takes priority over any later consumption)."""
+        if not self.available or self._db is None or not approval_id:
+            raise LedgerError("protected approval ledger unavailable")
+        try:
+            self._db.execute("INSERT OR IGNORE INTO revoked VALUES(?)", (approval_id,))
+            self._db.execute(
+                "INSERT INTO audit(approval_id,event,consumed_at) VALUES(?,?,?)",
+                (approval_id, "revoke", 0.0))
+            self._db.commit()
+            if approval_id not in self._data["revoked"]:
+                self._data["revoked"].append(approval_id)
+        except sqlite3.DatabaseError as exc:
+            raise LedgerError(f"cannot write ledger: {exc}") from exc
 
     def consume(self, approval_id: str, nonce: str, action: str,
                 change_digest: str, approver: str, now: float) -> None:
-        """Record consumption atomically, preserving the audit trail."""
-        if not self.available or self.path is None:
+        """Atomically check-and-consume; exactly one concurrent caller succeeds.
+
+        Raises LedgerError on replay (duplicate approval_id / nonce), revocation,
+        or any write failure — the caller fails closed. The audit trail is preserved.
+        """
+        if not self.available or self._db is None:
             raise LedgerError("protected approval ledger unavailable")
-        self._data["consumed"][approval_id] = {
-            "nonce": nonce, "action": action, "change_digest": change_digest,
-            "approver": approver, "consumed_at": now,
-        }
-        if nonce and nonce not in self._data["nonces"]:
-            self._data["nonces"].append(nonce)
-        tmp = None
         try:
-            fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".ledger-")
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(self._data, fh, ensure_ascii=False, sort_keys=True)
-            os.replace(tmp, self.path)
-        except OSError as exc:
-            if tmp and os.path.exists(tmp):
-                os.unlink(tmp)
+            self._db.execute("BEGIN IMMEDIATE")
+            if self.is_revoked(approval_id):
+                self._rollback()
+                raise LedgerError("approval revoked")
+            if approval_id and self._db.execute(
+                    "SELECT 1 FROM consumed WHERE approval_id=?",
+                    (approval_id,)).fetchone():
+                self._rollback()
+                raise LedgerError("approval already consumed")
+            if nonce and self._db.execute(
+                    "SELECT 1 FROM nonces WHERE nonce=?", (nonce,)).fetchone():
+                self._rollback()
+                raise LedgerError("nonce already used")
+            self._db.execute(
+                "INSERT INTO consumed VALUES(?,?,?,?,?,?)",
+                (approval_id, nonce, action, change_digest, approver, now))
+            if nonce:
+                self._db.execute("INSERT OR IGNORE INTO nonces VALUES(?)", (nonce,))
+            self._db.execute(
+                "INSERT INTO audit(approval_id,nonce,action,change_digest,approver,"
+                "consumed_at,event) VALUES(?,?,?,?,?,?,?)",
+                (approval_id, nonce, action, change_digest, approver, now, "consume"))
+            self._db.execute("COMMIT")
+        except sqlite3.IntegrityError as exc:
+            self._rollback()
+            raise LedgerError(f"approval already consumed: {exc}") from exc
+        except sqlite3.DatabaseError as exc:
+            self._rollback()
             raise LedgerError(f"cannot write ledger: {exc}") from exc
 
 

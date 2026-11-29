@@ -16,8 +16,8 @@ from ..loader import load_config_or_raise
 from ..errors import ConfigValidationError
 from .approval import (ApprovalRecord, ApprovalRequirement, approval_required,
                        validate_approval, AI_PRINCIPAL)
-from .approval_trust import (load_trust_root, load_ledger, load_approval_policy,
-                             LedgerError)
+from .approval_trust import (load_trust_context, TrustRoot, ApprovalLedger,
+                             load_approval_policy, LedgerError)
 from .evidence import build_evidence, make_trace_id
 from .artifact import new_run_id
 from .registry import CheckerRegistry, default_registry, full_registry
@@ -94,8 +94,11 @@ def run_governance(config_path: Path, mode: str = "full",
     # agent-editable project config. The project approval-trust.yaml is at most a
     # public-key declaration, not the authority. Missing/unverifiable trust root
     # or ledger => HIGH/CRITICAL stay BLOCKED (fail-closed).
-    trust_root = load_trust_root(project_root=project_root)
-    ledger = load_ledger(project_root=project_root)
+    # F1: the trust root + ledger reference come from the ATTESTED runner-injected
+    # TrustContext, never plain project config or an unattested agent env variable.
+    ctx = load_trust_context(project_root=project_root)
+    trust_root = TrustRoot(ctx.keys, ctx.provenance, ctx.ok, ctx.revoked)
+    ledger = ApprovalLedger(ctx.ledger_path, project_root)
     appr = validate_approval(approval, requirement, acting_principal,
                              trust_root=trust_root, ledger=ledger,
                              expected_change_digest=expected_change_digest,

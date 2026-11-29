@@ -19,7 +19,7 @@ from pathlib import Path
 
 from core.engine import approval_crypto
 from core.engine.approval import ApprovalRecord, issue_signed_approval
-from core.engine.approval_trust import ApprovalLedger, TrustRoot
+from core.engine.approval_trust import ApprovalLedger, TrustRoot, compute_attestation
 
 # RFC 8032 vector-1 seed (public test vector, NOT a credential).
 SEED = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
@@ -62,9 +62,27 @@ def trust_root(keys: dict | None = None, revoked=()) -> TrustRoot:
 
 
 def trust_env(keys: dict | None = None, ledger_path=None) -> dict:
+    """Env standing in for a TRUSTED RUNNER injection (F1).
+
+    Emits an attested Trust Provider bundle (keys + source identity + run id +
+    ledger reference) with an HMAC keyed by a protected runner secret, so
+    run_governance's load_trust_context verifies a genuine trusted source. The
+    legacy AEGIS_APPROVAL_TRUST_ROOT key is kept for the low-level primitive test.
+    """
     keys = keys if keys is not None else {KEY_ID: PUB}
-    env = {"AEGIS_APPROVAL_TRUST_ROOT":
-           json.dumps({"trusted_approvers": {k: {"public_key": v} for k, v in keys.items()}})}
+    approvers = {k: {"public_key": v} for k, v in keys.items()}
+    env = {"AEGIS_APPROVAL_TRUST_ROOT": json.dumps({"trusted_approvers": approvers})}
+    bundle = {
+        "trusted_approvers": approvers,
+        "revoked_approval_ids": [],
+        "source_identity": "test-trusted-runner",
+        "trusted_run_id": "run-" + uuid.uuid4().hex,
+        "ledger_path": str(ledger_path) if ledger_path is not None else "",
+    }
+    secret = "***"  # stands in for a CI protected runner secret
+    env["AEGIS_TRUST_PROVIDER"] = json.dumps(bundle)
+    env["AEGIS_TRUST_RUNNER_SECRET"] = secret
+    env["AEGIS_TRUST_PROVIDER_ATTESTATION"] = compute_attestation(bundle, secret)
     if ledger_path is not None:
         env["AEGIS_APPROVAL_LEDGER"] = str(ledger_path)
     return env
