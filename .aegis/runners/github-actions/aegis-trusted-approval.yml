@@ -1,0 +1,135 @@
+# AEGIS WP-05 — Trusted Runner reference workflow (HIGH/CRITICAL approvals).
+#
+# STEP ISOLATION CONTRACT (docs/trusted-runner-manual.md):
+#   job `agent`        — untrusted agent work. NO `environment:`, NO secrets
+#                        expression anywhere in this job. The agent can only
+#                        produce PUBLIC artifacts (changed files / diff).
+#   job `trusted-gate` — protected environment `aegis-trusted` (required
+#                        reviewers + environment-scoped secrets). The runner
+#                        secret lives ONLY here. This job runs deterministic
+#                        runner + engine code, NEVER agent code.
+#
+# What crosses the job boundary: PUBLIC artifacts only (upload/download
+# artifact). The runner secret never enters the agent job, never appears in
+# artifacts, outputs or logs (GitHub masks registered secrets; the CLI also
+# redacts and never accepts secrets in argv).
+#
+# Trigger is `pull_request` (NOT `pull_request_target`): fork PR code runs
+# without any secret access by GitHub's own guarantee.
+#
+# One-time repository setup (manual: GitHub Actions deployment):
+#   1. Settings -> Environments -> New environment `aegis-trusted`;
+#      enable "Required reviewers" (human approval gate).
+#   2. Environment secret  AEGIS_TRUST_RUNNER_SECRET        (openssl rand -hex 32)
+#   3. Environment variable AEGIS_TRUST_APPROVER_PUBLIC_KEYS
+#      JSON: {"<key_id>": {"public_key": "<64-hex Ed25519 PUBLIC key>"}}
+#      PUBLIC keys from your Approval Issuer / IdP — never private seeds, and
+#      never read from a repo file the agent could edit.
+#   4. Least privilege: workflow + jobs request only `contents: read`.
+name: aegis-trusted-approval
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # ------------------------------------------------------------------ #
+  # AGENT job — untrusted. No protected environment, no secrets in scope.
+  # ------------------------------------------------------------------ #
+  agent:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Agent step (untrusted; runner secrets are NOT accessible here)
+        # Replace with your coding agent. This job has no `environment:` and
+        # no secrets expression, so AEGIS_TRUST_RUNNER_SECRET is out of scope.
+        # The agent may write code/artifacts but cannot mint trust.
+        run: |
+          mkdir -p agent-out
+          git diff --name-only "origin/${{ github.base_ref }}...HEAD" \
+            > agent-out/changed-files.txt || true
+          git diff "origin/${{ github.base_ref }}...HEAD" \
+            > agent-out/change.diff || true
+
+      - name: Publish PUBLIC proposal artifacts (no secrets, no trust material)
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-proposal
+          path: agent-out/
+
+  # ------------------------------------------------------------------ #
+  # TRUSTED job — protected environment; runner secret + engine only.
+  # ------------------------------------------------------------------ #
+  trusted-gate:
+    needs: agent
+    runs-on: ubuntu-latest
+    environment: aegis-trusted   # protected: required reviewers + scoped secrets
+    permissions:
+      contents: read
+    env:
+      # runner.temp is OUTSIDE the checked-out project workspace: the engine
+      # rejects in-project trust files (load_trust_context fail-closed).
+      AEGIS_TRUST_DIR: ${{ runner.temp }}/aegis-trust
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download PUBLIC agent artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: agent-proposal
+          path: agent-out/
+
+      - name: Trusted runner — initialize protected ledger (outside project)
+        run: |
+          python3 .aegis/scripts/aegis-trusted-runner.py init-ledger \
+            --path "$AEGIS_TRUST_DIR/ledger.db" \
+            --project-root "$GITHUB_WORKSPACE"
+
+      - name: Trusted runner — generate protected PUBLIC bundle
+        env:
+          # Approver PUBLIC keys come from the PROTECTED environment variable,
+          # not from any agent-editable repo file.
+          AEGIS_TRUST_APPROVER_PUBLIC_KEYS: ${{ vars.AEGIS_TRUST_APPROVER_PUBLIC_KEYS }}
+        run: |
+          python3 .aegis/scripts/aegis-trusted-runner.py gen-bundle \
+            --source-identity "github-actions:${{ github.repository }}" \
+            --run-id "${{ github.run_id }}-${{ github.run_attempt }}" \
+            --ledger "$AEGIS_TRUST_DIR/ledger.db" \
+            --project-root "$GITHUB_WORKSPACE" \
+            --out "$AEGIS_TRUST_DIR/trust-bundle.json"
+
+      - name: Trusted runner — HMAC attestation (secret stays in this job)
+        env:
+          AEGIS_TRUST_RUNNER_SECRET: ${{ secrets.AEGIS_TRUST_RUNNER_SECRET }}
+        run: |
+          python3 .aegis/scripts/aegis-trusted-runner.py attest \
+            --bundle "$AEGIS_TRUST_DIR/trust-bundle.json" \
+            --out "$AEGIS_TRUST_DIR/attestation.txt"
+
+      - name: Gate — deterministic AEGIS engine only (NO agent code in this job)
+        env:
+          # The gate receives the attested PUBLIC bundle + attestation, and the
+          # protected secret DIRECTLY from the environment secret store — never
+          # through an agent-controllable channel. Only the engine runs here.
+          AEGIS_TRUST_PROVIDER_FILE: ${{ runner.temp }}/aegis-trust/trust-bundle.json
+          AEGIS_TRUST_RUNNER_SECRET: ${{ secrets.AEGIS_TRUST_RUNNER_SECRET }}
+        run: |
+          AEGIS_TRUST_PROVIDER_ATTESTATION="$(cat "$AEGIS_TRUST_DIR/attestation.txt")"
+          export AEGIS_TRUST_PROVIDER_ATTESTATION
+          AEGIS_TRUST_OWNER_UID="$(id -u)"   # runner uid owns the protected files
+          export AEGIS_TRUST_OWNER_UID
+          # HIGH/CRITICAL without a valid human approval => exit 4 (BLOCKED).
+          # To consume a human-signed approval issued out-of-band by the
+          # Approval Issuer, add: --approval path/to/approval.json
+          python3 .aegis/scripts/aegis.py run \
+            --config .aegis/aegis-project.yaml \
+            --changed-files agent-out/changed-files.txt \
+            --diff-file agent-out/change.diff \
+            --json
