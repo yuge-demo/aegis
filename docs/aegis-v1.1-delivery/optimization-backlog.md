@@ -1,0 +1,28 @@
+# AEGIS v1.1.0 — Optimization Backlog（MASTER §二.6 / §十）
+
+> 非阻塞优化统一登记于此，**本轮不擅自扩大范围**，不自动启动第二轮。
+> 每项含：问题/证据、影响、建议。安全/数据完整性/Gate 静默放行/Finding 身份/核心行为/严重兼容/关键测试缺失**不在此列**（那些必须本轮立即解决，已解决）。
+
+| ID | 问题 / 证据 | 影响 | 建议（第二轮） | 优先级 |
+|---|---|---|---|---|
+| OB-01 | 重复检测为有界启发式（`core/quality/duplication.py`，标 heuristic） | 近似克隆漏报/误报 | 集成 PMD-CPD / jscpd 成熟克隆检测 | 中 |
+| OB-02 | 复杂度为分支密度代理（`core/quality/complexity.py`） | 与工业圈复杂度不可直比 | 接 radon / lizard | 中 |
+| OB-03 | 业务变更影响为交集 Stub（`core/business/impact.py`） | 间接跨模块影响漏报 | 调用图/依赖图传播 | 高 |
+| OB-04 | 数据删除影响为危险模式识别（`core/security/migrations.py`） | 删除下游消费影响需人工 | 结合所有权图做删除传播 | 高 |
+| OB-05 | 漏洞情报为样例库，无自动更新 | 情报时效性 | 接 OSV/NVD feed，匹配实际依赖 | 中 |
+| OB-06 | RPC/文件/第三方无协议专用 diff 解析器 | 这些 kind 破坏性检测靠 schema/元数据 | gRPC/protobuf/Avro 解析适配 | 中 |
+| OB-07 | 架构漂移对比单一快照，无历史轮转 | 无法回溯多版本漂移轨迹 | 快照链 + 自动轮转 | 低 |
+| OB-08 | 契约迁移策略仅检测+建议，不自动执行 | 迁移需人工 | 迁移脚本生成/干跑 | 中 |
+| OB-09 | 证据包无外部签名/时间戳 | 防篡改仅内容指纹 | 签名/透明日志 | 低 |
+| OB-10 | 文档影响检查/架构知识同步为最小实现 | 文档同步靠 Agent/人审 | 文档-代码映射 checker | 中 |
+| OB-11 | 跨语言 profile 仅 Java/MyBatis/Vue 完善 | Python/Go 等仅通用接口 | 补栈 profile | 中 |
+| OB-12 | Pyright LSP 连字符脚本 import 解析告警（环境性） | 仅 IDE 体验，运行时已验证 | 统一 sys.path bootstrap / 包化脚本 | 低 |
+| OB-13 | 领域注册表 opt-in，未配置项目该域不治理 | 采用引导不足 | 安装时按栈推荐注册表脚手架 | 中 |
+| OB-14 | 质量/影响启发式准确率未校准 | 误报率未知 | 用真实项目样本校准阈值 | 中 |
+
+## 本轮已立即解决（非 Backlog，符合"不能延期"清单）
+- Gate 静默放行风险：scheduler fail-closed（缺工具/崩溃/超时/零扫描→BLOCKED，非 PASS），6 态语义齐全，真实测试。
+- Finding 身份破坏：复用 afid1，未改算法；历史问题迁移/重构不静默消失（debt reintroduction 检测）。
+- 核心行为错误：WP-H 零值短路缺陷（`scanned_files==0` 被当 falsy）已修为显式 `is None` 三级回退。
+- 兼容性：default_registry 核心四冻结契约保持不变（test_engine.py:74 原样通过）；新增 full_registry 不破坏既有。
+- 关键测试缺失：B4 `<foreach>`/复杂 `<trim>` 收尾 + 数量口径 103+19=122 已补（349f880）。

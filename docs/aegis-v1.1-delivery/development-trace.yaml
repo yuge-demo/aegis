@@ -1,0 +1,97 @@
+# AEGIS v1.1.0 Batch Build — consolidated Development Trace (MASTER §十一.13)
+# LOW 任务一行即可；本轮 MEDIUM+，full trace 强制。
+task_id: aegis-v1.1.0-batch-build
+agent: Hermes Senior Engineer / System Architect (qwen4-max)
+risk_tier: MEDIUM            # 通用治理核心建设；可逆、本地、无生产数据/凭据；未触发 HIGH/CRITICAL 硬触发器
+branch: feature/aegis-v1.1-workflow-readiness
+repository: https://github.com/yuge-demo/aegis.git
+code_sha_at_selfcheck: cb3b11667d136228913d86593f92c9b64ecafd6e
+
+applied_rules:
+  - EQ-02 单一职责        # 每域 core 包单一职责，checker 薄壳
+  - EQ-04 抽象正当性      # full_registry 六问见 blueprint §5
+  - EQ-05 单一权威        # Finding/Gate/风险/审批各唯一，域 checker 复用
+  - EQ-06 删除治理        # 本轮无删除；新增为主
+  - EQ-07 复杂度          # 新增文件均 < 阈值；未机械拆分
+  - EQ-08 错误语义        # 6 态 Gate + fail-closed；Tier1/2/3 分类
+  - EQ-09 测试真实        # tempfile + 真实 subprocess，无手工 PASS
+  - EQ-10 数据所有权      # 复用 ARCH-003，未重造
+  - EQ-11 安全            # 密钥 redaction；fail-closed；不触碰凭据
+  - EQ-15/16 债务/例外    # known-gaps + optimization-backlog 登记
+  - ARCH-001/002/003      # 循环/方向/所有权复用，未重复建规则
+  - UER-01..16            # 通用工程原则
+
+design_decisions:
+  - id: DD-1
+    decision: WP-H 先建骨干（registry→scheduler→gate→risk→approval→evidence→trace），域 checker 再挂载
+    rationale: 避免退化为 Shell 包装；明确模块边界/调用关系/输入输出/错误语义
+    adr: ADR-0004
+  - id: DD-2
+    decision: 不改 default_registry（核心四冻结），另建 full_registry（core4+domain7）
+    rationale: 保全 test_engine.py:74 冻结契约，同时让统一入口跑全域
+    adr: ADR-0004
+  - id: DD-3
+    decision: 域 checker 一律 required=False + opt-in 注册表
+    rationale: 未采纳域→SKIPPED(NOT_ADOPTED)，绝不假 PASS/假失败；畸形→BLOCKED
+  - id: DD-4
+    decision: 分类权威唯一，scheduler importlib 加载生产 gate-check.classify_gate
+    rationale: EQ-05；域 checker 不自造 gate 词汇；接入无需 domain-specific 分支
+  - id: DD-5
+    decision: WP-A 用隔离注册表 architecture.yaml + role-policy.yaml 表达角色
+    rationale: 规避修改冻结 Module 模型与 project schema；支持自定义角色
+    adr: ADR-0012
+  - id: DD-6
+    decision: 风险不可自降 / AI 不自批高风险
+    rationale: assess_risk 取最高档；validate_approval 需 8 字段且审批人 HUMAN
+    adr: ADR-0010
+
+changed_files_summary:
+  new_core_packages: [architecture, business, contract, quality, debt, security, install, engine]
+  new_scripts: [arch-role-check, business-check, contract-check, quality-check, debt-check, security-check, exception-check, aegis, aegis-install]
+  modified_engine: [core/engine/registry.py, core/engine/__init__.py, core/engine/run.py, scripts/aegis.py]
+  new_adrs: [ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0012]
+  new_registries: [architecture, business, contract, quality, debt, security, exceptions]
+  frozen_untouched: [core/models.py, core/loader.py, core/validator.py, core/finding/*, scripts/gate-check.py, governance/registry.yaml, ADR-0001..0003, policies/*, afid1]
+
+verification_evidence:
+  canonical:
+    command: python3 -m unittest discover -s tests -t .
+    workdir: /Users/lianyu_1/GHXXB/aegis/.aegis
+    ran: 1267
+    passed: 1261
+    failed: 0
+    errors: 0
+    skipped: 6
+    blocked: 0
+    elapsed_s: 76.062
+    result: OK
+    exit_code: 0
+  per_package_parent_rerun:
+    arch_role: 46
+    business: 48
+    contract: 83
+    quality: 34
+    debt: 60
+    security: 42
+    exception: 50
+    install: 35
+    engine: 28
+    engine_integration: 7
+  environment: {python: 3.10.5, pyyaml: 6.0.1, platform: Darwin-arm64}
+
+exceptions: []              # 本轮无高风险例外申请；未触发暂停授权条件
+
+commits: 12                 # 见 commit-list.md（349f880..cb3b116）+ 交付文档提交
+
+final_status: FIRST_ROUND_COMPLETE_PENDING_INDEPENDENT_ACCEPTANCE
+stop_conditions:
+  stopped_development: true
+  auto_second_round: false
+  auto_merge: false
+  release_created: false
+  main_modified: false
+  git_commits_summarized: true
+  test_evidence_provided: true
+  delivery_list_provided: true
+  gaps_and_risks_disclosed: true
+  submitted_to_chatgpt_independent_acceptance: PENDING_USER_ACTION
