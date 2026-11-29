@@ -222,8 +222,25 @@ def load_trust_context(env: Optional[Mapping[str, str]] = None,
                         "trusted-runner", True, revoked, "ok")
 
 
+# WP-06: distinct, machine-readable ledger failure semantics. Callers can branch on
+# LedgerError.code instead of parsing prose. Messages are unchanged for compatibility.
+LEDGER_UNAVAILABLE = "UNAVAILABLE"          # protected store absent / unwritable / corrupt
+LEDGER_REVOKED = "REVOKED"                  # credential revoked before consumption
+LEDGER_ALREADY_CONSUMED = "ALREADY_CONSUMED"  # approval_id single-use already spent
+LEDGER_NONCE_REUSED = "NONCE_REUSED"        # anti-replay nonce already seen
+LEDGER_WRITE_FAILED = "WRITE_FAILED"        # transaction / integrity / IO failure
+
+
 class LedgerError(Exception):
-    """Raised when the protected ledger cannot be read/written or a credential is replayed."""
+    """Raised when the protected ledger cannot be read/written or a credential is replayed.
+
+    ``code`` is one of the LEDGER_* semantics above (WP-06); defaults to WRITE_FAILED
+    so legacy ``LedgerError(message)`` call sites keep working.
+    """
+
+    def __init__(self, message: str, code: str = LEDGER_WRITE_FAILED):
+        super().__init__(message)
+        self.code = code
 
 
 class ApprovalLedger:
@@ -327,7 +344,7 @@ class ApprovalLedger:
     def revoke(self, approval_id: str) -> None:
         """Record a revocation (takes priority over any later consumption)."""
         if not self.available or self._db is None or not approval_id:
-            raise LedgerError("protected approval ledger unavailable")
+            raise LedgerError("protected approval ledger unavailable", LEDGER_UNAVAILABLE)
         try:
             self._db.execute("INSERT OR IGNORE INTO revoked VALUES(?)", (approval_id,))
             self._db.execute(
@@ -337,7 +354,7 @@ class ApprovalLedger:
             if approval_id not in self._data["revoked"]:
                 self._data["revoked"].append(approval_id)
         except sqlite3.DatabaseError as exc:
-            raise LedgerError(f"cannot write ledger: {exc}") from exc
+            raise LedgerError(f"cannot write ledger: {exc}", LEDGER_WRITE_FAILED) from exc
 
     def consume(self, approval_id: str, nonce: str, action: str,
                 change_digest: str, approver: str, now: float) -> None:
@@ -347,21 +364,21 @@ class ApprovalLedger:
         or any write failure — the caller fails closed. The audit trail is preserved.
         """
         if not self.available or self._db is None:
-            raise LedgerError("protected approval ledger unavailable")
+            raise LedgerError("protected approval ledger unavailable", LEDGER_UNAVAILABLE)
         try:
             self._db.execute("BEGIN IMMEDIATE")
             if self.is_revoked(approval_id):
                 self._rollback()
-                raise LedgerError("approval revoked")
+                raise LedgerError("approval revoked", LEDGER_REVOKED)
             if approval_id and self._db.execute(
                     "SELECT 1 FROM consumed WHERE approval_id=?",
                     (approval_id,)).fetchone():
                 self._rollback()
-                raise LedgerError("approval already consumed")
+                raise LedgerError("approval already consumed", LEDGER_ALREADY_CONSUMED)
             if nonce and self._db.execute(
                     "SELECT 1 FROM nonces WHERE nonce=?", (nonce,)).fetchone():
                 self._rollback()
-                raise LedgerError("nonce already used")
+                raise LedgerError("nonce already used", LEDGER_NONCE_REUSED)
             self._db.execute(
                 "INSERT INTO consumed VALUES(?,?,?,?,?,?)",
                 (approval_id, nonce, action, change_digest, approver, now))
@@ -374,10 +391,12 @@ class ApprovalLedger:
             self._db.execute("COMMIT")
         except sqlite3.IntegrityError as exc:
             self._rollback()
-            raise LedgerError(f"approval already consumed: {exc}") from exc
+            code = (LEDGER_NONCE_REUSED if "nonces" in str(exc)
+                    else LEDGER_ALREADY_CONSUMED)
+            raise LedgerError(f"approval already consumed: {exc}", code) from exc
         except sqlite3.DatabaseError as exc:
             self._rollback()
-            raise LedgerError(f"cannot write ledger: {exc}") from exc
+            raise LedgerError(f"cannot write ledger: {exc}", LEDGER_WRITE_FAILED) from exc
 
 
 def load_ledger(env: Optional[Mapping[str, str]] = None,
