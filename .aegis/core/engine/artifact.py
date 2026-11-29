@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..finding.normalizer import _artifact_digest
 from .artifact_paths import validate_relpath
+from .runtime_paths import quarantine_dir
 
 
 class ArtifactWriteError(OSError):
@@ -156,7 +157,7 @@ def quarantine_artifact(project_root: Path, relpath: Optional[str],
     src = Path(project_root) / relpath
     if not src.is_file():
         return None
-    dest_dir = Path(project_root) / ".aegis" / "state" / "runs" / run_id / "quarantine"
+    dest_dir = quarantine_dir(project_root, run_id)
     dest = dest_dir / Path(relpath).name
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
