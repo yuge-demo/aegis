@@ -14,13 +14,13 @@ from typing import Any, Dict, List, Optional
 from ..loader import load_config_or_raise
 from ..errors import ConfigValidationError
 from .approval import (ApprovalRecord, ApprovalRequirement, approval_required,
-                       validate_approval, AI_PRINCIPAL)
+                       validate_approval, load_trust_store, AI_PRINCIPAL)
 from .evidence import build_evidence, make_trace_id
 from .artifact import new_run_id
 from .registry import CheckerRegistry, default_registry, full_registry
 from .result import GovernanceResult, GateState, aggregate_gate
-from .risk import (assess_risk, identify_change_risk, load_risk_policy,
-                   RiskPolicyError, RiskTier)
+from .risk import (assess_risk, identify_change_risk, resolve_change_evidence,
+                   load_risk_policy, RiskPolicyError, RiskTier)
 from .scheduler import schedule_checkers
 
 
@@ -35,8 +35,7 @@ def run_governance(config_path: Path, mode: str = "full",
                    changed_files: Optional[List[str]] = None,
                    diff_text: str = "",
                    task_id: str = "",
-                   scope: str = "",
-                   auto_risk: bool = True) -> GovernanceResult:
+                   scope: str = "") -> GovernanceResult:
     config = load_config_or_raise(config_path)
     project_root = Path(config.project_root)
     scripts_dir = Path(__file__).resolve().parent.parent.parent / "scripts"
@@ -59,16 +58,17 @@ def run_governance(config_path: Path, mode: str = "full",
     try:
         policy = load_risk_policy()
         manual = list(triggered_hard_triggers or [])
-        uncertain = False
-        if auto_risk:
-            ident = identify_change_risk(changed_files, diff_text, config.modules)
-            # Auto-derived triggers are a floor; manual triggers may add, never
-            # remove. The executing agent cannot lower the resulting tier.
-            triggers = sorted(set(manual) | set(ident["triggers"]))
-            uncertain = ident["uncertain"]
-            issues.extend(f"RISK_EVIDENCE:{e}" for e in ident["evidence"])
-        else:
-            triggers = manual
+        # R1-A: automatic risk identification is mandatory and cannot be disabled
+        # by the caller. Evidence is grounded in the trusted Git state; supplied
+        # changed-files/diff are only a floor unioned with real Git changes, so an
+        # empty/forged claim can never hide a HIGH/CRITICAL change. Unverifiable
+        # scope (no Git baseline) is uncertain -> safer tier.
+        ev = resolve_change_evidence(project_root, changed_files, diff_text)
+        ident = identify_change_risk(ev["files"], ev["diff"], config.modules)
+        triggers = sorted(set(manual) | set(ident["triggers"]))
+        uncertain = ev["uncertain"] or ident["uncertain"]
+        issues.extend(f"RISK_EVIDENCE:{e}" for e in ident["evidence"])
+        issues.append(f"RISK_EVIDENCE_PROVENANCE:{ev['provenance']}")
         risk = assess_risk(proposed_tier, triggers, policy, uncertain=uncertain)
         tier = risk["effective_tier"]
         issues.extend(f"RISK_FORCED:{t}" for t in risk["forced_by"])
@@ -83,7 +83,12 @@ def run_governance(config_path: Path, mode: str = "full",
     requirement = ApprovalRequirement(
         tier=tier, action=f"governance:{mode}", scope=scope,
         project_id=config.project_id, task_id=task_id, bind=True)
-    appr = validate_approval(approval, requirement, acting_principal)
+    # R1-B: HUMAN approval is trusted only via a verified detached signature from
+    # a trust anchor (public keys). A plain JSON record cannot prove identity.
+    trust_store = load_trust_store(
+        project_root / ".aegis" / "governance" / "approval-trust.yaml")
+    appr = validate_approval(approval, requirement, acting_principal,
+                             trust_store=trust_store)
     if requirement.required and not appr["satisfied"]:
         issues.extend(appr["issues"])
 

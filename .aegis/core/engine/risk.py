@@ -20,6 +20,7 @@ R1 hardening (FINAL ACCEPTANCE FIX):
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -263,3 +264,56 @@ def identify_change_risk(changed_files: Optional[Iterable[str]] = None,
     if uncertain:
         evidence.append("no change evidence supplied; scope UNKNOWN → safer tier")
     return {"triggers": triggers, "uncertain": uncertain, "evidence": evidence}
+
+
+def resolve_change_evidence(project_root: Any,
+                            supplied_files: Optional[Iterable[str]] = None,
+                            supplied_diff: str = "") -> Dict[str, Any]:
+    """Ground change evidence in the trusted Git state (R1-A).
+
+    Externally supplied changed-files/diff are a FLOOR that is unioned with the
+    real Git working-tree / staged / untracked change set. A caller can therefore
+    never SHRINK the scope: an empty forged changed-files file cannot hide a real
+    HIGH/CRITICAL change that Git actually shows. When no trusted Git baseline
+    exists the scope is unverifiable, so the result is ``uncertain`` (assess_risk
+    raises it to the safer tier) — never a trustworthy LOW from caller claims alone.
+
+    Returns {files, diff, uncertain, provenance}.
+    """
+    root = Path(project_root)
+    supplied = ([str(f).replace("\\", "/") for f in supplied_files]
+                if supplied_files is not None else None)
+
+    def git(*args: str):
+        try:
+            p = subprocess.run(["git", "-C", str(root), *args],
+                               capture_output=True, text=True, timeout=30)
+            return p.returncode, p.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return 1, ""
+
+    rc, _ = git("rev-parse", "--is-inside-work-tree")
+    if rc != 0:
+        # No trusted baseline: caller claims cannot be verified -> uncertain.
+        return {"files": supplied or [], "diff": supplied_diff or "",
+                "uncertain": True, "provenance": "no-trusted-baseline"}
+
+    trusted: set = set()
+    rc2, out = git("status", "--porcelain")
+    if rc2 == 0:
+        for line in out.splitlines():
+            if len(line) > 3:
+                path = line[3:].strip()
+                if " -> " in path:  # rename: take the destination
+                    path = path.split(" -> ")[-1]
+                trusted.add(path.strip('"').replace("\\", "/"))
+    rc3, diff_head = git("diff", "HEAD")
+    if rc3 != 0:  # no HEAD yet (fresh repo): fall back to working + staged diffs
+        _, d1 = git("diff")
+        _, d2 = git("diff", "--cached")
+        diff_head = d1 + "\n" + d2
+
+    eff_files = sorted(set(supplied or []) | trusted)
+    eff_diff = (supplied_diff or "") + "\n" + diff_head
+    return {"files": eff_files, "diff": eff_diff,
+            "uncertain": False, "provenance": "git+supplied"}

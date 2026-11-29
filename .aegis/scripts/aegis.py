@@ -90,8 +90,7 @@ def cmd_run(args) -> int:
             changed_files=changed_files,
             diff_text=diff_text,
             task_id=getattr(args, "task_id", "") or "",
-            scope=getattr(args, "scope", "") or "",
-            auto_risk=not getattr(args, "no_auto_risk", False))
+            scope=getattr(args, "scope", "") or "")
     except ConfigValidationError as exc:
         print(f"AEGIS_CONFIG_ERROR: {exc}", file=sys.stderr)
         return 1
@@ -159,7 +158,6 @@ def main(argv=None) -> int:
     run.add_argument("--scope", default="", help="operation scope the approval is bound to")
     run.add_argument("--changed-files", default=None, help="file of changed paths (auto risk)")
     run.add_argument("--diff-file", default=None, help="file with unified diff (auto risk)")
-    run.add_argument("--no-auto-risk", action="store_true", help="disable automatic risk identification")
     run.set_defaults(func=cmd_run)
 
     gate = sub.add_parser("gate", help="aggregate gate state")

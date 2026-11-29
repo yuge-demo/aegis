@@ -7,6 +7,7 @@ lower risk; HIGH/CRITICAL need a valid HUMAN approval bound to project/task/tier
 scope and unexpired; AI self-approval and forged/stale/mismatched records are
 rejected. Legacy assess_risk/validate_approval contracts stay intact.
 """
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,17 +18,25 @@ AEGIS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(AEGIS))
 
 from core.engine import risk as risk_mod  # noqa: E402
+from core.engine import approval_crypto  # noqa: E402
 from core.engine.risk import (  # noqa: E402
     RiskTier, RiskPolicyError, assess_risk, load_risk_policy,
     identify_change_risk, validate_policy,
 )
 from core.engine.approval import (  # noqa: E402
     ApprovalRecord, ApprovalRequirement, validate_approval,
-    AI_PRINCIPAL, HUMAN_PRINCIPAL,
+    issue_signed_approval, AI_PRINCIPAL, HUMAN_PRINCIPAL,
 )
 from core.engine.registry import CheckerRegistry  # noqa: E402
 from core.engine.run import run_governance  # noqa: E402
 from core.engine.result import GateState  # noqa: E402
+
+# R1-B: a test approval-endpoint keypair. The engine trusts only the PUBLIC key;
+# the private seed stands in for the trusted human approval endpoint.
+TEST_SEED = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+TEST_KEY_ID = "test-human-key"
+TEST_PUB = approval_crypto.publickey(bytes.fromhex(TEST_SEED)).hex()
+TEST_TRUST = {TEST_KEY_ID: TEST_PUB}
 
 CONFIG = """schema_version: 1
 project:
@@ -78,6 +87,13 @@ def _bind_req(**kw):
                 project_id="r1proj", task_id="T1", bind=True)
     base.update(kw)
     return ApprovalRequirement(**base)
+
+
+def _signed_rec(action="governance:full", **kw):
+    """A complete, validly-signed HUMAN credential (trusted-endpoint issued)."""
+    kw.setdefault("expires_at", "2030-01-01T00:00:00Z")
+    rec = _rec(**kw)
+    return issue_signed_approval(rec, action, TEST_SEED, TEST_KEY_ID)
 
 
 class TestRiskGradingR1(unittest.TestCase):
@@ -173,7 +189,8 @@ class TestIdentifyChangeRisk(unittest.TestCase):
 
 class TestApprovalBinding(unittest.TestCase):
     def test_valid_bound_human_approval(self):
-        self.assertTrue(validate_approval(_rec(), _bind_req())["satisfied"])
+        self.assertTrue(validate_approval(
+            _signed_rec(), _bind_req(), trust_store=TEST_TRUST)["satisfied"])
 
     def test_ai_approver_rejected(self):
         r = validate_approval(_rec(approver_principal=AI_PRINCIPAL), _bind_req())
@@ -230,6 +247,20 @@ class TestRunGovernanceR1(unittest.TestCase):
         self.cfg = self.tmp / ".aegis" / "aegis-project.yaml"
         self.cfg.write_text(CONFIG, encoding="utf-8")
         self.empty = CheckerRegistry([])
+        # R1-A: a real Git baseline so change scope is verifiable (a clean tree
+        # plus supplied evidence is trusted; no baseline would force UNKNOWN/HIGH).
+        def git(*a):
+            subprocess.run(["git", "-C", str(self.tmp), *a],
+                           capture_output=True, text=True)
+        git("init", "-q")
+        git("add", ".aegis/aegis-project.yaml")
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+        # R1-B: trust anchor (public key only) the engine verifies approvals against.
+        gov = self.tmp / ".aegis" / "governance"
+        gov.mkdir(parents=True, exist_ok=True)
+        (gov / "approval-trust.yaml").write_text(
+            f"trusted_approvers:\n  {TEST_KEY_ID}:\n    public_key: {TEST_PUB}\n",
+            encoding="utf-8")
 
     def _run(self, **kw):
         return run_governance(self.cfg, registry=self.empty, **kw)
@@ -249,7 +280,7 @@ class TestRunGovernanceR1(unittest.TestCase):
     def test_high_with_bound_approval_satisfied(self):
         r = self._run(changed_files=["alpha/src/main/java/com/demo/SecurityConfig.java"],
                       diff_text="auth", task_id="T1", scope="module:x",
-                      approval=_rec(scope="module:x", risk="HIGH"))
+                      approval=_signed_rec(scope="module:x", risk="HIGH", task_id="T1"))
         self.assertEqual(r.risk_tier, "HIGH")
         self.assertTrue(r.approval_satisfied)
 
