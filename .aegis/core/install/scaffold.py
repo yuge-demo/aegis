@@ -55,6 +55,46 @@ exec sh "$ROOT/.aegis/hooks/pre-commit"
 """
 
 
+# WP-04: idempotent, non-clobbering .aegis/.gitignore merge. Only the marked managed
+# block is owned by AEGIS; user entries outside it are always preserved. Mirrors
+# core.engine.runtime_paths.GITIGNORE_RUNTIME_ENTRIES (kept local so install/doctor
+# stays dependency-free). assessments/ stays tracked (authoritative baseline home).
+_GITIGNORE_REL = ".aegis/.gitignore"
+_GITIGNORE_ENTRIES = ("state/", "evidence/")
+_GITIGNORE_BEGIN = "# >>> AEGIS runtime (managed) >>>"
+_GITIGNORE_END = "# <<< AEGIS runtime (managed) <<<"
+_GITIGNORE_BLOCK_RE = re.compile(
+    re.escape(_GITIGNORE_BEGIN) + r".*?" + re.escape(_GITIGNORE_END) + r"\n?",
+    re.DOTALL)
+
+
+def _gitignore_block() -> str:
+    return "\n".join((_GITIGNORE_BEGIN, *_GITIGNORE_ENTRIES, _GITIGNORE_END)) + "\n"
+
+
+def _merge_gitignore(actions: List[Dict[str, Any]], root: Path) -> None:
+    """Create or merge the managed runtime-ignore block; never remove user lines."""
+    dest = root / _GITIGNORE_REL
+    block = _gitignore_block()
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(block, encoding="utf-8")
+        actions.append({"path": _GITIGNORE_REL, "action": "CREATED"})
+        return
+    text = dest.read_text(encoding="utf-8")
+    if _GITIGNORE_BEGIN in text and _GITIGNORE_END in text:
+        new = _GITIGNORE_BLOCK_RE.sub(block, text, count=1)
+        if new == text:
+            actions.append({"path": _GITIGNORE_REL, "action": "UNCHANGED"})
+            return
+        dest.write_text(new, encoding="utf-8")
+        actions.append({"path": _GITIGNORE_REL, "action": "UPDATED"})
+        return
+    sep = "" if (not text or text.endswith("\n")) else "\n"
+    dest.write_text(text + sep + block, encoding="utf-8")
+    actions.append({"path": _GITIGNORE_REL, "action": "UPDATED"})
+
+
 class InitError(Exception):
     """Controlled init failure (bad target, bad project id, missing template)."""
 
@@ -172,6 +212,9 @@ def init_project(target: Any, *, project_id: Optional[str] = None,
         else:
             _copy_if_absent(actions, root, ".git/hooks/pre-commit",
                             _GIT_HOOK_WRAPPER, True)
+
+    # 6. Runtime .gitignore — idempotent safe merge (never clobbers user entries).
+    _merge_gitignore(actions, root)
 
     created = sum(1 for a in actions if a["action"] == "CREATED")
     skipped = sum(1 for a in actions if a["action"].startswith("SKIPPED"))

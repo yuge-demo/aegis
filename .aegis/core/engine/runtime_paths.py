@@ -44,6 +44,12 @@ RUNS_ROOT = ".aegis/state/runs"
 CI_STATE_ROOT = ".aegis/state/ci"
 LOCK_RELPATH = ".aegis/state/aegis-version.lock"
 BACKUPS_ROOT = ".aegis/state/backups"
+EVIDENCE_ROOT = ".aegis/evidence"
+
+# Pure-runtime directories safe to gitignore, relative to .aegis/ (the .gitignore
+# lives inside .aegis/). assessments/ is the authoritative baseline/exceptions home
+# and stays tracked; only generated state/evidence exhaust is ignored (WP-04).
+GITIGNORE_RUNTIME_ENTRIES = ("state/", "evidence/")
 
 
 def _norm(path: Union[str, Path]) -> str:
