@@ -45,6 +45,10 @@ from core.engine.risk import resolve_change_evidence  # noqa: E402
 from core.engine.run import run_governance  # noqa: E402
 from core.engine.scheduler import run_checker  # noqa: E402
 
+sys.path.insert(0, str(HERE))
+import trust_fixtures as tf  # noqa: E402
+from core.engine.approval_trust import ApprovalLedger  # noqa: E402
+
 SCRIPTS = AEGIS / "scripts"
 REL = ".aegis/assessments/fake/fake-scan.json"
 
@@ -153,7 +157,12 @@ class TestTrustedHumanApproval(unittest.TestCase):
         self.assertIn("APPROVAL_SIGNATURE_MISSING", r["issues"])
 
     def test_valid_signed_credential_passes(self):
-        r = validate_approval(_signed(), _req(), trust_store=TRUST)
+        # R1-B TRUST ROOT: a fully-bound credential (real change digest, unique
+        # approval_id/nonce, valid UTC window) verified against an EXTERNAL trust
+        # root + protected ledger passes; project config alone cannot grant it.
+        rec = tf.signed_valid(key_id=KEY_ID, project_id="secproj")
+        r = validate_approval(rec, _req(), trust_root=tf.trust_root({KEY_ID: PUB}),
+                              ledger=tf.fresh_ledger())
         self.assertTrue(r["satisfied"], r["issues"])
 
     def test_invalid_approved_at_timestamp_fails(self):

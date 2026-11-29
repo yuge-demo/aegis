@@ -19,12 +19,13 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .risk import RiskTier
 from ..finding.identity import canonical_json
 from ..loader import RegistryParseError, load_yaml_file
 from . import approval_crypto
+from .approval_trust import TrustRoot, ApprovalLedger, ApprovalPolicy
 
 AI_PRINCIPAL = "AI"
 HUMAN_PRINCIPAL = "HUMAN"
@@ -69,6 +70,11 @@ class ApprovalRecord:
     # holds no private key and therefore cannot forge a HUMAN approval.
     signature: str = ""
     signer_key_id: str = ""
+    # R1-B TRUST ROOT: bind the credential to the real change set and give it a
+    # unique, single-use identity so it cannot be replayed across changes/ops.
+    change_digest: str = ""
+    approval_id: str = ""
+    nonce: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -78,6 +84,8 @@ class ApprovalRecord:
             "approver_principal": self.approver_principal, "approved_at": self.approved_at,
             "project_id": self.project_id, "task_id": self.task_id, "expires_at": self.expires_at,
             "signature": self.signature, "signer_key_id": self.signer_key_id,
+            "change_digest": self.change_digest, "approval_id": self.approval_id,
+            "nonce": self.nonce,
         }
 
     @classmethod
@@ -103,13 +111,36 @@ def _parse_ts(value: Any) -> Optional[float]:
         return None
 
 
+def _parse_ts_aware(value: Any) -> Tuple[Optional[float], Optional[str]]:
+    """Strict ISO-8601 parse requiring an explicit timezone (R1-B-03).
+
+    Returns (timestamp, error). A naive timestamp is rejected (``naive``) rather
+    than silently assumed UTC — time anomalies must never degrade to a default.
+    """
+    if not value or not isinstance(value, str):
+        return None, "missing"
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None, "invalid"
+    if dt.tzinfo is None:
+        return None, "naive"
+    return dt.timestamp(), None
+
+
+def _is_wildcard(scope: str) -> bool:
+    s = (scope or "").strip().lower()
+    return "*" in s or s in {"all", "any"}
+
+
 # R1-B: the exact binding a trusted approval endpoint signs. It covers the
-# project, task, action, scope, risk, the human approver identity and the
-# validity window — so a credential cannot be replayed onto a different action.
+# project, task, action, scope, risk, the real change digest, the human approver
+# identity, the validity window and a unique single-use approval_id/nonce — so a
+# credential cannot be replayed onto a different action, change or operation.
 APPROVAL_SIGNING_FIELDS = (
     "applicant", "owner", "scope", "reason", "risk", "compensation",
     "approver", "review_condition", "approver_principal", "approved_at",
-    "project_id", "task_id", "expires_at",
+    "project_id", "task_id", "expires_at", "change_digest", "approval_id", "nonce",
 )
 
 
@@ -122,10 +153,16 @@ def approval_signing_payload(record: ApprovalRecord, action: str) -> bytes:
 
 def issue_signed_approval(record: ApprovalRecord, action: str,
                           seed_hex: str, key_id: str) -> ApprovalRecord:
-    """Approval-endpoint helper: attach a detached Ed25519 signature.
+    """APPROVAL ISSUER capability (R1-B-05) — NOT a governance-execution tool.
 
-    Only a holder of the private ``seed_hex`` can produce a valid signature; the
-    governance engine never possesses it (it holds only the public trust anchor).
+    This belongs to the independent Approval Issuer: the trusted endpoint that
+    authenticates the natural person, shows them the real change, collects their
+    approval and signs with the private ``seed_hex``. The AEGIS Verifier (and the
+    executing AI agent) only ever holds PUBLIC keys and must never call this to
+    mint a trusted identity — without the private seed no valid signature can be
+    produced. Ed25519 proves the signature came from the seed holder; it does NOT
+    by itself prove a real natural person — that authentication is the Issuer's
+    responsibility, external to AEGIS.
     """
     sig = approval_crypto.sign_hex(approval_signing_payload(record, action), seed_hex)
     return replace(record, signature=sig, signer_key_id=key_id)
@@ -161,16 +198,28 @@ def validate_approval(record: Optional[ApprovalRecord],
                       requirement: ApprovalRequirement,
                       acting_principal: str = AI_PRINCIPAL,
                       now: Optional[float] = None,
-                      trust_store: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+                      trust_store: Optional[Dict[str, str]] = None,
+                      trust_root: Optional[TrustRoot] = None,
+                      ledger: Optional[ApprovalLedger] = None,
+                      expected_change_digest: str = "",
+                      policy: Optional[ApprovalPolicy] = None) -> Dict[str, Any]:
     """Validate an approval against a requirement. Fail-closed.
 
-    Returns {satisfied, issues}. A missing record, missing fields, an AI
-    approver for a high-risk action, or an AI self-approval all fail. When
-    ``requirement.bind`` is set, the record must also match the project, task,
-    risk tier and scope, carry valid approved_at/expires_at timestamps, be
-    unexpired, AND carry a detached Ed25519 signature that verifies against a
-    trusted public key (``trust_store``). A plain field declaration — even
-    ``approver_principal=HUMAN`` — is never sufficient proof of human approval.
+    Returns {satisfied, issues}. A missing record, missing fields, an AI approver
+    for a high-risk action, or an AI self-approval all fail.
+
+    Legacy ``bind=False`` callers keep the original field/principal semantics.
+
+    When ``requirement.bind`` is set (the unified run/CLI/Hook/CI path) the record
+    must ALSO: match project/task/risk/scope; bind the real ``change_digest``;
+    carry a unique single-use ``approval_id``/``nonce``; have an explicit,
+    timezone-aware, non-future ``approved_at`` and an ``expires_at`` that is after
+    approval, within the policy max lifetime and unexpired; not be revoked or
+    already consumed; AND carry a detached Ed25519 signature verifying against an
+    EXTERNAL trusted public key (``trust_root``). The external trust root and the
+    protected consumption ``ledger`` are mandatory — if either is unavailable the
+    approval cannot be verified and HIGH/CRITICAL stay BLOCKED. A plain field
+    declaration (even ``approver_principal=HUMAN``) is never proof of human approval.
     """
     issues = []
     if not requirement.required:
@@ -189,10 +238,26 @@ def validate_approval(record: Optional[ApprovalRecord],
 
     if requirement.bind:
         ts = now if now is not None else time.time()
-        if not record.approved_at:
-            issues.append("APPROVAL_FIELD_MISSING:approved_at")
-        elif _parse_ts(record.approved_at) is None:
-            issues.append("APPROVAL_TIMESTAMP_INVALID:approved_at")
+        pol = policy or ApprovalPolicy()
+        # R1-B-01: the trust root must come from an EXTERNAL trusted source. A
+        # bare in-memory trust_store is accepted only as a test/legacy convenience;
+        # run.py injects the external root. Missing/corrupt root => BLOCKED.
+        root = trust_root
+        if root is None and trust_store is not None:
+            root = TrustRoot(dict(trust_store), "provided-store", bool(trust_store), ())
+        if root is None or not root.ok or not root.keys:
+            issues.append("APPROVAL_TRUST_ROOT_UNAVAILABLE")
+        # R1-B-04: a protected ledger is required to verify replay/revocation.
+        if ledger is None or not ledger.available:
+            issues.append("APPROVAL_LEDGER_UNAVAILABLE")
+        # R1-B-02: mandatory non-empty binding identity for HIGH/CRITICAL.
+        for f in ("task_id", "scope", "change_digest", "approval_id", "nonce"):
+            if not getattr(record, f):
+                issues.append(f"APPROVAL_FIELD_MISSING:{f}")
+        if not requirement.action:
+            issues.append("APPROVAL_ACTION_UNSPECIFIED")
+        if _is_wildcard(record.scope) or _is_wildcard(requirement.scope):
+            issues.append("APPROVAL_SCOPE_WILDCARD_FORBIDDEN")
         if str(record.risk).upper() != requirement.tier:
             issues.append("APPROVAL_RISK_MISMATCH")
         if requirement.scope and record.scope != requirement.scope:
@@ -201,21 +266,50 @@ def validate_approval(record: Optional[ApprovalRecord],
             issues.append("APPROVAL_PROJECT_MISMATCH")
         if requirement.task_id and record.task_id != requirement.task_id:
             issues.append("APPROVAL_TASK_MISMATCH")
-        # R1-B: an explicit, valid, unexpired validity window is mandatory.
-        if not record.expires_at:
+        # R1-B-02: the approval authorizes exactly the reviewed change set; if the
+        # real change differs, the digest no longer matches => re-approve.
+        if (expected_change_digest and record.change_digest
+                and record.change_digest != expected_change_digest):
+            issues.append("APPROVAL_CHANGE_MISMATCH")
+        # R1-B-03: strict, timezone-aware, bounded validity window.
+        appr_ts, appr_err = _parse_ts_aware(record.approved_at)
+        if appr_err == "missing":
+            issues.append("APPROVAL_FIELD_MISSING:approved_at")
+        elif appr_err == "naive":
+            issues.append("APPROVAL_TIMEZONE_MISSING:approved_at")
+        elif appr_err == "invalid":
+            issues.append("APPROVAL_TIMESTAMP_INVALID:approved_at")
+        elif appr_ts is not None and appr_ts > ts + pol.clock_skew_seconds:
+            issues.append("APPROVAL_APPROVED_AT_FUTURE")
+        exp_ts, exp_err = _parse_ts_aware(record.expires_at)
+        if exp_err == "missing":
             issues.append("APPROVAL_FIELD_MISSING:expires_at")
-        else:
-            exp = _parse_ts(record.expires_at)
-            if exp is None:
-                issues.append("APPROVAL_TIMESTAMP_INVALID:expires_at")
-            elif exp < ts:
+        elif exp_err == "naive":
+            issues.append("APPROVAL_TIMEZONE_MISSING:expires_at")
+        elif exp_err == "invalid":
+            issues.append("APPROVAL_TIMESTAMP_INVALID:expires_at")
+        elif exp_ts is not None:
+            if appr_ts is not None and exp_ts <= appr_ts:
+                issues.append("APPROVAL_EXPIRY_BEFORE_APPROVAL")
+            if appr_ts is not None and exp_ts - appr_ts > pol.max_validity_seconds:
+                issues.append("APPROVAL_VALIDITY_TOO_LONG")
+            if exp_ts < ts:
                 issues.append("APPROVAL_EXPIRED")
+        # R1-B-04: revocation + single-use consumption (external protected ledger).
+        revoked = set(root.revoked) if root is not None else set()
+        if record.approval_id and record.approval_id in revoked:
+            issues.append("APPROVAL_REVOKED")
+        if ledger is not None and ledger.available:
+            if ledger.is_revoked(record.approval_id):
+                issues.append("APPROVAL_REVOKED")
+            if ledger.is_consumed(record.approval_id, record.nonce):
+                issues.append("APPROVAL_ALREADY_CONSUMED")
         # R1-B: a verifiable human credential is mandatory. No trusted signature
         # => no execution, regardless of how complete the JSON fields look.
         if not record.signature or not record.signer_key_id:
             issues.append("APPROVAL_SIGNATURE_MISSING")
         else:
-            pub = (trust_store or {}).get(record.signer_key_id)
+            pub = (root.keys if root is not None and root.ok else {}).get(record.signer_key_id)
             if not pub:
                 issues.append("APPROVAL_UNTRUSTED_SIGNER")
             elif not approval_crypto.verify_hex(

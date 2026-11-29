@@ -8,19 +8,22 @@ evidence + trace. This is the real execution path behind `aegis run`.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..loader import load_config_or_raise
 from ..errors import ConfigValidationError
 from .approval import (ApprovalRecord, ApprovalRequirement, approval_required,
-                       validate_approval, load_trust_store, AI_PRINCIPAL)
+                       validate_approval, AI_PRINCIPAL)
+from .approval_trust import (load_trust_root, load_ledger, load_approval_policy,
+                             LedgerError)
 from .evidence import build_evidence, make_trace_id
 from .artifact import new_run_id
 from .registry import CheckerRegistry, default_registry, full_registry
 from .result import GovernanceResult, GateState, aggregate_gate
 from .risk import (assess_risk, identify_change_risk, resolve_change_evidence,
-                   load_risk_policy, RiskPolicyError, RiskTier)
+                   change_evidence_digest, load_risk_policy, RiskPolicyError, RiskTier)
 from .scheduler import schedule_checkers
 
 
@@ -55,6 +58,7 @@ def run_governance(config_path: Path, mode: str = "full",
 
     issues: List[str] = []
     policy_blocked = False
+    expected_change_digest = ""
     try:
         policy = load_risk_policy()
         manual = list(triggered_hard_triggers or [])
@@ -64,6 +68,7 @@ def run_governance(config_path: Path, mode: str = "full",
         # empty/forged claim can never hide a HIGH/CRITICAL change. Unverifiable
         # scope (no Git baseline) is uncertain -> safer tier.
         ev = resolve_change_evidence(project_root, changed_files, diff_text)
+        expected_change_digest = change_evidence_digest(ev)
         ident = identify_change_risk(ev["files"], ev["diff"], config.modules)
         triggers = sorted(set(manual) | set(ident["triggers"]))
         uncertain = ev["uncertain"] or ident["uncertain"]
@@ -83,12 +88,27 @@ def run_governance(config_path: Path, mode: str = "full",
     requirement = ApprovalRequirement(
         tier=tier, action=f"governance:{mode}", scope=scope,
         project_id=config.project_id, task_id=task_id, bind=True)
-    # R1-B: HUMAN approval is trusted only via a verified detached signature from
-    # a trust anchor (public keys). A plain JSON record cannot prove identity.
-    trust_store = load_trust_store(
-        project_root / ".aegis" / "governance" / "approval-trust.yaml")
+    # R1-B TRUST ROOT: the trusted approver public keys and the anti-replay /
+    # revocation ledger come from EXTERNAL protected sources (CI secrets / OS
+    # key store / approval service) injected via environment — NEVER from the
+    # agent-editable project config. The project approval-trust.yaml is at most a
+    # public-key declaration, not the authority. Missing/unverifiable trust root
+    # or ledger => HIGH/CRITICAL stay BLOCKED (fail-closed).
+    trust_root = load_trust_root(project_root=project_root)
+    ledger = load_ledger(project_root=project_root)
     appr = validate_approval(approval, requirement, acting_principal,
-                             trust_store=trust_store)
+                             trust_root=trust_root, ledger=ledger,
+                             expected_change_digest=expected_change_digest,
+                             policy=load_approval_policy())
+    # R1-B-04: a satisfied high-risk approval is single-use — record consumption
+    # in the protected ledger so it cannot be replayed. A write failure fails closed.
+    if requirement.required and appr["satisfied"] and ledger.available and approval:
+        try:
+            ledger.consume(approval.approval_id, approval.nonce, requirement.action,
+                           expected_change_digest, approval.approver, time.time())
+        except LedgerError:
+            appr["satisfied"] = False
+            appr["issues"].append("APPROVAL_LEDGER_WRITE_FAILED")
     if requirement.required and not appr["satisfied"]:
         issues.extend(appr["issues"])
 

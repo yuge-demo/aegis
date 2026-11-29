@@ -7,6 +7,8 @@ lower risk; HIGH/CRITICAL need a valid HUMAN approval bound to project/task/tier
 scope and unexpired; AI self-approval and forged/stale/mismatched records are
 rejected. Legacy assess_risk/validate_approval contracts stay intact.
 """
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,11 @@ from core.engine.approval import (  # noqa: E402
 from core.engine.registry import CheckerRegistry  # noqa: E402
 from core.engine.run import run_governance  # noqa: E402
 from core.engine.result import GateState  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trust_fixtures as tf  # noqa: E402
+from core.engine.approval_trust import ApprovalLedger  # noqa: E402
+from core.engine.risk import resolve_change_evidence, change_evidence_digest  # noqa: E402
 
 # R1-B: a test approval-endpoint keypair. The engine trusts only the PUBLIC key;
 # the private seed stands in for the trusted human approval endpoint.
@@ -189,8 +196,10 @@ class TestIdentifyChangeRisk(unittest.TestCase):
 
 class TestApprovalBinding(unittest.TestCase):
     def test_valid_bound_human_approval(self):
-        self.assertTrue(validate_approval(
-            _signed_rec(), _bind_req(), trust_store=TEST_TRUST)["satisfied"])
+        # R1-B TRUST ROOT: external trust root + protected ledger + full binding.
+        r = validate_approval(tf.signed_valid(project_id="r1proj"), _bind_req(),
+                              trust_root=tf.trust_root(), ledger=tf.fresh_ledger())
+        self.assertTrue(r["satisfied"], r["issues"])
 
     def test_ai_approver_rejected(self):
         r = validate_approval(_rec(approver_principal=AI_PRINCIPAL), _bind_req())
@@ -261,6 +270,16 @@ class TestRunGovernanceR1(unittest.TestCase):
         (gov / "approval-trust.yaml").write_text(
             f"trusted_approvers:\n  {TEST_KEY_ID}:\n    public_key: {TEST_PUB}\n",
             encoding="utf-8")
+        # R1-B TRUST ROOT: the project file above is only a declaration; the
+        # AUTHORITATIVE trust root + anti-replay ledger are injected EXTERNALLY
+        # (outside the project workspace), exactly as CI/protected storage would.
+        self.ext = Path(tempfile.mkdtemp(prefix="hermes-trust-ext-"))
+        self.ledger_path = self.ext / "ledger.json"
+        self._env = mock.patch.dict(
+            os.environ, tf.trust_env({TEST_KEY_ID: TEST_PUB}, self.ledger_path))
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self.addCleanup(shutil.rmtree, self.ext, ignore_errors=True)
 
     def _run(self, **kw):
         return run_governance(self.cfg, registry=self.empty, **kw)
@@ -278,11 +297,16 @@ class TestRunGovernanceR1(unittest.TestCase):
         self.assertFalse(r.approval_satisfied)
 
     def test_high_with_bound_approval_satisfied(self):
-        r = self._run(changed_files=["alpha/src/main/java/com/demo/SecurityConfig.java"],
-                      diff_text="auth", task_id="T1", scope="module:x",
-                      approval=_signed_rec(scope="module:x", risk="HIGH", task_id="T1"))
+        cf = ["alpha/src/main/java/com/demo/SecurityConfig.java"]
+        # The credential binds the REAL change digest computed from evidence.
+        ev = resolve_change_evidence(self.tmp, cf, "auth")
+        rec = tf.signed_valid(key_id=TEST_KEY_ID, project_id="r1proj", scope="module:x",
+                              risk="HIGH", task_id="T1",
+                              change_digest=change_evidence_digest(ev))
+        r = self._run(changed_files=cf, diff_text="auth", task_id="T1",
+                      scope="module:x", approval=rec)
         self.assertEqual(r.risk_tier, "HIGH")
-        self.assertTrue(r.approval_satisfied)
+        self.assertTrue(r.approval_satisfied, r.issues)
 
     def test_agent_low_actual_high_wins(self):
         r = self._run(proposed_tier="LOW",
