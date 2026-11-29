@@ -38,7 +38,13 @@ explicit schema isolation; D5 compliant-like SHARED_READ/SYSTEM_READ, UNKNOWN re
 2. New fixtures: shared read OK / shared write blocked / non-shared cross-module /
    system read / field-name / CTE / JOIN / UNION / INSERT-SELECT / UPDATE-DELETE /
    dynamic UNKNOWN / multi-schema / multi-checker gate consumption.
-3. Canonical `python3 -m unittest discover -s tests -t .` (preserve all 138 mapper tests).
+3. Canonical `python3 -m unittest discover -s tests -t .` (preserve all existing mapper
+   tests). Count reconciliation (verified by `grep -c 'def test_'`): pre-B4 = 103 mapper
+   tests; B4 added 19 (`TestB4MapperSemantic`) → 122; B4 historical closure added 7
+   (`TestB4DynamicAffixClosure`: `<foreach>` open/close + complex `<trim>`
+   prefixOverrides/suffixOverrides) → 129. The earlier "138" figure in this Gate-1
+   estimate was a miscount and is superseded by the verified 103 + 19 = 122 (B4 delivery)
+   and 129 (post-closure). Canonical suite: 808 (post-B3) + 19 = 827 (post-B4) + 7 = 834.
 4. Ad-hoc OS-temp hermes-verify- real mapper-check.py subprocess + cleanup.
 5. Real read-only A/B budget-server/zichan (DERIVED-B4): UNKNOWN count/reasons,
    CROSS_MODULE_READ/WRITE, parse success, gate classification, artifact compatibility.

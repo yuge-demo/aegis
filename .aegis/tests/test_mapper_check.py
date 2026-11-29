@@ -1491,5 +1491,96 @@ class TestB4MapperSemantic(unittest.TestCase):
         self.assertEqual(self._gate(rc, out), "REVIEW")
 
 
+class TestB4DynamicAffixClosure(unittest.TestCase):
+    """B4 historical closure (master-exec §4): explicit <foreach> open/close and
+    complex <trim> prefixOverrides/suffixOverrides coverage. These exercise the
+    _apply_dynamic_tag affix restoration (ADR-0003 D4) end-to-end through the real
+    mapper-check subprocess, proving column names are never misread as tables and
+    that an empty dynamic body contributes no keyword."""
+
+    def _biz_dyn(self, p, sid, body, tag="update"):
+        p.put("biz/src/main/resources/mapper/BizMapper.xml",
+              b4_dyn_mapper("com.demo.biz.mapper.BizMapper", sid, body, tag=tag))
+
+    # --- <foreach> open/close ---
+    def test_foreach_open_close_in_select(self):
+        p = b4_project("b4fe1")
+        self._biz_dyn(p, "s",
+                      'select x from biz_table where id in '
+                      '<foreach collection="ids" item="id" open="(" close=")" '
+                      'separator=",">#{id}</foreach>', tag="select")
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual({f["table"] for f in findings_by_sql(art, "s")}, {"biz_table"})
+        self.assertEqual(art["summary"]["unknown_count"], 0)
+
+    def test_foreach_insert_values_open_close(self):
+        p = b4_project("b4fe2")
+        self._biz_dyn(p, "i",
+                      'insert into biz_table (a) values '
+                      '<foreach collection="list" item="it" open="(" close=")" '
+                      'separator=",">(#{it.a})</foreach>', tag="insert")
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        f = findings_by_sql(art, "i")[0]
+        self.assertEqual(f["table"], "biz_table")
+        self.assertEqual(f["operation"], "WRITE")
+        self.assertEqual(art["summary"]["unknown_count"], 0)
+
+    def test_foreach_empty_body_no_keyword(self):
+        p = b4_project("b4fe3")
+        # empty foreach contributes no open/close keyword; SELECT stays valid
+        self._biz_dyn(p, "s",
+                      'select x from biz_table '
+                      '<foreach collection="ids" item="id" open="(" close=")"></foreach>',
+                      tag="select")
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual({f["table"] for f in findings_by_sql(art, "s")}, {"biz_table"})
+
+    # --- complex <trim> prefixOverrides / suffixOverrides ---
+    def test_trim_prefix_overrides_where(self):
+        p = b4_project("b4tr1")
+        self._biz_dyn(p, "s",
+                      'select x from biz_table '
+                      '<trim prefix="WHERE" prefixOverrides="AND |OR ">'
+                      '<if test="id != null">AND id = #{id}</if></trim>', tag="select")
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual({f["table"] for f in findings_by_sql(art, "s")}, {"biz_table"})
+        self.assertEqual(art["summary"]["unknown_count"], 0)
+
+    def test_trim_suffix_overrides_set(self):
+        p = b4_project("b4tr2")
+        self._biz_dyn(p, "u",
+                      'update biz_table <trim prefix="SET" suffixOverrides=",">'
+                      'x = #{v}, y = #{w},</trim> where id = #{id}')
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual({f["table"] for f in findings_by_sql(art, "u")}, {"biz_table"})
+        self.assertEqual(art["summary"]["unknown_count"], 0)
+
+    def test_trim_prefix_and_suffix_overrides_combined(self):
+        p = b4_project("b4tr3")
+        # leading comma stripped by prefixOverrides, trailing by suffixOverrides
+        self._biz_dyn(p, "u",
+                      'update biz_table <trim prefix="SET" prefixOverrides="," '
+                      'suffixOverrides=",">, x = #{v}, y = #{w},</trim> where id = #{id}')
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual({f["table"] for f in findings_by_sql(art, "u")}, {"biz_table"})
+        self.assertNotIn("x", {f["table"] for f in art["findings"]})
+        self.assertNotIn("y", {f["table"] for f in art["findings"]})
+
+    def test_trim_empty_body_no_keyword(self):
+        p = b4_project("b4tr4")
+        # empty trim body => prefix WHERE omitted; SELECT remains compliant
+        self._biz_dyn(p, "s",
+                      'select x from biz_table <trim prefix="WHERE"></trim>', tag="select")
+        rc, out, err, art = b4_run(p)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual({f["table"] for f in findings_by_sql(art, "s")}, {"biz_table"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
