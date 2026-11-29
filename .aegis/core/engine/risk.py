@@ -21,9 +21,10 @@ from __future__ import annotations
 
 import hashlib
 import re
+import stat
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..finding.identity import canonical_json
 from ..loader import RegistryParseError, load_yaml_file
@@ -281,19 +282,105 @@ def _is_engine_output(path: str) -> bool:
                for base in (".aegis/assessments", ".aegis/evidence"))
 
 
+def _status_label(xy: str, in_git: bool) -> str:
+    """Normalize a porcelain XY code into a stable change-status label (F3)."""
+    if not in_git:
+        return "supplied"
+    x, y = (xy + "  ")[:2]
+    if x == "?" and y == "?":
+        return "untracked"
+    if "U" in (x, y) or (x == "A" and y == "A") or (x == "D" and y == "D"):
+        return "conflict"
+    if x == "R" or y == "R":
+        return "renamed"
+    if x == "D" or y == "D":
+        return "deleted"
+    if x == "A":
+        return "added"
+    if x in "MTC" and y in "MTC":
+        return "staged+unstaged"
+    if x in "MTC":
+        return "staged"
+    if y in "MTC":
+        return "unstaged"
+    return "changed"
+
+
+def _snapshot_manifest(root: Path, files: List[str],
+                       status_map: Dict[str, str]) -> Tuple[List[Dict[str, Any]], bool, bool]:
+    """Per-file content manifest from a single consistent snapshot (F3).
+
+    Each entry binds path + status + file mode + sha256 of the ACTUAL bytes, so
+    untracked / new / binary / renamed / mode-only changes all move the digest.
+    Deleted files use a stable marker; unreadable files are NEVER silently skipped
+    (they force ``unreadable`` -> uncertain). A file mutating between the pre-read
+    and post-read stat forces ``unstable`` (TOCTOU). Engine output is excluded by
+    the caller. Returns (manifest, unstable, unreadable).
+    """
+    manifest: List[Dict[str, Any]] = []
+    unstable = False
+    unreadable = False
+    for p in files:
+        fp = root / p
+        in_git = p in status_map
+        xy = status_map.get(p, "")
+        entry: Dict[str, Any] = {"path": p, "status": _status_label(xy, in_git),
+                                 "mode": "", "sha256": ""}
+        if not fp.exists():
+            if "D" in xy:
+                entry["status"] = "deleted"
+                entry["sha256"] = "deleted"
+            else:
+                entry["sha256"] = "absent"
+            manifest.append(entry)
+            continue
+        if fp.is_dir():
+            # A collapsed untracked directory: bind the aggregate content of its
+            # files (never silently skip, never falsely flag unreadable).
+            h = hashlib.sha256()
+            for sub in sorted(fp.rglob("*")):
+                if sub.is_file():
+                    try:
+                        h.update(sub.relative_to(fp).as_posix().encode("utf-8"))
+                        h.update(sub.read_bytes())
+                    except OSError:
+                        unreadable = True
+            entry["sha256"] = h.hexdigest()
+            entry["mode"] = "dir"
+            manifest.append(entry)
+            continue
+        try:
+            st_before = fp.stat()
+            data = fp.read_bytes()
+            st_after = fp.stat()
+            if (st_before.st_size, st_before.st_mtime_ns) != \
+                    (st_after.st_size, st_after.st_mtime_ns):
+                unstable = True
+            entry["mode"] = oct(stat.S_IMODE(st_after.st_mode))
+            entry["sha256"] = hashlib.sha256(data).hexdigest()
+        except OSError:
+            entry["sha256"] = "unreadable"
+            unreadable = True
+        manifest.append(entry)
+    manifest.sort(key=lambda e: e["path"])
+    return manifest, unstable, unreadable
+
+
 def resolve_change_evidence(project_root: Any,
                             supplied_files: Optional[Iterable[str]] = None,
                             supplied_diff: str = "") -> Dict[str, Any]:
-    """Ground change evidence in the trusted Git state (R1-A).
+    """Ground change evidence in the trusted Git state (R1-A, hardened by F3).
 
-    Externally supplied changed-files/diff are a FLOOR that is unioned with the
-    real Git working-tree / staged / untracked change set. A caller can therefore
-    never SHRINK the scope: an empty forged changed-files file cannot hide a real
-    HIGH/CRITICAL change that Git actually shows. When no trusted Git baseline
-    exists the scope is unverifiable, so the result is ``uncertain`` (assess_risk
-    raises it to the safer tier) — never a trustworthy LOW from caller claims alone.
+    Externally supplied changed-files/diff are a FLOOR unioned with the real Git
+    working-tree / staged / untracked change set; a caller can never SHRINK scope.
+    F3: every effective file also enters a per-file content manifest (path + status
+    + mode + sha256 of real bytes), so untracked/new/binary/mode changes move the
+    digest. Git status is re-sampled after content collection and each file is
+    stat-checked before/after read; any mutation (TOCTOU) or unreadable file makes
+    the result ``uncertain`` so HIGH/CRITICAL cannot trust a stale snapshot. Git
+    command failure / no baseline => uncertain (never a trustworthy LOW).
 
-    Returns {files, diff, uncertain, provenance}.
+    Returns {files, diff, manifest, uncertain, provenance}.
     """
     root = Path(project_root)
     supplied = ([str(f).replace("\\", "/") for f in supplied_files]
@@ -309,19 +396,25 @@ def resolve_change_evidence(project_root: Any,
 
     rc, _ = git("rev-parse", "--is-inside-work-tree")
     if rc != 0:
-        # No trusted baseline: caller claims cannot be verified -> uncertain.
-        return {"files": supplied or [], "diff": supplied_diff or "",
+        return {"files": supplied or [], "diff": supplied_diff or "", "manifest": [],
                 "uncertain": True, "provenance": "no-trusted-baseline"}
 
+    status_map: Dict[str, str] = {}
     trusted: set = set()
-    rc2, out = git("status", "--porcelain")
-    if rc2 == 0:
-        for line in out.splitlines():
-            if len(line) > 3:
-                path = line[3:].strip()
-                if " -> " in path:  # rename: take the destination
-                    path = path.split(" -> ")[-1]
-                trusted.add(path.strip('"').replace("\\", "/"))
+    rc2, status_out = git("status", "--porcelain", "-uall")
+    if rc2 != 0:
+        # Git status failed: the change set cannot be trusted -> uncertain.
+        return {"files": supplied or [], "diff": supplied_diff or "", "manifest": [],
+                "uncertain": True, "provenance": "git-status-failed"}
+    for line in status_out.splitlines():
+        if len(line) > 3:
+            xy = line[:2]
+            path = line[3:].strip()
+            if " -> " in path:  # rename: take the destination
+                path = path.split(" -> ")[-1]
+            path = path.strip('"').replace("\\", "/")
+            trusted.add(path)
+            status_map[path] = xy
     rc3, diff_head = git("diff", "HEAD")
     if rc3 != 0:  # no HEAD yet (fresh repo): fall back to working + staged diffs
         _, d1 = git("diff")
@@ -331,8 +424,15 @@ def resolve_change_evidence(project_root: Any,
     eff_files = sorted(f for f in (set(supplied or []) | trusted)
                        if not _is_engine_output(f))
     eff_diff = (supplied_diff or "") + "\n" + diff_head
-    return {"files": eff_files, "diff": eff_diff,
-            "uncertain": False, "provenance": "git+supplied"}
+    manifest, unstable, unreadable = _snapshot_manifest(root, eff_files, status_map)
+    # TOCTOU guard: re-sample Git status; any drift during collection => uncertain.
+    rc2b, status_out_b = git("status", "--porcelain", "-uall")
+    if rc2b != 0 or status_out_b != status_out:
+        unstable = True
+    uncertain = unstable or unreadable
+    provenance = "git+supplied" if not uncertain else "git+supplied(unstable)"
+    return {"files": eff_files, "diff": eff_diff, "manifest": manifest,
+            "uncertain": uncertain, "provenance": provenance}
 
 
 def change_evidence_digest(ev: Dict[str, Any]) -> str:
@@ -344,5 +444,6 @@ def change_evidence_digest(ev: Dict[str, Any]) -> str:
     is derived from resolve_change_evidence output — never an agent-declared string.
     """
     payload = {"files": sorted(str(f) for f in (ev.get("files") or [])),
-               "diff": ev.get("diff") or ""}
+               "diff": ev.get("diff") or "",
+               "manifest": ev.get("manifest") or []}
     return "chg1:" + hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
