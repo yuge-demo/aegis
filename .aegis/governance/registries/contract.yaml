@@ -1,0 +1,86 @@
+# AEGIS WP-C contract registry — EXAMPLE (copy into your project and adapt).
+#
+# Opt-in location: <project_root>/.aegis/governance/registries/contract.yaml
+# Evaluated by:    python3 .aegis/scripts/contract-check.py scan \
+#                      --config <project_root>/.aegis/aegis-project.yaml
+#
+# Rules:
+#   - producer / consumers should reference module ids declared in
+#     aegis-project.yaml (external consumers are allowed and listed as
+#     external in the consumer-impact report; third_party producers may be
+#     external systems).
+#   - spec / previous_spec: a project-root-relative file path string, or a
+#     mapping with exactly one of {file, inline}. OpenAPI 3.x for rest_api,
+#     JSON-Schema for dto/message_event/file_format payloads, a generic
+#     tables document for db_schema.
+#   - previous_spec enables breaking-change detection; previous_version +
+#     compatibility.strategy: semver enables version-bump enforcement
+#     (breaking change => major bump, minor bump in the 0.x series).
+#   - links: traceability to contract tests, finding ids and ADR ids.
+#
+# This example is self-contained (inline specs) and evaluates CLEAN.
+
+version: 1
+contracts:
+  - id: asset-query-api
+    kind: rest_api
+    version: "1.0.0"
+    producer: asset-service
+    consumers: [inventory-service, web-frontend]
+    spec:
+      inline:
+        openapi: 3.0.3
+        info: {title: Asset Query API, version: "1.0.0"}
+        paths:
+          /assets/{id}:
+            get:
+              operationId: getAsset
+              parameters:
+                - {name: id, in: path, required: true, schema: {type: string}}
+              responses:
+                "200":
+                  description: OK
+                  content:
+                    application/json:
+                      schema:
+                        type: object
+                        required: [id, name]
+                        properties:
+                          id: {type: string}
+                          name: {type: string}
+    compatibility:
+      strategy: semver
+    links:
+      adrs: [ADR-0006]
+
+  - id: asset-created-event
+    kind: message_event
+    version: "1.0.0"
+    producer: asset-service
+    consumers: [inventory-service]
+    spec:
+      inline:
+        $schema: "http://json-schema.org/draft-07/schema#"
+        type: object
+        required: [asset_id, created_at]
+        properties:
+          asset_id: {type: string}
+          created_at: {type: string, format: date-time}
+    compatibility:
+      strategy: semver
+
+  - id: asset-card-table
+    kind: db_schema
+    version: "1.0.0"
+    producer: asset-service
+    consumers: [inventory-service]
+    spec:
+      inline:
+        tables:
+          - name: asset_card
+            columns:
+              - {name: id, type: bigint, nullable: false}
+              - {name: asset_name, type: "varchar(200)", nullable: false}
+              - {name: remark, type: "varchar(500)", nullable: true}
+    compatibility:
+      strategy: semver
