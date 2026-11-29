@@ -1,0 +1,115 @@
+# AEGIS v1.1 WP-B — Business Invariant Registry (EXAMPLE / TEMPLATE)
+#
+# Opt-in adoption: copy this file to
+#   <project_root>/.aegis/governance/registries/business.yaml
+# and adapt it to your project. The business checker (scripts/business-check.py)
+# evaluates ONLY what is declared here; if the file is absent the checker
+# reports SKIPPED (exit 0) and never blocks. A malformed registry is BLOCKED
+# (exit 4, fail-closed) — it is never partially evaluated.
+#
+# Schema (schema_version: 1):
+#   invariants[]:
+#     id            unique stable identifier (letters/digits/._-)
+#     module        owning module id — MUST match a module declared in
+#                   aegis-project.yaml. A LIST of >1 module is a blocking
+#                   DUPLICATE_OWNERSHIP violation (EQ-05: one owner).
+#     description   non-empty human-readable statement of the invariant
+#     kind          state_machine | permission | transaction_boundary |
+#                   ownership | cross_module_flow | general
+#     severity      blocking (default) | advisory — severity of this
+#                   invariant's violation findings
+#     code_paths    project-root-relative files/directories anchoring the
+#                   invariant in code (used for change-impact analysis and
+#                   AEGIS-TRANSITION marker scanning)
+#     test_paths    project-root-relative EXECUTABLE test/verification
+#                   evidence. Important invariants MUST link at least one;
+#                   documentation-only evidence does not count (fail-closed
+#                   MISSING_TEST_EVIDENCE finding).
+#     contracts     contract ids linked to this invariant (recorded and
+#                   format-checked; cross-resolution against a contract
+#                   registry is a later work package)
+#     state_machine REQUIRED iff kind == state_machine:
+#       states      non-empty unique state identifiers
+#       initial     optional initial state (must be declared)
+#       terminal    optional terminal states (no outgoing transitions)
+#       transitions allowed transitions [{from, to}]
+#     observed_transitions (state_machine only) recorded observations
+#                   [{from, to, source}] checked against the allowed set.
+#
+# Code-marker convention (language-agnostic, lives in comments):
+#     AEGIS-TRANSITION: DRAFT -> SUBMITTED
+#     AEGIS-TRANSITION(BIZ-ORDER-001): SUBMITTED -> APPROVED
+# Markers found in files under an invariant's code_paths are validated as
+# observed transitions; an illegal transition is a blocking finding.
+#
+# The example below models a generic order lifecycle. Paths are illustrative
+# and must be replaced with real project paths — declared paths that do not
+# exist produce EVIDENCE_PATH_MISSING findings (fail-closed).
+
+schema_version: 1
+invariants:
+  - id: BIZ-ORDER-001
+    module: order
+    description: >-
+      An order moves DRAFT -> SUBMITTED -> APPROVED or REJECTED; approved
+      and rejected orders are terminal and can never transition again.
+    kind: state_machine
+    severity: blocking
+    code_paths:
+      - modules/order/src/main/java/com/example/order/service
+    test_paths:
+      - modules/order/src/test/java/com/example/order/OrderLifecycleTest.java
+    contracts:
+      - CT-ORDER-LIFECYCLE
+    state_machine:
+      states: [DRAFT, SUBMITTED, APPROVED, REJECTED]
+      initial: DRAFT
+      terminal: [APPROVED, REJECTED]
+      transitions:
+        - {from: DRAFT, to: SUBMITTED}
+        - {from: SUBMITTED, to: APPROVED}
+        - {from: SUBMITTED, to: REJECTED}
+    observed_transitions:
+      - {from: DRAFT, to: SUBMITTED, source: "OrderService.submit"}
+
+  - id: BIZ-ORDER-002
+    module: order
+    description: >-
+      Only the order module may write the order aggregate; payment reads
+      order state through the public order service, never by direct table
+      writes.
+    kind: ownership
+    severity: blocking
+    code_paths:
+      - modules/order/src/main/java/com/example/order/repository
+    test_paths:
+      - modules/order/src/test/java/com/example/order/OrderOwnershipTest.java
+    contracts:
+      - CT-ORDER-WRITE-OWNERSHIP
+
+  - id: BIZ-PAY-001
+    module: payment
+    description: >-
+      Refund approval and ledger posting happen inside one transaction
+      boundary; a failed posting must roll back the approval.
+    kind: transaction_boundary
+    severity: blocking
+    code_paths:
+      - modules/payment/src/main/java/com/example/payment/service/RefundService.java
+    test_paths:
+      - modules/payment/src/test/java/com/example/payment/RefundTransactionTest.java
+    contracts:
+      - CT-REFUND-ATOMICITY
+
+  - id: BIZ-PAY-002
+    module: payment
+    description: >-
+      Only users with the finance-approver permission may approve refunds
+      above the configured threshold.
+    kind: permission
+    severity: advisory
+    code_paths:
+      - modules/payment/src/main/java/com/example/payment/api/RefundController.java
+    test_paths:
+      - modules/payment/src/test/java/com/example/payment/RefundPermissionTest.java
+    contracts: []
