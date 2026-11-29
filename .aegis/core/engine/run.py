@@ -88,8 +88,9 @@ def run_governance(config_path: Path, mode: str = "full",
         issues.extend(appr["issues"])
 
     evidence = build_evidence(config.project_id, mode, config_path,
-                              outcomes, overall, tier)
+                              outcomes, overall, tier, run_id=run_id)
     trace_id = make_trace_id(config.project_id, mode, evidence["config_digest"])
+    evidence["trace_id"] = trace_id
 
     return GovernanceResult(
         project_id=config.project_id, mode=mode, overall=overall,

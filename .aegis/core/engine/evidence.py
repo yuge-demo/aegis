@@ -28,7 +28,8 @@ def make_trace_id(project_id: str, mode: str, config_digest: str) -> str:
 
 def build_evidence(project_id: str, mode: str, config_path: Path,
                    outcomes: List[CheckerOutcome],
-                   overall: str, risk_tier: str) -> Dict[str, Any]:
+                   overall: str, risk_tier: str,
+                   run_id: str = "") -> Dict[str, Any]:
     config_text = ""
     if config_path.is_file():
         config_text = config_path.read_text(encoding="utf-8")
@@ -36,6 +37,7 @@ def build_evidence(project_id: str, mode: str, config_path: Path,
     return {
         "schema": "aegis-evidence/1",
         "project_id": project_id,
+        "run_id": run_id,
         "mode": mode,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "config_digest": config_digest,
