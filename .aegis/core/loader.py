@@ -380,6 +380,7 @@ def load_config(config_path: Any, *, check_environment: bool = False) -> ConfigR
             test_roots=roots["test_roots"],
             mapper_roots=roots["mapper_roots"],
             package_prefix=mod.get("package_prefix"),
+            package_prefixes=tuple(mod.get("package_prefixes", [])),
             owned_tables=tuple(mod.get("owned_tables", [])),
             allowed_dependencies=tuple(mod.get("allowed_dependencies", [])),
             public_services=tuple(mod.get("public_services", [])),

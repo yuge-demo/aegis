@@ -109,12 +109,24 @@ class Module:
     test_roots: Tuple[Path, ...] = ()
     mapper_roots: Tuple[Path, ...] = ()
     package_prefix: Optional[str] = None
+    package_prefixes: Tuple[str, ...] = ()
     owned_tables: Tuple[str, ...] = ()
     allowed_dependencies: Tuple[str, ...] = ()
     public_services: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _freeze_container_fields(self)
+
+    @property
+    def effective_package_prefixes(self) -> Tuple[str, ...]:
+        """B2 / ADR-0001: explicit union of the singular package_prefix and the
+        plural package_prefixes, deduplicated and deterministically ordered.
+        Singular-only configs yield {prefix}; plural-only yield the list; both
+        present merge by union (never silent override)."""
+        merged = set(self.package_prefixes)
+        if self.package_prefix:
+            merged.add(self.package_prefix)
+        return tuple(sorted(merged))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -125,6 +137,8 @@ class Module:
             "test_roots": [str(p) for p in self.test_roots],
             "mapper_roots": [str(p) for p in self.mapper_roots],
             "package_prefix": self.package_prefix,
+            "package_prefixes": list(self.package_prefixes),
+            "effective_package_prefixes": list(self.effective_package_prefixes),
             "owned_tables": list(self.owned_tables),
             "allowed_dependencies": list(self.allowed_dependencies),
             "public_services": list(self.public_services),

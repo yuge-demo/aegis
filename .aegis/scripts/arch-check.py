@@ -190,10 +190,12 @@ def discover_maven(project_root: Path) -> Dict[str, Any]:
 # ---- Module identification guards (config is authoritative) ----
 
 def build_classifier(java_modules: List[Module]) -> Classifier:
-    """Longest package_prefix wins, segment-boundary aware (P2-A fix over
-    v1.0.0 raw startswith, which matched sibling prefixes by accident)."""
+    """Longest effective package prefix wins, segment-boundary aware (P2-A fix
+    over v1.0.0 raw startswith; B2 extends to multiple prefixes per module via
+    Module.effective_package_prefixes — singular package_prefix stays compatible).
+    com.example.service never matches com.example.services (boundary + '.')."""
     prefixes = sorted(
-        [(m.package_prefix, m.module_id) for m in java_modules if m.package_prefix],
+        [(p, m.module_id) for m in java_modules for p in m.effective_package_prefixes],
         key=lambda t: len(t[0]), reverse=True)
 
     def classify(pkg_or_fqn: str) -> Optional[str]:
@@ -227,9 +229,10 @@ def identify_modules(cfg: ProjectConfig, maven: Dict[str, Any]
             continue
         if m.kind != "java":
             continue  # non-java modules are structure-checked only
-        if not m.package_prefix:
+        if not m.effective_package_prefixes:
             reasons.append({"code": "PACKAGE_PREFIX_MISSING",
-                            "detail": f"java module {m.module_id}: package_prefix is required"})
+                            "detail": f"java module {m.module_id}: package_prefix or "
+                                      f"package_prefixes is required"})
         if not m.source_roots:
             reasons.append({"code": "NO_SOURCE_ROOTS",
                             "detail": f"java module {m.module_id}: no source_roots declared"})
@@ -334,29 +337,54 @@ def parse_java_file(filepath: Path, classify: Classifier) -> Dict[str, Any]:
     }
 
 
-def collect_java_files(cfg: ProjectConfig) -> Tuple[List[Path], Dict[str, str]]:
-    """All .java under declared java source roots; directory ownership is
-    the longest containing module_path (nested modules stay distinct)."""
+def collect_java_files(cfg: ProjectConfig
+                       ) -> Tuple[List[Path], Dict[str, str], List[Dict[str, Any]]]:
+    """All .java under declared java source roots. Ownership is the module whose
+    declared source_root MOST SPECIFICALLY contains the file (longest containing
+    source_root, path-segment boundary aware) — never module_path, never config
+    iteration order (B2 / ADR-0001). One physical module_path may host several
+    logical modules with distinct source_roots.
+
+    Overlapping source_roots of different specificity resolve deterministically
+    to the longest root. A file contained by equally specific source_roots of
+    DIFFERENT modules is ambiguous: it is returned in `ambiguities` and gets no
+    owner (the scan fails closed). Files under no declared source_root are never
+    collected and never attributed to the nearest Maven module.
+
+    Returns (files, owner, ambiguities).
+    """
     java_modules = [m for m in cfg.modules if m.kind == "java"]
-    by_path = sorted(java_modules, key=lambda m: len(str(m.module_path)), reverse=True)
-    files: Dict[str, Path] = {}
-    owner: Dict[str, str] = {}
+    roots: List[Tuple[str, str]] = []
     for m in java_modules:
         for sr in m.source_roots:
-            if not sr.is_dir():
+            if sr.is_dir():
+                roots.append((str(sr), m.module_id))
+    files: Dict[str, Path] = {}
+    owner: Dict[str, str] = {}
+    ambiguities: List[Dict[str, Any]] = []
+    for sr_str, _mid in roots:
+        for p in sorted(Path(sr_str).rglob("*.java")):
+            if not p.is_file():
                 continue
-            for p in sorted(sr.rglob("*.java")):
-                if not p.is_file():
-                    continue
-                key = str(p)
-                if key in files:
-                    continue
-                files[key] = p
-                for cand in by_path:
-                    if str(cand.module_path) == str(p.parent) or str(p).startswith(str(cand.module_path) + os.sep):
-                        owner[key] = cand.module_id
-                        break
-    return list(files.values()), owner
+            key = str(p)
+            if key in files:
+                continue
+            files[key] = p
+            containing = [(s, mid) for (s, mid) in roots
+                          if key.startswith(s + os.sep)]
+            if not containing:
+                continue
+            max_len = max(len(s) for s, _ in containing)
+            top_modules = sorted({mid for s, mid in containing if len(s) == max_len})
+            if len(top_modules) > 1:
+                ambiguities.append({
+                    "file": _rel(p, cfg.project_root),
+                    "modules": top_modules,
+                    "source_roots": sorted({s for s, _ in containing if len(s) == max_len}),
+                })
+            else:
+                owner[key] = top_modules[0]
+    return list(files.values()), owner, ambiguities
 
 
 # ---- Exception registry (v1.0.0 key semantics, config-driven source) ----
@@ -707,11 +735,21 @@ def run_check(config_path: Optional[Path]) -> Dict[str, Any]:
     java_modules = [m for m in cfg.modules if m.kind == "java"]
     classify = build_classifier(java_modules)
 
-    files, owner = collect_java_files(cfg)
+    files, owner, ambiguities = collect_java_files(cfg)
     if not files:
         report["execution_status"] = STATUS_BLOCKED
         report["reasons"] = [{"code": "ALL_SOURCES_EMPTY",
                               "detail": "no .java files found under any declared source root"}]
+        return report
+    if ambiguities:
+        report["execution_status"] = STATUS_BLOCKED
+        report["reasons"] = [
+            {"code": "SOURCE_ROOT_AMBIGUOUS",
+             "detail": f"{a['file']} is claimed by modules {', '.join(a['modules'])} "
+                       f"via equally specific source_roots "
+                       f"({', '.join(_rel(Path(s), cfg.project_root) for s in a['source_roots'])}); "
+                       f"ownership is ambiguous — declare disjoint or nested source_roots"}
+            for a in ambiguities]
         return report
 
     parsed = [parse_java_file(p, classify) for p in files]

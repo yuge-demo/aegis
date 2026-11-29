@@ -250,6 +250,26 @@ def validate_semantics(data: dict) -> List[ConfigIssue]:
             else:
                 table_owner[table] = mod.get("module_id")
 
+    # B2 / ADR-0001: a package prefix maps to exactly one logical module. The
+    # effective set is the union of singular package_prefix + package_prefixes;
+    # an identical effective prefix claimed by two different modules is a
+    # conflict (nested prefixes across modules stay legal — longest wins).
+    prefix_owner: Dict[str, str] = {}
+    for i, mod in enumerate(modules):
+        effective = set(mod.get("package_prefixes", []))
+        if mod.get("package_prefix"):
+            effective.add(mod["package_prefix"])
+        for prefix in sorted(effective):
+            if prefix in prefix_owner and prefix_owner[prefix] != mod.get("module_id"):
+                issues.append(_issue(
+                    Category.STRUCTURE, Code.PACKAGE_PREFIX_CONFLICT,
+                    f"modules[{i}].package_prefixes",
+                    f"package prefix '{prefix}' is claimed by both "
+                    f"'{prefix_owner[prefix]}' and '{mod.get('module_id')}'; "
+                    f"a package prefix maps to exactly one logical module"))
+            else:
+                prefix_owner.setdefault(prefix, mod.get("module_id"))
+
     commands = data.get("build", {}).get("commands", [])
     command_ids = set()
     for i, cmd in enumerate(commands):

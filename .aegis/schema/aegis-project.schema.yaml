@@ -118,6 +118,17 @@ fields:
           type: string
           required: false
           min_length: 1
+        package_prefixes:
+          # B2 / ADR-0001: several package roots for ONE logical module
+          # (e.g. service / service.impl / mapper / domain). Additive optional
+          # extension; schema_version stays 1. When the singular package_prefix
+          # is also present the two merge by explicit union (never silent
+          # override). An identical prefix claimed by two different modules is
+          # rejected (validator: PACKAGE_PREFIX_CONFLICT).
+          type: list
+          required: false
+          default: []
+          items: {type: string, min_length: 1}
         owned_tables:
           # Table names owned by this module. A table may be owned by exactly
           # one module across the whole config (validator enforces).
