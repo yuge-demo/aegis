@@ -43,6 +43,27 @@ from .provenance import (
     compute_config_digest, compute_ruleset_digest, ruleset_files,
     config_digest_payload, seal_new_baseline,
 )
+# WP-02 (P2-E.3): approval-gated PROPOSE -> REVIEW -> APPROVE -> APPLY lifecycle.
+# Additive only — the read-only Compare Engine + snapshot models above are unchanged.
+from . import proposal
+from .proposal import (
+    PROPOSAL_FORMAT, PROPOSAL_SCHEMA_VERSION,
+    PROPOSAL_LOAD_OK, PROPOSAL_LOAD_MISSING, PROPOSAL_LOAD_EMPTY, PROPOSAL_LOAD_CORRUPT,
+    PROPOSAL_LOAD_DIGEST_MISMATCH, PROPOSAL_LOAD_PROJECT_MISMATCH, PROPOSAL_LOAD_INVALID_STRUCTURE,
+    STATE_PROPOSED, STATE_REVIEWED, STATE_APPROVED, STATE_APPLIED, STATE_REJECTED,
+    BASELINE_NOT_INITIALIZED, BASELINE_UNAPPROVED_PENDING, BASELINE_FORMAL,
+    BASELINE_CORRUPT_OR_MISMATCHED, BASELINE_LEGACY_REQUIRES_MIGRATION,
+    BASELINE_DISABLED, BASELINE_NOT_COMPARABLE,
+    VIEW_EXPANDED, VIEW_UNCHANGED, BASELINE_APPROVAL_ACTION,
+    ProposalFinding, ReviewAdjustment, BaselineProposal, ProposalLoadResult, ApplyResult,
+    build_proposal, compute_proposal_digest, finalize_proposal,
+    proposal_to_yaml, proposal_from_dict, save_proposal, load_proposal,
+    proposal_finding_from_canonical, proposal_from_snapshot,
+    submit_review, reject_proposal, adjust_proposal, review_categorize,
+    baseline_requirement, approve_proposal, apply_proposal, mark_applied,
+    list_baseline_versions, rollback_baseline, legacy_migration_review,
+    transition_view, comparison_view,
+)
 
 __all__ = [
     "BASELINE_FORMAT", "BASELINE_SCHEMA_VERSION", "LEGACY_BASELINE_VERSION", "AEGIS_VERSION",
@@ -65,4 +86,21 @@ __all__ = [
     "ACCEPTANCE_PENDING_APPROVAL",
     "compute_config_digest", "compute_ruleset_digest", "ruleset_files",
     "config_digest_payload", "seal_new_baseline",
+    "proposal",
+    "PROPOSAL_FORMAT", "PROPOSAL_SCHEMA_VERSION",
+    "PROPOSAL_LOAD_OK", "PROPOSAL_LOAD_MISSING", "PROPOSAL_LOAD_EMPTY", "PROPOSAL_LOAD_CORRUPT",
+    "PROPOSAL_LOAD_DIGEST_MISMATCH", "PROPOSAL_LOAD_PROJECT_MISMATCH", "PROPOSAL_LOAD_INVALID_STRUCTURE",
+    "STATE_PROPOSED", "STATE_REVIEWED", "STATE_APPROVED", "STATE_APPLIED", "STATE_REJECTED",
+    "BASELINE_NOT_INITIALIZED", "BASELINE_UNAPPROVED_PENDING", "BASELINE_FORMAL",
+    "BASELINE_CORRUPT_OR_MISMATCHED", "BASELINE_LEGACY_REQUIRES_MIGRATION",
+    "BASELINE_DISABLED", "BASELINE_NOT_COMPARABLE",
+    "VIEW_EXPANDED", "VIEW_UNCHANGED", "BASELINE_APPROVAL_ACTION",
+    "ProposalFinding", "ReviewAdjustment", "BaselineProposal", "ProposalLoadResult", "ApplyResult",
+    "build_proposal", "compute_proposal_digest", "finalize_proposal",
+    "proposal_to_yaml", "proposal_from_dict", "save_proposal", "load_proposal",
+    "proposal_finding_from_canonical", "proposal_from_snapshot",
+    "submit_review", "reject_proposal", "adjust_proposal", "review_categorize",
+    "baseline_requirement", "approve_proposal", "apply_proposal", "mark_applied",
+    "list_baseline_versions", "rollback_baseline", "legacy_migration_review",
+    "transition_view", "comparison_view",
 ]

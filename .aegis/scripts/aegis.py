@@ -137,6 +137,43 @@ def cmd_status(args) -> int:
     return 0
 
 
+def _baseline_module():
+    """Load scripts/baseline-check.py as a module (hyphenated filename). Additive
+    WP-02 adapter — the lifecycle logic lives in core.baseline.proposal, not here."""
+    import importlib.util
+    path = AEGIS_ROOT / "scripts" / "baseline-check.py"
+    spec = importlib.util.spec_from_file_location("aegis_baseline_check", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load baseline-check module: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def cmd_baseline(args) -> int:
+    mod = _baseline_module()
+    action = args.baseline_cmd
+    if action == "propose":
+        return mod.propose_baseline(args.config, getattr(args, "baseline_id", "baseline"),
+                                    getattr(args, "out", None))
+    if action == "review":
+        return mod.review_proposal_cli(args.config, getattr(args, "proposal", None),
+                                       getattr(args, "action", "submit"), getattr(args, "actor", "human"),
+                                       getattr(args, "reason", ""), getattr(args, "adjust", None))
+    if action == "approve":
+        return mod.approve_proposal_cli(args.config, getattr(args, "proposal", None),
+                                        getattr(args, "approval", None), getattr(args, "actor", "human"))
+    if action == "apply":
+        return mod.apply_proposal_cli(args.config, getattr(args, "proposal", None),
+                                      getattr(args, "actor", "human"))
+    if action == "compare":
+        return mod.compare_baseline(args.config, getattr(args, "manifest", None))
+    if action == "init":
+        return 0 if mod.init_baseline() else 3
+    print(f"AEGIS_BASELINE_UNKNOWN_ACTION: {action}", file=sys.stderr)
+    return 2
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="aegis", description="AEGIS unified governance")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -173,6 +210,48 @@ def main(argv=None) -> int:
     status = sub.add_parser("status", help="show checkers and applicability")
     common(status)
     status.set_defaults(func=cmd_status)
+
+    # WP-02 (P2-E.3): approval-gated Baseline lifecycle. Additive registration only;
+    # delegates to scripts/baseline-check.py -> core.baseline.proposal.
+    baseline = sub.add_parser("baseline", help="baseline lifecycle (propose/review/approve/apply/compare/init)")
+    common(baseline)
+    bsub = baseline.add_subparsers(dest="baseline_cmd", required=True)
+
+    bp = bsub.add_parser("propose", help="generate a Baseline Proposal from the real scan")
+    bp.add_argument("--baseline-id", dest="baseline_id", default="baseline")
+    bp.add_argument("--out", default=None, help="proposal output path")
+    bp.set_defaults(func=cmd_baseline)
+
+    br = bsub.add_parser("review", help="submit/reject/adjust a proposal")
+    br.add_argument("--proposal", default=None)
+    br.add_argument("--action", default="submit", choices=["submit", "reject", "adjust"])
+    br.add_argument("--actor", default="human")
+    br.add_argument("--reason", default="")
+    br.add_argument("--adjust", default=None, help="JSON list of adjustments")
+    br.set_defaults(func=cmd_baseline)
+
+    ba = bsub.add_parser("approve", help="trusted HUMAN approval of a proposal")
+    ba.add_argument("--proposal", default=None)
+    ba.add_argument("--approval", default=None, help="signed ApprovalRecord YAML/JSON file")
+    ba.add_argument("--actor", default="human")
+    ba.set_defaults(func=cmd_baseline)
+
+    bap = bsub.add_parser("apply", help="apply an approved proposal to the formal baseline")
+    bap.add_argument("--proposal", default=None)
+    bap.add_argument("--actor", default="human")
+    bap.set_defaults(func=cmd_baseline)
+
+    bc = bsub.add_parser("compare", help="read-only lifecycle compare")
+    bc.add_argument("--manifest", default=None)
+    bc.set_defaults(func=cmd_baseline)
+
+    bi = bsub.add_parser("init", help="approval-gated init (no formal write; AD-2 flow is propose)")
+    bi.set_defaults(func=cmd_baseline)
+
+    # Each action accepts --config/--profile after the action word (argparse subparsers
+    # do not inherit parent options), e.g. `aegis baseline propose --config <path>`.
+    for _action_parser in bsub.choices.values():
+        common(_action_parser)
 
     args = p.parse_args(argv)
     return args.func(args)

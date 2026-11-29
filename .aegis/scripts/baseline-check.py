@@ -12,6 +12,9 @@ Usage:
 import os, sys, json, hashlib, time
 from collections import defaultdict
 from datetime import datetime
+from pathlib import Path
+
+import yaml
 
 ROOT = os.getcwd()
 BASELINE_DIR = f"{ROOT}/.aegis/assessments/architecture"
@@ -174,8 +177,19 @@ def _aegis_core():
     return B, L, normalize_artifact, thaw
 
 
+def _json_default(o):
+    # Frozen model containers (mappingproxy / frozenset) are not JSON-native; emit
+    # them as plain dicts/lists so proposal statistics + evidence serialize cleanly.
+    from collections.abc import Mapping
+    if isinstance(o, Mapping):
+        return dict(o)
+    if isinstance(o, (set, frozenset)):
+        return sorted(o, key=str)
+    raise TypeError(f"Object of type {o.__class__.__name__} is not JSON serializable")
+
+
 def _emit(obj):
-    print(json.dumps(obj, ensure_ascii=False, indent=2))
+    print(json.dumps(obj, ensure_ascii=False, indent=2, default=_json_default))
 
 
 def init_baseline():
@@ -314,6 +328,183 @@ def compare_baseline(config_path=None, manifest_path=None):
            "note": "partial comparison: complete checkers compared; incomplete checker scopes "
                    "NOT_COMPARABLE; overall INCOMPLETE; compare cannot PASS"})
     return 2
+
+
+# --------------------------------------------------------------------------- #
+# WP-02 (P2-E.3): PROPOSE -> REVIEW -> APPROVE -> APPLY CLI subcommands.
+# Reuse core.baseline.proposal state machine + the Approval Verifier / attested
+# trust (F1). `init` remains the approval-gated no-write compat entry; the AD-2
+# new-project init flow is delivered by `propose` (first-propose special case),
+# still approval-gated before any formal baseline write.
+# --------------------------------------------------------------------------- #
+def _load_cfg(config_path):
+    B, L, _, _ = _aegis_core()
+    if not config_path:
+        return None, {"status": "NOT_COMPARABLE", "reason": "NO_PROJECT_CONFIG", "ok": False}
+    cfgres = L.load_config(config_path)
+    if not cfgres.ok:
+        return None, {"status": "NOT_COMPARABLE", "reason": "INVALID_PROJECT_CONFIG",
+                      "errors": list(cfgres.errors), "ok": False}
+    return cfgres.config, None
+
+
+def _proposal_path(cfg, baseline_id):
+    from core.engine.runtime_paths import runtime_dir, STATE_ROOT
+    return runtime_dir(cfg.project_root, f"{STATE_ROOT}/baseline-proposals/{cfg.project_id}") / f"{baseline_id}.yaml"
+
+
+def _baseline_path(cfg):
+    return cfg.governance.baseline_path or os.path.join(
+        cfg.project_root, ".aegis", "assessments", "architecture", "baseline.yaml")
+
+
+def _trust(cfg):
+    """Attested runner trust (F1): trust root + ledger come ONLY from the injected
+    env, never plain project config. Missing/unverifiable => fail-closed."""
+    from core.engine import approval_trust as AT
+    ctx = AT.load_trust_context(project_root=str(cfg.project_root))
+    tr = AT.TrustRoot(ctx.keys, ctx.provenance, ctx.ok, ctx.revoked)
+    led = AT.ApprovalLedger(ctx.ledger_path, cfg.project_root)
+    policy = AT.load_approval_policy()
+    return ctx, tr, led, policy
+
+
+def _load_record(path):
+    from core.engine.approval import ApprovalRecord
+    if not path:
+        return None
+    p = Path(path)
+    if p.suffix in (".json",):
+        data = json.loads(p.read_text(encoding="utf-8"))
+    else:
+        data = yaml.safe_load(p.read_text(encoding="utf-8"))
+    return ApprovalRecord.from_dict(data)
+
+
+def propose_baseline(config_path=None, baseline_id="baseline", proposal_out=None):
+    """PROPOSE (card A): generate a Baseline Proposal from the current REAL scan.
+    Preserves original evidence; never auto-classifies findings as historical; never
+    writes a formal baseline."""
+    B, L, _, _ = _aegis_core()
+    cfg, err = _load_cfg(config_path)
+    if err:
+        _emit({"command": "propose", **err}); return 2
+    from core.engine.baseline_stage import propose_from_real_scan
+    existing = None
+    bres = B.load_baseline(_baseline_path(cfg), expected_project_id=cfg.project_id,
+                           project_root=str(cfg.project_root))
+    if bres.ok:
+        existing = bres.snapshot
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    prop, issues = propose_from_real_scan(cfg, baseline_id=baseline_id,
+                                          scripts_dir=scripts_dir, existing=existing)
+    out = Path(proposal_out) if proposal_out else _proposal_path(cfg, baseline_id)
+    sealed = B.save_proposal(prop, out)
+    _emit({"command": "propose", "status": "PROPOSED", "proposal_path": str(out),
+           "proposal_digest": sealed.proposal_digest, "statistics": dict(sealed.statistics),
+           "findings": len(sealed.findings), "issues": issues, "ok": True})
+    return 0
+
+
+def review_proposal_cli(config_path=None, proposal_path=None, action="submit",
+                        actor="human", reason="", adjust=None):
+    """REVIEW (card B): submit / reject / adjust. Adjustments leave an auditable
+    record and re-seal the digest (invalidating any prior approval)."""
+    B, L, _, _ = _aegis_core()
+    cfg, err = _load_cfg(config_path)
+    if err:
+        _emit({"command": "review", **err}); return 2
+    if not proposal_path:
+        _emit({"command": "review", "status": "ERROR", "reason": "NO_PROPOSAL_PATH", "ok": False}); return 2
+    res = B.load_proposal(proposal_path, expected_project_id=cfg.project_id,
+                          project_root=str(cfg.project_root))
+    if res.status != B.PROPOSAL_LOAD_OK:
+        _emit({"command": "review", "status": "NOT_COMPARABLE", "reason": res.status,
+               "issues": list(res.issues), "ok": False}); return 2
+    prop = res.proposal
+    try:
+        if action == "reject":
+            upd = B.reject_proposal(prop, actor=actor, reason=reason)
+        elif action == "adjust":
+            adjustments = json.loads(adjust) if isinstance(adjust, str) else (adjust or [])
+            upd = B.adjust_proposal(prop, actor=actor, adjustments=adjustments)
+        elif action == "submit":
+            upd = B.submit_review(prop, actor=actor, reason=reason)
+        else:
+            _emit({"command": "review", "status": "ERROR", "reason": f"UNKNOWN_ACTION:{action}", "ok": False}); return 2
+    except ValueError as exc:
+        _emit({"command": "review", "status": "ERROR", "reason": str(exc), "ok": False}); return 2
+    B.save_proposal(upd, proposal_path)
+    _emit({"command": "review", "action": action, "status": upd.state,
+           "proposal_digest": upd.proposal_digest, "adjustments": len(upd.review_adjustments),
+           "review_notes": {k: list(v) for k, v in upd.review_notes.items()}, "ok": True})
+    return 0
+
+
+def approve_proposal_cli(config_path=None, proposal_path=None, approval_path=None, actor="human"):
+    """APPROVE (card C): trusted HUMAN approval only. AI can never approve. Trust is
+    fail-closed (F1); any verifier issue leaves the proposal unchanged."""
+    B, L, _, _ = _aegis_core()
+    cfg, err = _load_cfg(config_path)
+    if err:
+        _emit({"command": "approve", **err}); return 2
+    if not proposal_path:
+        _emit({"command": "approve", "status": "ERROR", "reason": "NO_PROPOSAL_PATH", "ok": False}); return 2
+    res = B.load_proposal(proposal_path, expected_project_id=cfg.project_id,
+                          project_root=str(cfg.project_root))
+    if res.status != B.PROPOSAL_LOAD_OK:
+        _emit({"command": "approve", "status": "NOT_COMPARABLE", "reason": res.status,
+               "issues": list(res.issues), "ok": False}); return 2
+    ctx, tr, led, policy = _trust(cfg)
+    if not ctx.ok:
+        _emit({"command": "approve", "status": "BLOCKED", "reason": "APPROVAL_TRUST_UNAVAILABLE",
+               "provenance": ctx.provenance, "ok": False}); return 2
+    try:
+        record = _load_record(approval_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        _emit({"command": "approve", "status": "ERROR", "reason": f"APPROVAL_UNREADABLE:{exc}", "ok": False}); return 2
+    if record is None:
+        _emit({"command": "approve", "status": "BLOCKED", "reason": "APPROVAL_MISSING", "ok": False}); return 2
+    upd, issues = B.approve_proposal(res.proposal, approval=record, acting_principal=actor,
+                                     trust_root=tr, ledger=led, policy=policy)
+    if issues:
+        _emit({"command": "approve", "status": "REJECTED", "issues": list(issues), "ok": False}); return 2
+    B.save_proposal(upd, proposal_path)
+    _emit({"command": "approve", "status": "APPROVED", "proposal_digest": upd.proposal_digest,
+           "approver": record.approver, "ok": True})
+    return 0
+
+
+def apply_proposal_cli(config_path=None, proposal_path=None, actor="human"):
+    """APPLY (card D): only a validly-approved Proposal becomes a formal Baseline.
+    Atomic write; preserves historical versions; records approval + source artifact;
+    prevents duplicate apply; on failure the existing baseline is not corrupted."""
+    B, L, _, _ = _aegis_core()
+    cfg, err = _load_cfg(config_path)
+    if err:
+        _emit({"command": "apply", **err}); return 2
+    if not proposal_path:
+        _emit({"command": "apply", "status": "ERROR", "reason": "NO_PROPOSAL_PATH", "ok": False}); return 2
+    res = B.load_proposal(proposal_path, expected_project_id=cfg.project_id,
+                          project_root=str(cfg.project_root))
+    if res.status != B.PROPOSAL_LOAD_OK:
+        _emit({"command": "apply", "status": "NOT_COMPARABLE", "reason": res.status,
+               "issues": list(res.issues), "ok": False}); return 2
+    ctx, tr, led, policy = _trust(cfg)
+    if not ctx.ok:
+        _emit({"command": "apply", "status": "BLOCKED", "reason": "APPROVAL_TRUST_UNAVAILABLE",
+               "provenance": ctx.provenance, "ok": False}); return 2
+    bp = _baseline_path(cfg)
+    result = B.apply_proposal(res.proposal, baseline_path=bp, project_root=str(cfg.project_root),
+                              acting_principal=actor, trust_root=tr, ledger=led, policy=policy)
+    if not result.ok:
+        _emit({"command": "apply", "status": "FAILED", "issues": list(result.issues), "ok": False}); return 2
+    upd = B.mark_applied(res.proposal, result)
+    B.save_proposal(upd, proposal_path)
+    _emit({"command": "apply", "status": "APPLIED", "baseline_revision": result.baseline_revision,
+           "baseline_path": str(bp), "backup_path": result.backup_path,
+           "evidence_path": result.evidence_path, "ok": True})
+    return 0
 
 
 # ---- 3. Eight-Scenario Test Matrix ----
@@ -455,12 +646,17 @@ def diff_references(baseline_refs, current_refs):
 
 # ---- Main ----
 
+_OPT_KEYS = {"config", "manifest", "baseline-id", "proposal", "approval",
+             "actor", "action", "reason", "adjust", "out"}
+
+
 def _parse_opts(args):
-    """Minimal --config PATH / --manifest PATH parser (no external deps)."""
+    """Minimal --key VALUE parser (no external deps). Accepts the WP-02 lifecycle
+    options in addition to the legacy --config / --manifest."""
     opts = {}
     i = 0
     while i < len(args):
-        if args[i] in ("--config", "--manifest") and i + 1 < len(args):
+        if args[i].startswith("--") and args[i][2:] in _OPT_KEYS and i + 1 < len(args):
             opts[args[i][2:]] = args[i + 1]
             i += 2
         else:
@@ -477,14 +673,28 @@ if __name__ == "__main__":
         sys.exit(0 if init_baseline() else 3)
     elif cmd == "compare":
         sys.exit(compare_baseline(opts.get("config"), opts.get("manifest")))
+    elif cmd == "propose":
+        sys.exit(propose_baseline(opts.get("config"), opts.get("baseline-id", "baseline"), opts.get("out")))
+    elif cmd == "review":
+        sys.exit(review_proposal_cli(opts.get("config"), opts.get("proposal"),
+                                     opts.get("action", "submit"), opts.get("actor", "human"),
+                                     opts.get("reason", ""), opts.get("adjust")))
+    elif cmd == "approve":
+        sys.exit(approve_proposal_cli(opts.get("config"), opts.get("proposal"),
+                                      opts.get("approval"), opts.get("actor", "human")))
+    elif cmd == "apply":
+        sys.exit(apply_proposal_cli(opts.get("config"), opts.get("proposal"), opts.get("actor", "human")))
     elif cmd == "test":
         test_eight_scenarios()
         sys.exit(0)
     else:
-        print("Usage: python3 baseline-check.py [init|compare|test] [--config PATH] [--manifest PATH]")
-        print("  init     - APPROVAL_REQUIRED in P2-E.2 (formal write is P2-E.3; no file written)")
-        print("  compare  - Read-only lifecycle compare; needs --config (ProjectConfig) and")
-        print("             --manifest (trusted ScanManifest). Missing/corrupt/legacy/untrusted")
-        print("             input exits non-zero and never reports PASS.")
+        print("Usage: python3 baseline-check.py [init|compare|propose|review|approve|apply|test] [options]")
+        print("  init     - APPROVAL_REQUIRED (no formal write; AD-2 init flow is `propose`)")
+        print("  compare  - Read-only lifecycle compare; needs --config and --manifest.")
+        print("             Missing/corrupt/legacy/untrusted input exits non-zero, never PASS.")
+        print("  propose  - Generate a Baseline Proposal from the real scan (--config, --baseline-id, --out)")
+        print("  review   - submit|reject|adjust a proposal (--config, --proposal, --action, --actor, --adjust JSON)")
+        print("  approve  - Trusted HUMAN approval (--config, --proposal, --approval PATH, --actor)")
+        print("  apply    - Apply an approved proposal to the formal baseline (--config, --proposal, --actor)")
         print("  test     - Run legacy 8-scenario test matrix")
         sys.exit(2)

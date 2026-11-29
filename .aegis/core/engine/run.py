@@ -25,6 +25,7 @@ from .result import GovernanceResult, GateState, aggregate_gate
 from .risk import (assess_risk, identify_change_risk, resolve_change_evidence,
                    change_evidence_digest, load_risk_policy, RiskPolicyError, RiskTier)
 from .scheduler import schedule_checkers
+from .baseline_stage import run_baseline_compare
 
 
 def run_governance(config_path: Path, mode: str = "full",
@@ -54,9 +55,17 @@ def run_governance(config_path: Path, mode: str = "full",
                                  mode="ci", timeout=timeout, only=only,
                                  run_id=run_id, project_id=config.project_id,
                                  adopted_domains=list(config.governance.adopted_domains))
+    # WP-02 §F: real scan -> Artifact verification (scheduler) -> Scan Manifest ->
+    # Baseline Compare -> Finding aggregation -> Gate. Read-only w.r.t. the formal
+    # baseline; fail-closed when scan evidence is untrusted.
+    bl_stage = run_baseline_compare(config, project_root, outcomes, run_id,
+                                    mode=mode, only=only)
     overall = aggregate_gate(outcomes)
+    if bl_stage.block and overall != GateState.BLOCKED:
+        overall = GateState.BLOCKED
 
     issues: List[str] = []
+    issues.extend(bl_stage.issues)
     policy_blocked = False
     expected_change_digest = ""
     try:
@@ -119,10 +128,12 @@ def run_governance(config_path: Path, mode: str = "full",
                               outcomes, overall, tier, run_id=run_id)
     trace_id = make_trace_id(config.project_id, mode, evidence["config_digest"])
     evidence["trace_id"] = trace_id
+    evidence["baseline"] = bl_stage.to_evidence()
 
     return GovernanceResult(
         project_id=config.project_id, mode=mode, overall=overall,
         outcomes=tuple(outcomes), risk_tier=tier,
         approval_required=requirement.required,
         approval_satisfied=appr["satisfied"] if requirement.required else True,
+        findings=bl_stage.findings,
         evidence=evidence, trace_id=trace_id, issues=tuple(issues), run_id=run_id)
