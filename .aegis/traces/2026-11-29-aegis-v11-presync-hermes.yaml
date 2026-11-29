@@ -1,0 +1,97 @@
+trace_id: 2026-11-29-aegis-v11-presync-hermes
+task_id: aegis-v11-presync-integration-hardening
+agent: hermes
+date: "2026-11-29"
+risk_tier: high
+hard_triggers:
+  - "core engine modification (scheduler/run/baseline_stage)"
+  - "persisted data schema (formal Baseline + history versions)"
+  - "security-sensitive trust boundary (Trusted Runner / approval ledger)"
+task_context: docs/aegis-v1.1-wpe-task-context.md
+adr: .aegis/governance/adr/ADR-0013-final-acceptance-governance-closure.md
+card: PRE-SYNC INTEGRATION HARDENING (pasted_content_2026-11-29_11-47-09)
+base_remote_head: fbf39a7
+code_test_sha: 8045e23abf6ebcd744f87266dfd092d7a441ec00
+
+applied_rules:
+  - rule: EQ-04
+    effect: enforced
+    note: "artifact_paths.py / runtime_paths.py named real capabilities (single authoritative path map); no pass-through wrapper"
+  - rule: EQ-05
+    effect: enforced
+    note: "artifact_digest reuses core.finding.normalizer._artifact_digest; gate semantics stay in engine; no duplicated business validation"
+  - rule: EQ-06
+    effect: checked_passed
+    note: "no deletion/move/rename of historical Finding/Baseline/ADR/Trace/Artifact; nested .aegis/.aegis left untouched (WP-07 read-only)"
+  - rule: EQ-08
+    effect: enforced
+    note: "fail-closed everywhere: missing/corrupt artifact BLOCKED, untrusted scan blocks Baseline PASS, AI approve forbidden, narrowed incremental exemption only"
+  - rule: EQ-09
+    effect: enforced
+    note: "canonical 1628 tests 0 fail + 13 real E2E fixtures; unit-green NOT substituted for real main-chain integration"
+  - rule: EQ-10
+    effect: enforced
+    note: "Baseline APPLY atomic write + history retention + idempotent (no duplicate apply) + failure does not corrupt existing baseline"
+  - rule: EQ-11
+    effect: enforced
+    note: "Trusted Runner: secret never printed/argv, output redacted, protected dir owner/perm check, PUBLIC-only cross-boundary, fork-safe pull_request"
+  - rule: ARCH-002/003
+    effect: checked_passed
+    note: "core/trust + core/baseline additive leaf modules; no circular dependency; engine consumes via stable interface"
+checked_passed:
+  - "EQ-01 requirement clarity (card §1-§13 acceptance criteria)"
+  - "EQ-02 cohesion (one capability per submodule)"
+  - "EQ-15 no exceptions requested/granted"
+n_a_with_reason:
+  EQ-07: "no file exceeds review threshold by added responsibility; largest new module proposal.py 1009 LOC is a single cohesive lifecycle capability"
+  EQ-16: "no material debt introduced; round-2 items recorded in optimization-backlog.md, not silent debt"
+design_decisions:
+  - "single authoritative ARTIFACT_RELPATHS map sourced by registry + scripts + baseline consumers (no dual authority)"
+  - "legacy mis-declared paths recognition-only (LEGACY_DECLARED_RELPATHS), never silently read; stale legacy artifact quarantined"
+  - "NOT_ADOPTED domain applicable=False so clean full-registry aggregates PASS not SKIPPED; required core checkers unaffected"
+  - "narrowed baseline exemption: only incremental + BASELINE_NOT_INITIALIZED + SCAN_INCOMPLETE + no missues/build_issues; all other untrusted scans fail-closed"
+  - "Baseline approval reuses frozen approval_trust.py + trust_fixtures.py UNCHANGED; WP-05 builds on existing F1 boundary"
+  - "gitignore managed block = state/ + evidence/ only; assessments/ stays tracked (authoritative baseline home); idempotent non-clobbering merge"
+changed_files:
+  - "core/engine/artifact_paths.py (NEW, 73)"
+  - "core/engine/artifact.py (+18)"
+  - "core/engine/registry.py (+/-31)"
+  - "core/engine/runtime_paths.py (NEW/+6)"
+  - "core/engine/baseline_stage.py (NEW, 355)"
+  - "core/engine/run.py (+11)"
+  - "core/engine/scheduler.py (applicable fix)"
+  - "core/baseline/proposal.py (NEW, 1009)"
+  - "core/baseline/__init__.py (NEW, 38)"
+  - "core/install/scaffold.py (+43)"
+  - "core/trust/runner.py (NEW)"
+  - "scripts/aegis.py (+79)"
+  - "scripts/baseline-check.py (+226)"
+  - "scripts/aegis-trusted-runner.py (NEW)"
+  - "11 checker scripts (ARTIFACT_RELPATH sourcing)"
+  - "runners/github-actions/aegis-trusted-approval.yml (NEW)"
+  - "runners/local/ (NEW)"
+  - "tests/test_wp01..wp08 + test_e2e_fixtures.py (NEW)"
+  - "docs/ (delivery-report + §11 doc set)"
+verification_evidence:
+  - check: "canonical full suite"
+    command: "python3 -m unittest discover -s tests -t . (cwd=.aegis)"
+    result: "1628 tests, 1622 PASS / 0 FAIL / 0 ERROR / 6 SKIPPED, 171.592s, EXIT 0 @ 8045e23"
+  - check: "WP-05 trusted runner"
+    result: "tests.test_wp05_trusted_runner Ran 51 OK"
+  - check: "real E2E fixtures"
+    result: "tests.test_e2e_fixtures 13 OK (Fixture1 clean PASS/LOW, Fixture2 debt baseline lifecycle, Fixture3 clean hook rc0, Fixture4 6 fail-closed)"
+  - check: "real main-chain clean"
+    result: "aegis.py run --mode full -> overall PASS risk_tier LOW rc0, core-four PASS, baseline NOT_INITIALIZED"
+  - check: "real baseline lifecycle"
+    result: "debt FAIL rc2/14 findings -> propose rc0 -> unapproved apply blocked / AI approve rejected -> human approve+apply written -> COMPARE UNCHANGED:14 then NEW:4/NOT_COMPARABLE:2/UNCHANGED:12"
+  - check: "real pre-commit hook"
+    result: "install rc0 + real git commit rc0, AEGIS_GATE: PASS (clean commit not blocked)"
+  - check: "mirror consistency"
+    result: "github + gitee feature SHA == ea91ce1 (MIRROR_CONSISTENT=YES); main/tag untouched"
+exceptions: []
+issues:
+  - "GitHub Actions workflow static-checked only (yaml.safe_load + isolation asserts); not executed in real Actions env (needs protected environment)"
+  - "E2E depends on mtime freshness + real git; verified local only, CI cross-env stability pending"
+  - "external identity / KMS not connected; deployment steps in trusted-runner-manual.md"
+  - "nested .aegis/.aegis ownership unconfirmed; preserved + reported (WP-07), not opened/deleted"
+final_status: PASS

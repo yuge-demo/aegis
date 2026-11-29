@@ -1,0 +1,38 @@
+# Known Gaps — AEGIS v1.1 PRE-SYNC
+
+按卡 §11 要求明确区分：已实现 / 已测试 / 已通过真实 Fixture / 需要外部权限 / 仍未接入。
+
+## 已实现 + 已测试 + 已通过真实 Fixture
+- WP-01 统一 Artifact Contract（单一权威路径 + containment + 迁移识别）。
+- WP-02 审批闸门 Baseline 生命周期（PROPOSE/REVIEW/APPROVE/APPLY/COMPARE）+ 接入 run。
+- WP-03 Runtime Path Registry + 运行态隔离。
+- WP-04 脚手架 `.aegis/.gitignore` 幂等安全合并。
+- WP-06 ledger 并发/重放错误语义区分。
+- WP-08 真实 Java+MyBatis 四套 E2E Fixture（13 用例）+ 主链路 hook 修复。
+- 真实主链路：清洁项目 PASS/LOW、历史债务项目受控 Baseline 区分新增/历史、清洁提交 hook 放行、故障 fail-closed。
+- canonical 1628 测试 0 失败（详见 delivery-report §1）。
+
+## 已实现 + 已测试，但仅静态/本机验证（需真实环境复验）
+- **WP-05 GitHub Actions Trusted Runner 工作流**：仅 `yaml.safe_load` + 隔离结构静态断言，
+  **未在真实 GitHub Actions 环境执行**（需真实仓库 protected environment，本机无法 provision）。
+- **E2E 13 用例**：依赖 mtime 新鲜度与真实 git，仅本机多次全绿；CI/其他环境稳定性待真实 CI 验证。
+- canonical SKIPPED 计数在 6/7 间波动系环境相关 skip（`skipIf/skipUnless`），非测试不稳定。
+
+## 需要外部权限（本轮未接入，给出部署步骤）
+- **外部身份认证 / KMS**：Trusted Runner 保持未接入；部署步骤见 `docs/trusted-runner-manual.md`。
+- **GitHub protected environment `aegis-trusted`**：需仓库管理员配置环境保护规则与必需 reviewers。
+- **生产级可信审批端**：本地 Runner 仅作开发验证（DEV-ONLY 隔离强度），不冒充生产可信审批端。
+
+## 仍未接入 / 明确不做（本轮边界）
+- 第二轮优化（见 `optimization-backlog.md`）——本轮只解决运行阻塞与同步前必要问题。
+- budget-server / zichan-0324 业务同步——卡 §13 明确不做。
+- 嵌套 `.aegis/.aegis/` 归属未确认——保留并报告（WP-07），未打开、未删除。
+
+## 条件项（如需）
+- **Universal Governance Blueprint**：本轮无结构性蓝图变更（Runtime Path Registry 与
+  Artifact Contract 均为 additive，未改模块拓扑/依赖图），故标记 N/A，不新建蓝图文档。
+
+## 保护项状态
+- main `668b296` 未修改；Tag `aegis-v1.0.0` `220e326` 未移动；未合并/发布；
+  未触碰业务项目；历史 Finding/Baseline/ADR/Trace/Artifact 未删除。
+- 远端 main（github `39626a0`）与本地 snapshot 差异为既有状态，本轮仅推送 feature 分支，未修改远端 main/tag。

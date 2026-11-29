@@ -218,3 +218,55 @@ ordinary project config. R1-B only; no other governance module rebuilt.
 - F1 and F2 share the trust-boundary module (approval_trust.py); F3 is risk.py.
   External integration honestly distinguished (OB-18/19/20/21); GitHub server-side
   enforcement / remote CI evidence still pending (OB-15/16); no server settings modified.
+
+---
+
+## Addendum — PRE-SYNC Integration Hardening (WP-01…WP-08)
+
+- Status: Addendum implemented + tested; ChatGPT independent acceptance pending.
+- Date: 2026-11-29
+- Extends: R1–R5 / F1–F3 closure above. Builds on the SAME frozen trust boundary
+  (`approval_trust.py`, `trust_fixtures.py` UNCHANGED).
+- Card: PRE-SYNC INTEGRATION HARDENING. Code/test SHA `8045e23`; docs to `ea91ce1`.
+
+### Context
+The R1–R5 closure left real-project main-chain blockers: Registry artifact paths
+never matched production output (ARTIFACT_MISSING → BLOCKED on real Java+MyBatis);
+`baseline-check.py` was not wired into `aegis.py run` (`init_baseline` returned
+APPROVAL_REQUIRED/NOT_IMPLEMENTED); runtime `.aegis/state/` polluted change_digest;
+scaffold lacked idempotent gitignore; ledger concurrency errors were conflated;
+no deployable Trusted Runner package; nested `.aegis/.aegis/` ownership unconfirmed.
+
+### Decision (minimal, frozen-contract-preserving, each WP an independent commit)
+- **WP-01** Single authoritative `ARTIFACT_RELPATHS` map (`artifact_paths.py`) sourced
+  by registry + scripts + baseline consumers; containment validation; legacy paths
+  recognition-only (never silently read). Fixes arch/asset/health mis-declarations.
+- **WP-02** Approval-gated Baseline lifecycle PROPOSE→REVIEW→APPROVE→APPLY→COMPARE
+  (`core/baseline/proposal.py`, `baseline_stage.py`), wired read-only COMPARE into run.
+  AI self-approve forbidden; atomic apply + history retention + idempotent; untrusted
+  scan never PASSes Baseline; no-baseline → NOT_INITIALIZED.
+- **WP-03** Centralized Runtime Path Registry; runtime output excluded from
+  change_digest without hiding real config/source changes.
+- **WP-04** Idempotent non-clobbering `.aegis/.gitignore` managed block (state/,
+  evidence/); assessments/ stays tracked (authoritative baseline home).
+- **WP-05** Deployable Trusted Runner package (`core/trust/runner.py`, CLI, GitHub
+  Actions fork-safe workflow, local DEV-ONLY example, manual). PUBLIC-only cross-boundary;
+  secret never printed/argv; protected dir owner/perm checks.
+- **WP-06** Distinct ledger concurrency/replay error semantics (ALREADY_CONSUMED /
+  NONCE_REUSED / REVOKED / LEDGER_UNAVAILABLE / WRITE_FAILED); fail-closed unchanged.
+- **WP-07** Read-only nested `.aegis/.aegis/` ownership report; preserved, not deleted.
+- **WP-08** Real Java+MyBatis E2E fixtures (card §9, 13 tests) + main-chain fixes:
+  NOT_ADOPTED domain applicable=False (clean full-registry PASS not SKIPPED); narrowed
+  incremental baseline exemption (all other untrusted scans fail-closed).
+
+### Consequences (PRE-SYNC)
+- Full canonical regression: **1628 OK (skipped=6)**, 171.592s, exit 0 @ `8045e23`;
+  none removed. WP-05 51 OK; E2E 13 OK.
+- Real main-chain proven (no Mock): clean project PASS/LOW/rc0; debt project controlled
+  Baseline distinguishes NEW vs historical (UNCHANGED:14 → NEW:4/NOT_COMPARABLE:2/UNCHANGED:12);
+  clean commit hook rc0 (AEGIS_GATE: PASS); 6 fault injections fail-closed.
+- GitHub + Gitee feature SHA consistent (`ea91ce1`); main `668b296` / Tag `220e326` untouched.
+- Honest limits: GitHub Actions workflow static-checked only (not run in real Actions);
+  external identity/KMS not connected; E2E local-verified. See `docs/known-gaps.md`,
+  `docs/optimization-backlog.md`. Round-2 explicitly NOT started (card §13).
+- Trace: `traces/2026-11-29-aegis-v11-presync-hermes.yaml`.

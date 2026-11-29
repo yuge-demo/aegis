@@ -129,3 +129,19 @@ hook 输出: AEGIS_GATE: PASS   （未错误阻止正常提交）
 1. 停止开发。2. 不进入第二轮。3. 不同步 budget-server / zichan-0324。4. 完整测试报告（本文件）。5. 真实 Java+MyBatis 主链路运行结果（§3）。6. Baseline 生命周期运行结果（§3 Fixture 2）。7. 最终 Git SHA（见交付回执）。8. 交 ChatGPT 独立验收。
 
 **不允许再以单元测试全部通过作为完整交付的替代**——本报告同时附真实主链路集成证据。
+
+## 9. 交付文件索引（卡 §11）
+
+| 文件 | 状态 |
+|---|---|
+| `docs/aegis-v1.1-presync-delivery-report.md` | 本测试报告 |
+| `docs/artifact-contract.md` | WP-01 Artifact Contract |
+| `docs/baseline-lifecycle.md` | WP-02 Baseline 生命周期 |
+| `docs/installation-gitignore.md` | WP-04 Installation / Gitignore |
+| `docs/trusted-runner-manual.md` | WP-05 Trusted Runner 使用手册 |
+| `docs/known-gaps.md` | 已实现/已测试/真实Fixture/需外部权限/仍未接入 分级 |
+| `docs/optimization-backlog.md` | 第二轮 backlog（本轮不做） |
+| `docs/commit-list.md` | 工作包提交清单 |
+| `traces/2026-11-29-aegis-v11-presync-hermes.yaml` | Development Trace |
+| `governance/adr/ADR-0013-...md` | PRE-SYNC addendum（保留 R1–R5 原文） |
+| Universal Governance Blueprint | N/A（本轮无结构性蓝图变更，additive） |
