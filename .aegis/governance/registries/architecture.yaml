@@ -1,0 +1,66 @@
+# AEGIS v1.1 WP-A — EXAMPLE module role registry (ADR-0012)
+#
+# OPT-IN template. Copy this file into a project at
+#   <project_root>/.aegis/governance/registries/architecture.yaml
+# (or pass --registry PATH) and populate `modules` from the project's verified
+# module topology (cfg.modules[].module_id). Until then the checker reports
+# SKIPPED for projects without a registry.
+#
+# Rules of the road:
+# - Every key under `modules` MUST be a module_id declared in aegis-project.yaml.
+# - `role` is any non-empty string. Candidate generic roles: Application,
+#   Domain, Infrastructure, Integration, Shared, Entry — but CUSTOM roles are
+#   first-class: declare them in a custom policy and point `role_policy` at it.
+# - `responsibilities` missing/empty -> advisory finding (a module should state
+#   what it owns). `public_interfaces` lists the types the module exposes.
+# - `adr` links the declaration to architecture decision records (ADR ids).
+# - `snapshot` (optional) points at a prior declaration snapshot for drift
+#   detection; default when omitted:
+#   .aegis/assessments/architecture/architecture-snapshot.yaml
+# - Direction/cycle checks run over the DECLARED graph
+#   (cfg.modules[].allowed_dependencies) adjudicated by the role policy.
+#
+# This example ships with an EMPTY active module map so it never asserts
+# unverified project topology (policies/architecture-rules.yaml: do not define
+# module boundaries until verified against source and project requirements).
+
+version: 1
+
+# Optional overrides (project-root-relative paths):
+# role_policy: .aegis/governance/role-policy.yaml
+# snapshot: .aegis/assessments/architecture/architecture-snapshot.yaml
+
+# ADRs governing this registry as a whole:
+adr: [ADR-0012]
+
+modules: {}
+
+# Example populated form (fictional project; uncomment and adapt):
+# modules:
+#   web:
+#     role: Entry
+#     responsibilities:
+#       - HTTP controllers, request/response mapping, input validation
+#     public_interfaces:
+#       - com.example.web.api.OrderApi
+#     adr: [ADR-0012]
+#   app:
+#     role: Application
+#     responsibilities:
+#       - Order use-case orchestration and transaction boundaries
+#     public_interfaces:
+#       - com.example.app.IOrderService
+#     adr: [ADR-0012]
+#   domain:
+#     role: Domain
+#     responsibilities:
+#       - Order aggregate rules and domain ports
+#     public_interfaces:
+#       - com.example.domain.OrderRepository
+#     adr: [ADR-0012]
+#   infra:
+#     role: Infrastructure
+#     responsibilities:
+#       - MyBatis persistence adapters implementing domain ports
+#     public_interfaces: []
+#     adr: [ADR-0012]

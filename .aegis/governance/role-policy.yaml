@@ -1,0 +1,52 @@
+# AEGIS v1.1 WP-A — Generic module role dependency policy (ADR-0012)
+#
+# This is the SHIPPED DEFAULT policy used by scripts/arch-role-check.py when a
+# project's role registry does not declare its own `role_policy` override.
+# It is a WHITELIST of legal role -> role dependency edges over the DECLARED
+# module graph (cfg.modules[].allowed_dependencies):
+#
+#   - an edge listed below            -> legal
+#   - both roles known, edge absent   -> ARCH-002 direction violation (blocking)
+#   - a role unknown to this policy   -> UNKNOWN finding (fail-closed, never PASS)
+#
+# "Known" roles = the `roles` list plus every endpoint appearing in
+# allowed_edges. Projects are NOT forced into this architecture: define CUSTOM
+# roles and ship a custom policy, referenced from the registry's `role_policy`
+# field (project-root-relative). This file is generic governance guidance, not
+# a project decision; project-specific deviations belong in the project's own
+# policy + ADRs.
+#
+# Candidate generic roles: Application, Domain, Infrastructure, Integration,
+# Shared (Shared/Platform), Entry (Entry/Interface).
+#
+# Direction rationale (dependency rule: source code dependencies point inward
+# toward stable abstractions; outer layers implement/serve inner layers):
+#   Entry          -> Application, Shared   (adapters drive use cases)
+#   Application    -> Domain, Shared        (use cases orchestrate the domain)
+#   Infrastructure -> Domain, Shared        (implements domain ports; NEVER the
+#                                            reverse — Domain stays outward-free)
+#   Integration    -> Application, Shared   (external system adapters)
+#   Domain         -> (nothing outward)     (pure business core)
+#   Shared         -> (nothing outward)     (stable platform kernel)
+
+version: 1
+policy_id: aegis.generic_role_policy
+
+roles:
+  - Application
+  - Domain
+  - Infrastructure
+  - Integration
+  - Shared
+  - Entry
+
+allowed_edges:
+  - {from: Entry, to: Application}
+  - {from: Entry, to: Shared}
+  - {from: Application, to: Domain}
+  - {from: Application, to: Shared}
+  - {from: Infrastructure, to: Domain}
+  - {from: Infrastructure, to: Shared}
+  - {from: Integration, to: Application}
+  - {from: Integration, to: Shared}
+  # Domain and Shared intentionally have NO outward edges.
