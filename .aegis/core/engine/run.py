@@ -50,7 +50,8 @@ def run_governance(config_path: Path, mode: str = "full",
     }
     outcomes = schedule_checkers(reg, scripts_dir, project_root, technology,
                                  mode="ci", timeout=timeout, only=only,
-                                 run_id=run_id, project_id=config.project_id)
+                                 run_id=run_id, project_id=config.project_id,
+                                 adopted_domains=list(config.governance.adopted_domains))
     overall = aggregate_gate(outcomes)
 
     issues: List[str] = []

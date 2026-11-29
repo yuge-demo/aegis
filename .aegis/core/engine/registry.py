@@ -27,6 +27,9 @@ class CheckerSpec:
     # scan-type checkers must not PASS on a zero-file scan (WP-H fail-closed).
     scan_checker: bool = False
     artifact_relpath: Optional[str] = None
+    # R3: project registry file whose presence signals adoption of this domain.
+    # None for intrinsic core checkers (their `required` flag governs them).
+    adopted_registry_relpath: Optional[str] = None
     description: str = ""
 
     def applicable(self, technology: Dict[str, Any]) -> bool:
@@ -101,26 +104,50 @@ def default_registry() -> CheckerRegistry:
 DOMAIN_SPECS = [
     CheckerSpec("arch_role", "arch-role-check.py", args=("scan",), required=False,
                 artifact_relpath=".aegis/assessments/architecture/architecture-scan.json",
+                adopted_registry_relpath=".aegis/governance/registries/architecture.yaml",
                 description="Module role model / dependency direction / drift (ARCH-001/002)"),
     CheckerSpec("business", "business-check.py", args=("scan",), required=False,
                 artifact_relpath=".aegis/assessments/business/business-scan.json",
+                adopted_registry_relpath=".aegis/governance/registries/business.yaml",
                 description="Business invariant registry / state machine / ownership (WP-B)"),
     CheckerSpec("contract", "contract-check.py", args=("scan",), required=False,
                 artifact_relpath=".aegis/assessments/contract/contract-scan.json",
+                adopted_registry_relpath=".aegis/governance/registries/contract.yaml",
                 description="Interface & contract breaking-change / consumer impact (WP-C)"),
     CheckerSpec("quality", "quality-check.py", args=("scan",), required=False,
                 artifact_relpath=".aegis/assessments/quality/quality-scan.json",
+                adopted_registry_relpath=".aegis/governance/registries/quality.yaml",
                 description="Change coupling / hotspots / quality trend (WP-D)"),
     CheckerSpec("debt", "debt-check.py", args=("scan",), required=False,
                 artifact_relpath=".aegis/assessments/debt/debt-scan.json",
+                adopted_registry_relpath=".aegis/governance/registries/debt.yaml",
                 description="Technical-debt lifecycle / reintroduction / exceptions (WP-E)"),
     CheckerSpec("security", "security-check.py", args=("scan",), required=False,
                 artifact_relpath=".aegis/assessments/security/security-scan.json",
+                adopted_registry_relpath=".aegis/governance/registries/security.yaml",
                 description="Secrets / generic advisories / migration risk (WP-F)"),
     CheckerSpec("behavior", "exception-check.py", args=("scan",), required=False,
                 artifact_relpath=".aegis/assessments/behavior/exception-scan.json",
+                adopted_registry_relpath=".aegis/governance/registries/exceptions.yaml",
                 description="Exception lifecycle / AI self-approval guard (WP-G)"),
 ]
+
+
+def is_adopted(spec: CheckerSpec, project_root: Any,
+               adopted_domains: Optional[Any] = None) -> bool:
+    """R3: adoption is a PROJECT governance decision, never the agent's.
+
+    A domain is adopted when the project explicitly declares it in
+    governance.adopted_domains OR its registry file is present. Intrinsic core
+    checkers (no adopted_registry_relpath) are governed by `required`, not this.
+    `required` (intrinsic) and `adopted` (project opt-in) stay separate semantics.
+    """
+    if spec.adopted_registry_relpath is None:
+        return False
+    if adopted_domains and spec.checker_id in adopted_domains:
+        return True
+    from pathlib import Path
+    return (Path(project_root) / spec.adopted_registry_relpath).is_file()
 
 
 def full_registry() -> CheckerRegistry:

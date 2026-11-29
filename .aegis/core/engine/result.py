@@ -72,6 +72,8 @@ class CheckerOutcome:
     started_at: Optional[str] = None
     completed_at: Optional[str] = None
     artifact_digest: Optional[str] = None
+    # R3: project-declared adoption (separate from intrinsic `required`).
+    adopted: Optional[bool] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -95,6 +97,7 @@ class CheckerOutcome:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "artifact_digest": self.artifact_digest,
+            "adopted": self.adopted,
         }
 
 

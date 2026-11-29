@@ -151,6 +151,7 @@ class Governance:
 
     mode: str = "observe"
     applicable_profiles: Tuple[str, ...] = ()
+    adopted_domains: Tuple[str, ...] = ()
     baseline_path: Optional[Path] = None
     exceptions_path: Optional[Path] = None
     checker_settings: Mapping[str, Any] = field(default_factory=dict)
@@ -162,6 +163,7 @@ class Governance:
         return {
             "mode": self.mode,
             "applicable_profiles": list(self.applicable_profiles),
+            "adopted_domains": list(self.adopted_domains),
             "baseline_path": str(self.baseline_path) if self.baseline_path is not None else None,
             "exceptions_path": str(self.exceptions_path) if self.exceptions_path is not None else None,
             "checker_settings": thaw(self.checker_settings),

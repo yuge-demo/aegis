@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .artifact import new_run_id, quarantine_artifact, verify_artifact
-from .registry import CheckerRegistry, CheckerSpec
+from .registry import CheckerRegistry, CheckerSpec, is_adopted
 from .result import CheckerOutcome, GateState, GATE_PRECEDENCE
 
 _GATE_CLASSIFY = None
@@ -88,19 +88,33 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
                 technology: Dict[str, Any], mode: str = "ci",
                 timeout: int = 120, run_id: Optional[str] = None,
                 run_start_ts: Optional[float] = None,
-                project_id: str = "") -> CheckerOutcome:
+                project_id: str = "",
+                adopted_domains: Optional[List[str]] = None) -> CheckerOutcome:
     run_id = run_id or new_run_id()
     run_start_ts = run_start_ts if run_start_ts is not None else time.time()
+    # R3: adoption (project config) is separate from intrinsic `required`; an
+    # adopted domain is fail-closed (effective required) even though its spec
+    # stays required=False to preserve the frozen opt-in registry contract.
+    adopted = is_adopted(spec, project_root, adopted_domains)
+    eff_req = spec.required or adopted
     base = dict(checker_id=spec.checker_id, required=spec.required,
-                run_id=run_id, project_id=project_id or None)
+                run_id=run_id, project_id=project_id or None, adopted=adopted)
 
     if not spec.applicable(technology):
         return CheckerOutcome(state=GateState.SKIPPED, applicable=False,
                               reason="NOT_APPLICABLE", **base)
 
+    # R3: a project-declared adopted domain whose registry is missing is BLOCKED
+    # (adoption without its governance configuration is untrustworthy).
+    if adopted and spec.adopted_registry_relpath and not (
+            project_root / spec.adopted_registry_relpath).is_file():
+        return CheckerOutcome(state=GateState.BLOCKED,
+                              reason="ADOPTED_REGISTRY_MISSING",
+                              command=spec.script, **base)
+
     script_path = scripts_dir / spec.script
     if not script_path.is_file():
-        state = GateState.BLOCKED if spec.required else GateState.SKIPPED
+        state = GateState.BLOCKED if eff_req else GateState.SKIPPED
         return CheckerOutcome(state=state, reason="TOOL_MISSING",
                               command=spec.script, **base)
 
@@ -118,13 +132,13 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               timeout=timeout, cwd=str(project_root), env=env)
     except subprocess.TimeoutExpired:
-        state = GateState.BLOCKED if spec.required else GateState.UNKNOWN
+        state = GateState.BLOCKED if eff_req else GateState.UNKNOWN
         return CheckerOutcome(state=state, reason="EXECUTION_TIMEOUT",
                               elapsed_ms=int((time.time() - start) * 1000),
                               started_at=_iso(start), completed_at=_iso(time.time()),
                               command=" ".join(cmd), **base)
     except OSError as exc:
-        state = GateState.BLOCKED if spec.required else GateState.UNKNOWN
+        state = GateState.BLOCKED if eff_req else GateState.UNKNOWN
         return CheckerOutcome(state=state, reason=f"EXECUTION_FAILED:{exc}",
                               started_at=_iso(start), completed_at=_iso(time.time()),
                               command=" ".join(cmd), **base)
@@ -166,7 +180,7 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
     # subprocess exited non-zero (no trustworthy evidence either way); an
     # optional one may not PASS/REVIEW on untrustworthy evidence.
     if art_issues:
-        if spec.required:
+        if eff_req:
             state = _worse(state, GateState.BLOCKED)
             reason = "ARTIFACT_UNTRUSTED:" + ",".join(art_issues)
         elif state in (GateState.PASS, GateState.REVIEW):
@@ -193,7 +207,8 @@ def schedule_checkers(registry: CheckerRegistry, scripts_dir: Path,
                       mode: str = "ci", timeout: int = 120,
                       only: Optional[List[str]] = None,
                       run_id: Optional[str] = None,
-                      project_id: str = "") -> List[CheckerOutcome]:
+                      project_id: str = "",
+                      adopted_domains: Optional[List[str]] = None) -> List[CheckerOutcome]:
     """Run all applicable checkers (or a named subset) under one run identity."""
     run_id = run_id or new_run_id()
     run_start_ts = time.time()
@@ -203,5 +218,16 @@ def schedule_checkers(registry: CheckerRegistry, scripts_dir: Path,
             continue
         outcomes.append(run_checker(spec, scripts_dir, project_root,
                                     technology, mode, timeout, run_id=run_id,
-                                    run_start_ts=run_start_ts, project_id=project_id))
+                                    run_start_ts=run_start_ts, project_id=project_id,
+                                    adopted_domains=adopted_domains))
+    # R3: a requested or adopted checker with no legal registration is BLOCKED
+    # (unknown checker), never silently dropped or turned into a false PASS.
+    known = {s.checker_id for s in registry.all()}
+    unknown = [cid for cid in (only or []) if cid not in known]
+    unknown += [cid for cid in (adopted_domains or [])
+                if cid not in known and cid not in unknown]
+    for cid in unknown:
+        outcomes.append(CheckerOutcome(
+            checker_id=cid, state=GateState.BLOCKED, required=True,
+            reason="UNKNOWN_CHECKER", run_id=run_id, project_id=project_id or None))
     return outcomes

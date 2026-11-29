@@ -477,6 +477,7 @@ def load_config(config_path: Any, *, check_environment: bool = False) -> ConfigR
     governance = Governance(
         mode=gov.get("mode", "observe"),
         applicable_profiles=tuple(gov.get("applicable_profiles", [])),
+        adopted_domains=tuple(gov.get("adopted_domains", [])),
         baseline_path=Path(baseline_path),
         exceptions_path=Path(exceptions_path),
         checker_settings=_materialize_checker_settings(schema, gov.get("checker_settings", {})),

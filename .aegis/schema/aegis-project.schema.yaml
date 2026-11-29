@@ -197,6 +197,16 @@ fields:
         required: false
         default: []
         items: {type: string, min_length: 1}
+      adopted_domains:
+        # R3: project-declared adoption of opt-in governance domains (checker_ids,
+        # e.g. [business, contract, quality]). Adoption is a project governance
+        # decision, never the executing agent's. An adopted domain whose checker
+        # or registry is missing is BLOCKED (fail-closed), not silently SKIPPED.
+        # A domain is also treated as adopted when its registry file is present.
+        type: list
+        required: false
+        default: []
+        items: {type: string, min_length: 1}
       baseline_path:
         # Resolved RELATIVE TO project root. P1 does not create the baseline.
         type: path
