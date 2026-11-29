@@ -1,102 +1,64 @@
-# AEGIS WP-05 — Trusted Runner reference workflow (HIGH/CRITICAL approvals).
+# AEGIS WP-05 FINAL P0-B — TRUSTED gate workflow (workflow_run, default-branch authority).
 #
-# STEP ISOLATION CONTRACT (docs/trusted-runner-manual.md):
-#   job `agent`        — untrusted agent work. NO `environment:`, NO secrets
-#                        expression anywhere in this job. The agent can only
-#                        produce PUBLIC artifacts (changed files / diff).
-#   job `trusted-gate` — protected environment `aegis-trusted` (required
-#                        reviewers + environment-scoped secrets). The runner
-#                        secret lives ONLY here. This job runs deterministic
-#                        runner + engine code, NEVER agent code.
+# WORKFLOW SOURCE ISOLATION (the P0-B fix, devil's-advocate T7.1 / T6.4):
+#   This workflow is triggered by `workflow_run`, NOT `pull_request`. GitHub
+#   always executes the DEFAULT-branch version of a `workflow_run` workflow
+#   definition, so a PR that edits this file cannot change what runs here. The
+#   trusted gate's authority is therefore independent of the current PR.
 #
-# TRUSTED SOURCE CONTRACT (FINAL WP-05 P0 fix):
-#   The trusted-gate job checks out the AEGIS Trusted Runner Core at a
-#   PROTECTED ref / explicit Git SHA (`vars.AEGIS_TRUSTED_CORE_REF`), NEVER the
-#   default PR merge ref. Everything this job EXECUTES — runner CLI, engine,
-#   checker commands in `.aegis/aegis-project.yaml`, hooks, build scripts —
-#   comes from that trusted checkout. PR source is fetched SEPARATELY into the
-#   isolated `pr-source-data/` directory and is treated strictly as scan DATA:
-#   it is never executed, never sourced, and never used as the config/script
-#   authority. A fail-closed guard (verify-trusted-source.sh) refuses to run if
-#   the trusted core resolved to PR code or the trusted ref is unset. Human
-#   environment approval does NOT substitute for trusted-source verification.
+#   The upstream `aegis-pr-scan` workflow (pull_request) is UNTRUSTED: it runs
+#   PR code with no secrets and only publishes PUBLIC scan data. This gate:
+#     * validates the upstream run's provenance fail-closed (repository_id,
+#       head_sha, conclusion, head_repository) BEFORE consuming anything;
+#     * checks out the AEGIS Trusted Core at a PROTECTED ref/SHA
+#       (vars.AEGIS_TRUSTED_CORE_REF), never PR code;
+#     * downloads the upstream artifact into an ISOLATED dir outside the
+#       workspace and accepts ONLY whitelisted data filenames (no scripts, no
+#       traversal, no symlinks) — the artifact is DATA, never executed;
+#     * fetches PR source into pr-source-data/ strictly as scan DATA;
+#     * runs the deterministic trusted engine with the dual-root contract:
+#       AEGIS_SOURCE_ROOT=pr-source-data (untrusted scan target),
+#       AEGIS_RUNTIME_ROOT=runner.temp/... (isolated artifacts/evidence).
 #
-# What crosses the job boundary: PUBLIC artifacts only (upload/download
-# artifact). The runner secret never enters the agent job, never appears in
-# artifacts, outputs or logs (GitHub masks registered secrets; the CLI also
-# redacts and never accepts secrets in argv).
-#
-# Trigger is `pull_request` (NOT `pull_request_target`): fork PR code runs
-# without any secret access by GitHub's own guarantee. A PR that edits this
-# workflow file cannot grant itself trust: the secret is scoped to the
-# protected environment and trust authority is the HMAC attestation, not the
-# workflow text.
+#   The runner secret lives ONLY in this protected environment `aegis-trusted`
+#   (required reviewers + environment-scoped secrets). Human approval is NOT a
+#   substitute for provenance / trusted-source verification.
 #
 # One-time repository setup (manual: GitHub Actions deployment):
-#   1. Settings -> Environments -> New environment `aegis-trusted`;
-#      enable "Required reviewers" (human approval gate).
+#   1. Settings -> Environments -> `aegis-trusted`; enable "Required reviewers".
 #   2. Environment secret  AEGIS_TRUST_RUNNER_SECRET        (openssl rand -hex 32)
-#   3. Environment variable AEGIS_TRUST_APPROVER_PUBLIC_KEYS
-#      JSON: {"<key_id>": {"public_key": "<64-hex Ed25519 PUBLIC key>"}}
-#      PUBLIC keys from your Approval Issuer / IdP — never private seeds, and
-#      never read from a repo file the agent could edit.
-#   4. Environment variable AEGIS_TRUSTED_CORE_REF — a PROTECTED branch name or
-#      explicit commit SHA holding the trusted AEGIS core. NEVER a PR ref.
-#   5. Least privilege: workflow + jobs request only `contents: read`.
+#   3. Environment variable AEGIS_TRUST_APPROVER_PUBLIC_KEYS (PUBLIC Ed25519 keys)
+#   4. Environment variable AEGIS_TRUSTED_CORE_REF — PROTECTED branch / explicit
+#      SHA holding the trusted AEGIS core. NEVER a PR ref.
+#   5. Branch protection: mark THIS workflow's job as the required check, pinned
+#      to the default branch (a PR cannot satisfy it by editing workflow text).
+#   6. Least privilege: contents: read + actions: read (download upstream art).
 name: aegis-trusted-approval
 
 on:
-  pull_request:
+  workflow_run:
+    workflows: ["aegis-pr-scan"]
+    types: [completed]
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  # ------------------------------------------------------------------ #
-  # AGENT job — untrusted. No protected environment, no secrets in scope.
-  # ------------------------------------------------------------------ #
-  agent:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Agent step (untrusted; runner secrets are NOT accessible here)
-        # Replace with your coding agent. This job has no `environment:` and
-        # no secrets expression, so AEGIS_TRUST_RUNNER_SECRET is out of scope.
-        # The agent may write code/artifacts but cannot mint trust.
-        run: |
-          mkdir -p agent-out
-          git diff --name-only "origin/${{ github.base_ref }}...HEAD" \
-            > agent-out/changed-files.txt || true
-          git diff "origin/${{ github.base_ref }}...HEAD" \
-            > agent-out/change.diff || true
-
-      - name: Publish PUBLIC proposal artifacts (no secrets, no trust material)
-        uses: actions/upload-artifact@v4
-        with:
-          name: agent-proposal
-          path: agent-out/
-
-  # ------------------------------------------------------------------ #
-  # TRUSTED job — protected environment; trusted core + runner secret + engine.
-  # Executes ONLY trusted-core code. PR content is isolated scan data.
-  # ------------------------------------------------------------------ #
   trusted-gate:
-    needs: agent
     runs-on: ubuntu-latest
     environment: aegis-trusted   # protected: required reviewers + scoped secrets
     permissions:
       contents: read
+      actions: read
     env:
-      # runner.temp is OUTSIDE the checked-out project workspace: the engine
-      # rejects in-project trust files (load_trust_context fail-closed).
       AEGIS_TRUST_DIR: ${{ runner.temp }}/aegis-trust
+      AEGIS_RUNTIME_ROOT: ${{ runner.temp }}/aegis-runtime
+      UPSTREAM_DIR: ${{ runner.temp }}/upstream-data
     steps:
-      # (1) Trusted core at a PROTECTED ref/SHA — NOT the default PR merge ref.
+      # (1) Trusted core at a PROTECTED ref/SHA — never PR code. Under
+      #     workflow_run the default checkout is the default branch; we still
+      #     pin the protected trusted core explicitly.
       - name: Checkout TRUSTED AEGIS core (protected ref/SHA, never PR merge)
         uses: actions/checkout@v4
         with:
@@ -108,23 +70,45 @@ jobs:
       - name: Verify trusted core source is not PR code (fail-closed)
         env:
           AEGIS_TRUSTED_CORE_REF: ${{ vars.AEGIS_TRUSTED_CORE_REF }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_MERGE_SHA: ""
         run: bash .aegis/runners/github-actions/verify-trusted-source.sh
 
-      # (3) PUBLIC agent artifacts — scan DATA only (changed-files / diff).
-      - name: Download PUBLIC agent artifacts (scan data only)
+      # (3) Fail-closed workflow_run provenance: same repository, successful
+      #     upstream conclusion, non-empty head_sha, head_repository matches.
+      #     Refuses cross-repo / fork / failed / empty provenance (T6.4).
+      - name: Verify workflow_run provenance (fail-closed)
+        env:
+          WR_RUN_ID: ${{ github.event.workflow_run.id }}
+          WR_REPO_ID: ${{ github.event.workflow_run.repository_id }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          EXPECTED_REPO_ID: ${{ github.repository_id }}
+          EXPECTED_REPO: ${{ github.repository }}
+        run: bash .aegis/runners/github-actions/verify-workflow-run.sh
+
+      # (4) Upstream PUBLIC artifact into an ISOLATED dir OUTSIDE the workspace.
+      #     Locked to the verified upstream run id. DATA only — never executed.
+      - name: Download upstream artifact (isolated, run-id locked, data only)
         uses: actions/download-artifact@v4
         with:
           name: agent-proposal
-          path: agent-out/
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/upstream-data
 
-      # (4) PR source into an ISOLATED data dir. DATA ONLY — never executed,
-      #     never sourced, never the config/script authority. No secret in scope.
+      # (5) Accept ONLY whitelisted data filenames; reject traversal/symlinks/
+      #     scripts. Missing required data => fail-closed (T6.1 / T7.4).
+      - name: Validate upstream artifact is pure data (fail-closed)
+        run: bash .aegis/runners/github-actions/validate-upstream-artifact.sh "$UPSTREAM_DIR"
+
+      # (6) PR source into an ISOLATED data dir. DATA ONLY — never executed,
+      #     never sourced, never the config/script authority.
       - name: Fetch PR source into ISOLATED data dir (data only, never executed)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           path: pr-source-data
           fetch-depth: 1
           persist-credentials: false
@@ -137,8 +121,6 @@ jobs:
 
       - name: Trusted runner — generate protected PUBLIC bundle
         env:
-          # Approver PUBLIC keys come from the PROTECTED environment variable,
-          # not from any agent-editable repo file.
           AEGIS_TRUST_APPROVER_PUBLIC_KEYS: ${{ vars.AEGIS_TRUST_APPROVER_PUBLIC_KEYS }}
         run: |
           python3 .aegis/scripts/aegis-trusted-runner.py gen-bundle \
@@ -156,26 +138,21 @@ jobs:
             --bundle "$AEGIS_TRUST_DIR/trust-bundle.json" \
             --out "$AEGIS_TRUST_DIR/attestation.txt"
 
-      - name: Gate — deterministic TRUSTED engine only (PR content is data, never executed)
+      - name: Gate — deterministic TRUSTED engine scans UNTRUSTED PR source (dual-root)
         env:
-          # The gate receives the attested PUBLIC bundle + attestation, and the
-          # protected secret DIRECTLY from the environment secret store — never
-          # through an agent-controllable channel. Only trusted-core engine runs.
-          # Config + scripts are from the TRUSTED checkout (step 1), NOT PR code.
           AEGIS_TRUST_PROVIDER_FILE: ${{ runner.temp }}/aegis-trust/trust-bundle.json
           AEGIS_TRUST_RUNNER_SECRET: ${{ secrets.AEGIS_TRUST_RUNNER_SECRET }}
+          # Dual-root: scan the untrusted PR source; isolate artifacts/evidence.
+          AEGIS_SOURCE_ROOT: ${{ github.workspace }}/pr-source-data
         run: |
           AEGIS_TRUST_PROVIDER_ATTESTATION="$(cat "$AEGIS_TRUST_DIR/attestation.txt")"
           export AEGIS_TRUST_PROVIDER_ATTESTATION
-          AEGIS_TRUST_OWNER_UID="$(id -u)"   # runner uid owns the protected files
+          AEGIS_TRUST_OWNER_UID="$(id -u)"
           export AEGIS_TRUST_OWNER_UID
-          # HIGH/CRITICAL without a valid human approval => exit 4 (BLOCKED).
-          # PR change evidence is passed as DATA (--changed-files / --diff-file);
-          # the trusted config's checker commands run, never PR-defined commands.
-          # To consume a human-signed approval issued out-of-band, add:
-          #   --approval path/to/approval.json
+          # Config + scripts are from the TRUSTED checkout (step 1), NOT PR code.
+          # PR change evidence is DATA from the validated isolated upstream dir.
           python3 .aegis/scripts/aegis.py run \
             --config .aegis/aegis-project.yaml \
-            --changed-files agent-out/changed-files.txt \
-            --diff-file agent-out/change.diff \
+            --changed-files "$UPSTREAM_DIR/changed-files.txt" \
+            --diff-file "$UPSTREAM_DIR/change.diff" \
             --json

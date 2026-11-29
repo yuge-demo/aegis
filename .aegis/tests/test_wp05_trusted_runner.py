@@ -46,6 +46,7 @@ from core.engine.run import run_governance  # noqa: E402
 
 CLI = AEGIS / "scripts" / "aegis-trusted-runner.py"
 WORKFLOW = AEGIS / "runners" / "github-actions" / "aegis-trusted-approval.yml"
+PR_SCAN = AEGIS / "runners" / "github-actions" / "aegis-pr-scan.yml"
 
 CONFIG = """schema_version: 1
 project:
@@ -640,27 +641,35 @@ class TestWorkflowIsolation(unittest.TestCase):
         cls.data = yaml.safe_load(cls.text)
 
     def test_agent_job_no_environment_no_secrets(self):
-        agent = self.data["jobs"]["agent"]
+        # P0-B: the untrusted agent job lives in the pull_request PR-scan workflow.
+        pr = yaml.safe_load(PR_SCAN.read_text(encoding="utf-8"))
+        agent = pr["jobs"]["agent"]
         self.assertNotIn("environment", agent)
         self.assertNotIn("secrets.", yaml.dump(agent))
 
     def test_trusted_job_protected_environment_and_order(self):
         gate = self.data["jobs"]["trusted-gate"]
         self.assertEqual(gate["environment"], "aegis-trusted")
-        self.assertEqual(gate["needs"], "agent")
+        # P0-B: workflow_run gate has no in-workflow `needs` (upstream is a
+        # separate workflow); provenance is validated by the fail-closed guard.
         names = [s.get("name", "") for s in gate["steps"]]
         self.assertTrue(any("ledger" in n for n in names))
         self.assertTrue(any("attestation" in n for n in names))
         self.assertTrue(any(n.startswith("Gate") for n in names))
 
     def test_least_privilege_permissions(self):
-        self.assertEqual(self.data["permissions"], {"contents": "read"})
+        # actions: read is required to download the upstream run artifact.
+        self.assertEqual(self.data["permissions"],
+                         {"contents": "read", "actions": "read"})
         for job in self.data["jobs"].values():
-            self.assertEqual(job["permissions"], {"contents": "read"})
+            self.assertEqual(job["permissions"],
+                             {"contents": "read", "actions": "read"})
 
-    def test_trigger_is_pull_request_not_target(self):
+    def test_trigger_is_workflow_run_not_pr(self):
+        # P0-B: trusted gate authority is the default-branch workflow_run version.
         on = self.data.get("on", self.data.get(True))
-        self.assertIn("pull_request", on)
+        self.assertIn("workflow_run", on)
+        self.assertNotIn("pull_request", on)
         self.assertNotIn("pull_request_target", on)
 
     def test_protected_paths_outside_workspace(self):

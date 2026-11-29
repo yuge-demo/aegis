@@ -1,18 +1,22 @@
-"""WP-05 FINAL — Trusted workflow security boundary tests.
+"""WP-05 FINAL P0-B — Trusted workflow source-isolation tests (workflow_run).
 
-Covers the P0 fix (untrusted PR code must never enter the trusted job):
-  * trusted-gate checks out a PROTECTED core ref/SHA, never the PR merge ref;
-  * no default (ref-less) checkout in the trusted job;
-  * agent job has no secrets / no protected environment;
-  * the trusted job never executes PR source (scripts/config from trusted core);
-  * PR files cannot override the trusted core (isolated data dir);
-  * runner secret never enters public artifacts;
-  * trigger is pull_request (not pull_request_target) + protected environment,
-    so an unauthorized workflow edit cannot grant itself trust;
-  * fail-closed trusted-source guard (REAL local subprocess in a git repo);
-  * missing Trusted Runner => HIGH/CRITICAL BLOCKED (REAL engine subprocess).
+The trusted gate's authority must be independent of the current PR. Architecture:
+  * aegis-pr-scan.yml      — `pull_request`, UNTRUSTED agent prep, no secrets /
+                             no environment, publishes PUBLIC data only.
+  * aegis-trusted-approval.yml — `workflow_run` (default-branch authority), the
+                             protected trusted gate. A PR editing workflow text
+                             cannot change what runs here (T7.1).
 
-These are additive; the 1628 historical tests are preserved unchanged.
+Covers:
+  * trusted gate triggers on workflow_run (not pull_request / pull_request_target);
+  * trusted core checkout pins the protected ref/SHA, never PR merge;
+  * PR source isolated to pr-source-data (data only), ref = workflow_run.head_sha;
+  * dual-root: AEGIS_SOURCE_ROOT=pr-source-data, AEGIS_RUNTIME_ROOT isolated;
+  * upstream artifact downloaded to an isolated dir + validated as pure data;
+  * agent (PR) job has no secrets / no protected environment;
+  * runner secret only in the trusted job, from the store;
+  * REAL fail-closed guards: trusted-source, workflow_run provenance, artifact data;
+  * REAL engine: missing Trusted Runner => HIGH/CRITICAL BLOCKED.
 """
 import os
 import shutil
@@ -25,8 +29,12 @@ from pathlib import Path
 import yaml
 
 AEGIS = Path(__file__).resolve().parent.parent
-WORKFLOW = AEGIS / "runners" / "github-actions" / "aegis-trusted-approval.yml"
-GUARD = AEGIS / "runners" / "github-actions" / "verify-trusted-source.sh"
+RUNNERS = AEGIS / "runners" / "github-actions"
+WORKFLOW = RUNNERS / "aegis-trusted-approval.yml"
+PR_SCAN = RUNNERS / "aegis-pr-scan.yml"
+GUARD = RUNNERS / "verify-trusted-source.sh"
+WR_GUARD = RUNNERS / "verify-workflow-run.sh"
+ART_GUARD = RUNNERS / "validate-upstream-artifact.sh"
 AEGIS_CLI = AEGIS / "scripts" / "aegis.py"
 
 CONFIG = """schema_version: 1
@@ -57,33 +65,45 @@ def _checkout_steps(job):
 
 
 def _core_checkouts(job):
-    """Checkouts that land in the trusted workspace (not the isolated PR dir)."""
     return [s for s in _checkout_steps(job)
             if s.get("with", {}).get("path") != "pr-source-data"]
 
 
-class TestWorkflowSecurityBoundary(unittest.TestCase):
+def _gate_step(job):
+    return [s for s in job["steps"] if s.get("name", "").startswith("Gate")][0]
+
+
+class TestWorkflowRunBoundary(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         cls.gate = cls.data["jobs"]["trusted-gate"]
-        cls.agent = cls.data["jobs"]["agent"]
+        cls.pr = yaml.safe_load(PR_SCAN.read_text(encoding="utf-8"))
+        cls.agent = cls.pr["jobs"]["agent"]
+
+    def test_trusted_gate_triggers_on_workflow_run(self):
+        on = self.data.get("on", self.data.get(True))
+        self.assertIn("workflow_run", on)
+        self.assertNotIn("pull_request", on)
+        self.assertNotIn("pull_request_target", on)
+        wr = on["workflow_run"]
+        self.assertIn("aegis-pr-scan", wr["workflows"])
+        self.assertIn("completed", wr["types"])
+
+    def test_pr_scan_triggers_on_pull_request_not_target(self):
+        on = self.pr.get("on", self.pr.get(True))
+        self.assertIn("pull_request", on)
+        self.assertNotIn("pull_request_target", on)
 
     def test_trusted_core_checkout_pins_protected_ref(self):
         cores = _core_checkouts(self.gate)
-        self.assertTrue(cores, "trusted job must checkout a trusted core")
+        self.assertTrue(cores)
         for s in cores:
-            ref = s.get("with", {}).get("ref", "")
-            self.assertIn("AEGIS_TRUSTED_CORE_REF", ref,
-                          "trusted core must pin the protected ref/SHA variable")
+            self.assertIn("AEGIS_TRUSTED_CORE_REF", s.get("with", {}).get("ref", ""))
 
     def test_no_default_pr_merge_checkout_in_trusted_job(self):
-        # Every checkout in the trusted job must specify an explicit ref; a
-        # ref-less actions/checkout under pull_request defaults to the PR merge.
         for s in _checkout_steps(self.gate):
-            self.assertTrue(s.get("with", {}).get("ref"),
-                            "trusted-job checkout must not default to PR merge ref")
-        # The core checkout specifically must not reference the PR.
+            self.assertTrue(s.get("with", {}).get("ref"))
         for s in _core_checkouts(self.gate):
             self.assertNotIn("pull_request", s["with"]["ref"])
 
@@ -98,26 +118,38 @@ class TestWorkflowSecurityBoundary(unittest.TestCase):
         for s in self.gate["steps"]:
             run = s.get("run", "")
             for bad in forbidden:
-                self.assertNotIn(bad, run,
-                                 f"trusted job must not execute PR source: {bad}")
-        # Executed scripts/config come from the trusted workspace core.
-        gate_step = [s for s in self.gate["steps"]
-                     if s.get("name", "").startswith("Gate")][0]
-        self.assertIn(".aegis/scripts/aegis.py", gate_step["run"])
-        self.assertIn("--config .aegis/aegis-project.yaml", gate_step["run"])
+                self.assertNotIn(bad, run)
+        gs = _gate_step(self.gate)
+        self.assertIn(".aegis/scripts/aegis.py", gs["run"])
+        self.assertIn("--config .aegis/aegis-project.yaml", gs["run"])
 
-    def test_pr_cannot_override_trusted_core(self):
-        # PR source is isolated to its own data dir; the core ref is protected.
+    def test_pr_source_isolated_data_dir_workflow_run_head(self):
         pr_checkouts = [s for s in _checkout_steps(self.gate)
                         if s.get("with", {}).get("path") == "pr-source-data"]
-        self.assertTrue(pr_checkouts, "PR source must be fetched into an isolated dir")
+        self.assertTrue(pr_checkouts)
         for s in pr_checkouts:
-            self.assertIn("pull_request", s["with"]["ref"])
+            self.assertIn("workflow_run.head_sha", s["with"]["ref"])
         for s in _core_checkouts(self.gate):
             self.assertNotIn("pull_request", s["with"]["ref"])
 
+    def test_dual_root_scan_and_runtime_isolation(self):
+        gs = _gate_step(self.gate)
+        self.assertIn("pr-source-data", gs["env"]["AEGIS_SOURCE_ROOT"])
+        # runtime root isolated outside the workspace (runner.temp).
+        self.assertIn("runner.temp", self.gate["env"]["AEGIS_RUNTIME_ROOT"])
+
+    def test_upstream_artifact_isolated_and_validated(self):
+        dl = [s for s in self.gate["steps"]
+              if str(s.get("uses", "")).startswith("actions/download-artifact")]
+        self.assertTrue(dl)
+        for s in dl:
+            self.assertIn("workflow_run.id", str(s["with"].get("run-id", "")))
+            self.assertIn("runner.temp", str(s["with"].get("path", "")))
+        names = [s.get("name", "") for s in self.gate["steps"]]
+        self.assertTrue(any("Validate upstream artifact" in n for n in names))
+        self.assertTrue(any("Verify workflow_run provenance" in n for n in names))
+
     def test_runner_secret_absent_from_public_artifacts(self):
-        # Agent publishes only agent-out/ (public); no trust dir, no secret.
         uploads = [s for s in self.agent["steps"]
                    if str(s.get("uses", "")).startswith("actions/upload-artifact")]
         self.assertTrue(uploads)
@@ -125,24 +157,16 @@ class TestWorkflowSecurityBoundary(unittest.TestCase):
             self.assertEqual(s["with"]["path"], "agent-out/")
         self.assertNotIn("AEGIS_TRUST_DIR", yaml.dump(self.agent))
         self.assertNotIn("secrets.", yaml.dump(self.agent))
-        # Secret expression appears only in the trusted job, from the store.
         self.assertIn("secrets.AEGIS_TRUST_RUNNER_SECRET", yaml.dump(self.gate))
-
-    def test_trigger_pull_request_not_target(self):
-        on = self.data.get("on", self.data.get(True))
-        self.assertIn("pull_request", on)
-        self.assertNotIn("pull_request_target", on)
 
     def test_trusted_job_protected_environment_secret_from_store(self):
         self.assertEqual(self.gate["environment"], "aegis-trusted")
-        gate_step = [s for s in self.gate["steps"]
-                     if s.get("name", "").startswith("Gate")][0]
-        secret = gate_step["env"]["AEGIS_TRUST_RUNNER_SECRET"]
-        self.assertIn("secrets.", secret)  # from store, not a hardcoded literal
+        secret = _gate_step(self.gate)["env"]["AEGIS_TRUST_RUNNER_SECRET"]
+        self.assertIn("secrets.", secret)
 
 
 class TestTrustedSourceGuard(unittest.TestCase):
-    """REAL local execution of the fail-closed guard in a throwaway git repo."""
+    """REAL local execution of the fail-closed trusted-source guard."""
 
     def setUp(self):
         self.repo = Path(tempfile.mkdtemp(prefix="hermes-wp05-guard-"))
@@ -189,6 +213,101 @@ class TestTrustedSourceGuard(unittest.TestCase):
                        "PR_HEAD_SHA": "0" * 40, "PR_MERGE_SHA": "1" * 40})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("AEGIS_TRUST_SOURCE_OK", p.stdout)
+
+
+class TestWorkflowRunGuard(unittest.TestCase):
+    """REAL fail-closed workflow_run provenance guard (T6.4)."""
+
+    GOOD = {
+        "WR_RUN_ID": "12345", "WR_REPO_ID": "999", "WR_HEAD_SHA": "a" * 40,
+        "WR_HEAD_REPO": "org/repo", "WR_CONCLUSION": "success",
+        "EXPECTED_REPO_ID": "999", "EXPECTED_REPO": "org/repo",
+    }
+
+    def _run(self, **over):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("WR_", "EXPECTED_"))}
+        env.update(self.GOOD)
+        env.update(over)
+        return subprocess.run(["bash", str(WR_GUARD)], capture_output=True,
+                              text=True, env=env)
+
+    def test_accepts_valid_provenance(self):
+        p = self._run()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("AEGIS_WORKFLOW_RUN_OK", p.stdout)
+
+    def test_refuses_empty_run_id(self):
+        p = self._run(WR_RUN_ID="")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("AEGIS_WORKFLOW_RUN_REFUSED", p.stderr)
+
+    def test_refuses_empty_head_sha(self):
+        p = self._run(WR_HEAD_SHA="")
+        self.assertEqual(p.returncode, 1)
+
+    def test_refuses_cross_repository(self):
+        p = self._run(WR_REPO_ID="111")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("repository_id mismatch", p.stderr)
+
+    def test_refuses_fork_head_repository(self):
+        p = self._run(WR_HEAD_REPO="attacker/repo")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("fork refused", p.stderr)
+
+    def test_refuses_failed_upstream(self):
+        p = self._run(WR_CONCLUSION="failure")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("conclusion", p.stderr)
+
+
+class TestUpstreamArtifactGuard(unittest.TestCase):
+    """REAL fail-closed upstream-artifact data validation (T6.1 / T7.4)."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="hermes-wp05-art-"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        (self.dir / "changed-files.txt").write_text("a.java\n", encoding="utf-8")
+        (self.dir / "change.diff").write_text("diff\n", encoding="utf-8")
+
+    def _run(self):
+        return subprocess.run(["bash", str(ART_GUARD), str(self.dir)],
+                              capture_output=True, text=True)
+
+    def test_accepts_whitelisted_flat_data(self):
+        p = self._run()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("AEGIS_UPSTREAM_ARTIFACT_OK", p.stdout)
+
+    def test_refuses_missing_required(self):
+        (self.dir / "change.diff").unlink()
+        p = self._run()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("missing", p.stderr)
+
+    def test_refuses_non_whitelisted_script(self):
+        (self.dir / "evil.sh").write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+        p = self._run()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("non-whitelisted", p.stderr)
+
+    def test_refuses_symlink(self):
+        os.symlink("/etc/passwd", str(self.dir / "link.txt"))
+        p = self._run()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("symlink", p.stderr)
+
+    def test_refuses_subdirectory(self):
+        (self.dir / "nested").mkdir()
+        p = self._run()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("subdirectory", p.stderr)
+
+    def test_refuses_missing_dir(self):
+        p = subprocess.run(["bash", str(ART_GUARD), str(self.dir / "nope")],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1)
 
 
 class TestMissingRunnerBlocks(unittest.TestCase):

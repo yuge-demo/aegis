@@ -1,0 +1,49 @@
+# AEGIS WP-05 FINAL P0-B — UNTRUSTED PR scan-preparation workflow.
+#
+# This is the ONLY workflow that runs on `pull_request`. It executes PR code
+# (the coding agent) but has NO protected environment and NO secrets anywhere,
+# so GitHub's own guarantee keeps fork PR code away from trust material. Its
+# sole job is to prepare PUBLIC scan data and upload it as an artifact.
+#
+# The TRUSTED gate lives in a SEPARATE workflow (aegis-trusted-approval.yml)
+# triggered by `workflow_run`. A `workflow_run` workflow always executes the
+# DEFAULT-branch version of its definition, so a PR that edits this file (or
+# the trusted gate file) cannot change what the trusted gate runs. This is the
+# P0-B fix for devil's-advocate T7.1: gate-result integrity no longer depends
+# on PR-editable workflow text.
+#
+# What this workflow publishes: PUBLIC changed-files / diff + a small JSON
+# manifest of the PR head SHA. NO trust material, NO secrets, NO ledger.
+name: aegis-pr-scan
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Agent step (untrusted; runner secrets are NOT accessible here)
+        # Replace with your coding agent. No `environment:` and no secrets
+        # expression in this job, so AEGIS_TRUST_RUNNER_SECRET is out of scope.
+        run: |
+          mkdir -p agent-out
+          git diff --name-only "origin/${{ github.base_ref }}...HEAD" \
+            > agent-out/changed-files.txt || true
+          git diff "origin/${{ github.base_ref }}...HEAD" \
+            > agent-out/change.diff || true
+
+      - name: Publish PUBLIC proposal artifacts (no secrets, no trust material)
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-proposal
+          path: agent-out/
