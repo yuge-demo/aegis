@@ -1,0 +1,51 @@
+# AEGIS v1.1 WP-D — Code-Quality Governance registry (EXAMPLE / template).
+#
+# Opt-in: copy this file into a project at
+#   <project_root>/.aegis/governance/registries/quality.yaml
+# and run: python3 .aegis/scripts/quality-check.py scan --config <aegis-project.yaml>
+#
+# Absent registry  -> SKIPPED (exit 0).   Malformed registry -> BLOCKED (exit 4).
+# Git unavailable / empty history / corrupt baseline -> UNKNOWN (exit 3), never PASS.
+#
+# Observe posture (workflows/code-health-assessment.md): every shipped default is
+# ADVISORY. Promote a signal to `blocking` (exit 2) only after the project has
+# observed its baseline and understands the false-positive rate.
+#
+# Re-baselining: delete .aegis/assessments/quality/quality-baseline.json.
+# A regression KEEPS the old baseline until metrics recover or it is deleted.
+
+version: 1
+checker: quality
+settings:
+  # Centerpiece: change coupling from real git history.
+  change_coupling:
+    enabled: true
+    max_commits: 500            # analysis window: most recent N non-merge commits
+    min_cochange_commits: 3     # pair must co-change in >= N commits
+    min_support: 0.0            # optional: cochanges / min(changes_a, changes_b)
+    cross_module_severity: advisory   # promote to `blocking` after observation
+  # Files with high change frequency.
+  hotspots:
+    enabled: true
+    min_changes: 5
+    top: 20                     # reported cap; baseline tracks the full count
+    severity: advisory
+  # Bounded heuristic duplicate-block signal (NOT a full clone detector).
+  duplication:
+    enabled: true
+    min_block_lines: 6
+    min_block_tokens: 30
+    severity: advisory
+  # Branching-keyword density per function (NOT LOC, NOT cyclomatic complexity).
+  # Never a mechanical file-splitting mandate — a cohesion review signal.
+  complexity:
+    enabled: true
+    max_branch_density: 0.30
+    min_function_lines: 8
+    severity: advisory
+  # Prior-metrics snapshot + trend comparison.
+  baseline:
+    enabled: true
+    path: .aegis/assessments/quality/quality-baseline.json
+    regression_severity: advisory     # promote to `blocking` after observation
+    tolerance: 0.0                    # relative growth tolerated per metric
