@@ -37,3 +37,28 @@
 - 未修改任何业务项目、生产数据、真实凭据。
 - 未修改其他会话未提交文件（`.aegis/.aegis/` 保持未跟踪）。
 - 未改 afid1 算法、冻结的 core/finding、gate-check 分类契约、既有 Hook/CI 契约。
+
+## F. FINAL ACCEPTANCE FIX（R1–R5）关闭的验收缺口
+- **R1 关闭**：风险硬触发器不再由调用方手动传入——`identify_change_risk` 证据驱动 floor，
+  Agent 不可降级；策略 fail-closed（缺失/损坏/重复 Key/未知档位/空策略→BLOCKED，绝不产出
+  可信 LOW）；CLI 完整绑定 ApprovalRecord，HIGH/CRITICAL 必须 HUMAN，AI 自批/伪造/过期/
+  范围不符拒绝。
+- **R2 关闭**：Scheduler 不再误用固定位置历史 Artifact——run_id + 运行前隔离（保留历史）+
+  新鲜度/身份/完整性/execution_status/扫描数验证；不可信证据永不 PASS；11 checker 统一交付
+  契约，写失败→BLOCKED（删除 security-check WARNING-后成功退出路径）；证据包/Trace 含 run_id。
+- **R3 关闭**：已采纳域 Checker 缺失不再静默 SKIPPED——采纳由项目治理配置决定，
+  已采纳+缺失/失败/损坏→BLOCKED，未采纳→SKIPPED，未知 checker→BLOCKED；required/adopted 分离。
+- **R4 关闭**：注册表解析不一致——10 类注册表统一经 core loader 安全入口（重复 Key/递归
+  Alias/BOM/语法/结构/版本/未知字段/类型/文件错误）fail-closed，不转空配置 PASS。
+- **R5 部分关闭**：本地 Hook/CI 已代码级+真实运行验证（喂暂存证据、传播退出码、fail-closed、
+  保护用户 Hook、证据上传）。**GitHub 服务端强制仍待管理员授权**（见下 G）。
+
+## G. 仍受外部权限限制（R5-C，未冒充完成）
+- GitHub classic branch protection / Required Status Checks / 管理员绕过：**无 gh auth，
+  匿名读取 401，未确认**。Repository rulesets 匿名可读 = `[]`（确认无 ruleset）。
+- 服务端保护的实际启用需仓库 Admin 授权；完整方案/权限/目标分支/验证方法见
+  `final-acceptance-fix/github-protection-report.md`。本轮**未修改任何服务端设置**。
+- 远程 GitHub Actions CI 实际运行证据本轮未取得（CI 模板已代码级验证）。
+
+> D4 更新：opt-in 域现支持 `governance.adopted_domains` 显式采纳；已采纳域缺失组件→BLOCKED
+> （不再静默 SKIPPED）。未采纳域仍 SKIPPED（不产生假 PASS），安装引导仍列 Backlog OB-13。

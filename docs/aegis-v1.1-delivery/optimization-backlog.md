@@ -19,6 +19,9 @@
 | OB-12 | Pyright LSP 连字符脚本 import 解析告警（环境性） | 仅 IDE 体验，运行时已验证 | 统一 sys.path bootstrap / 包化脚本 | 低 |
 | OB-13 | 领域注册表 opt-in，未配置项目该域不治理 | 采用引导不足 | 安装时按栈推荐注册表脚手架 | 中 |
 | OB-14 | 质量/影响启发式准确率未校准 | 误报率未知 | 用真实项目样本校准阈值 | 中 |
+| OB-15 | GitHub 服务端保护未启用（rulesets 确认无；classic protection 无 auth 未确认） | 本地 Hook/CI 不等于服务端强制 | 管理员授权后按 github-protection-report.md 启用 branch protection/ruleset + required check `aegis` | 高 |
+| OB-16 | 远程 GitHub Actions CI 实际运行证据未取得 | CI 模板仅代码级验证 | 推送触发后采集真实 job 运行/证据上传记录 | 中 |
+| OB-17 | CI 审批来源未集成 | HIGH/CRITICAL 变更在 CI 要求审批证据（exit 4 fail-closed） | 接入审批记录供给（如绑定 ApprovalRecord 来源） | 中 |
 
 ## 本轮已立即解决（非 Backlog，符合"不能延期"清单）
 - Gate 静默放行风险：scheduler fail-closed（缺工具/崩溃/超时/零扫描→BLOCKED，非 PASS），6 态语义齐全，真实测试。
@@ -26,3 +29,14 @@
 - 核心行为错误：WP-H 零值短路缺陷（`scanned_files==0` 被当 falsy）已修为显式 `is None` 三级回退。
 - 兼容性：default_registry 核心四冻结契约保持不变（test_engine.py:74 原样通过）；新增 full_registry 不破坏既有。
 - 关键测试缺失：B4 `<foreach>`/复杂 `<trim>` 收尾 + 数量口径 103+19=122 已补（349f880）。
+
+## FINAL ACCEPTANCE FIX（R1–R5）本轮已立即解决（非 Backlog）
+- R1 风险自降绕过审批：证据驱动 floor + 策略 fail-closed + 绑定 HUMAN 审批（AI 自批拒绝）。
+- R2 旧 Artifact 伪造 PASS：run_id 隔离 + 新鲜度/身份/完整性验证 + 写失败 BLOCKED。
+- R3 已采纳域静默跳过：采纳由项目配置决定，缺失/失败/损坏→BLOCKED，未知 checker→BLOCKED。
+- R4 注册表解析不一致：统一 core loader 安全入口，重复 Key/递归 Alias 等 fail-closed。
+- R5 本地 Hook/CI 契约：喂暂存证据、退出码传播、fail-closed、保护用户 Hook、证据上传。
+- 证据包/Trace 现携带 run_id + trace_id（de06bc6），CI 上传证据可追溯到具体执行。
+
+> 仍留 Backlog：OB-13（opt-in 采用引导）；新增 OB-15（GitHub 服务端保护启用，待管理员授权）；
+> OB-16（远程 CI 实际运行证据）；OB-17（CI 审批来源集成，HIGH/CRITICAL 变更的审批证据供给）。

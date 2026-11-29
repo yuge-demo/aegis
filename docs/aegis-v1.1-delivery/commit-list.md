@@ -22,3 +22,18 @@
 > 交付文档提交（docs/aegis-v1.1-delivery/*）在第 12 之后追加，见最终 HEAD。
 > 历史已推送范围（上一轮）：`cf3cc1c..63beb21`（B1–B4，827→834）。
 > 提交纪律：按名单 `git add`，绕开其他会话未跟踪 `.aegis/.aegis/`；无临时文件/运行状态/测试产物混入。
+
+## FINAL ACCEPTANCE FIX（R1–R5，基线 667679c → HEAD de06bc6）
+
+| # | 提交 SHA | 整改 | 验证 |
+|---|---|---|---|
+| 13 | `56576ebfb8e3d6423559640c21747164a9a16d08` | R1 风险识别+人工审批闭环 | test_r1_risk_approval 36 OK；exception 50 OK |
+| 14 | `c17d87749937e97313e297a1feb41c6a3f392333` | R2 统一引擎证据可信度 | test_r2_evidence 22 OK；11 checker 1021 OK |
+| 15 | `bc964dcc6e51a23646c334d8957c686fe8c3f985` | R3 治理域采纳 vs 缺失区分 | test_r3_adoption 10 OK（42 子测） |
+| 16 | `bdb73698a841c0db9b284f111d7d1cb8c8461877` | R4 注册表统一安全解析 | test_r4_registry_parse 17 OK；697 OK |
+| 17 | `56beb4303add506d10bf2b24af2d3a06fb5d76e1` | R5 Hook/CI/GitHub 门禁 | test_r5_gates 18 OK |
+| 18 | `de06bc604d4ec2ab58d17132d7028bef90bfbcac` | R2 补：证据包 run_id+trace_id | 真实 CLI 17/17 PASS |
+
+> 统一全量回归：**1366 OK (skipped=6)**，104.014s，exit 0（基线 1267，+99，无删减）。
+> ADR-0013；交付报告见 `final-acceptance-fix/`。main=`39626a0` 未动；aegis-v1.0.0 Tag 未动。
+> 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪（diff 命中 0）。
