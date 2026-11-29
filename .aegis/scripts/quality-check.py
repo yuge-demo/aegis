@@ -154,7 +154,7 @@ def discover_source_files(cfg) -> list:
     Excludes generated/VCS/governance directories and every declared test root.
     Returns sorted (project-relative POSIX path, absolute Path) pairs.
     """
-    root = Path(cfg.project_root).resolve()
+    root = Path(cfg.scan_root).resolve()
     test_roots = []
     for module in cfg.modules:
         for test_root in module.test_roots:

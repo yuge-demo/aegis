@@ -953,6 +953,7 @@ def scan_project(config_path: Path):
     cfg_result = load_config(str(config_path))
     cfg = cfg_result.config
     project_root = Path(cfg.project_root).resolve() if cfg else Path(os.getcwd()).resolve()
+    scan_root = Path(cfg.scan_root).resolve() if cfg else Path(os.getcwd()).resolve()
     structure = []
     findings = []
     reasons = []
@@ -1004,7 +1005,7 @@ def scan_project(config_path: Path):
                        findings, structure, cfg_result)
 
     # discover Maven topology (informational; module ownership is config-driven)
-    maven = discover_maven(project_root)
+    maven = discover_maven(scan_root)
     topology = [{"path": rel, "artifact_id": n["artifact_id"],
                  "packaging": n["packaging"], "is_aggregator": n["is_aggregator"],
                  "modules": n["modules"], "parse_error": n["parse_error"]}
@@ -1034,12 +1035,12 @@ def scan_project(config_path: Path):
                 if optional:
                     sf("MAPPER_ROOT_OPTIONAL_MISSING",
                        f"module {m.module_id}: optional mapper_root absent: "
-                       f"{_rel(rp, project_root)}", module=m.module_id)
+                       f"{_rel(rp, scan_root)}", module=m.module_id)
                 else:
                     required_missing.append((m.module_id, rp))
                     sf("MAPPER_ROOT_MISSING",
                        f"module {m.module_id}: required mapper_root does not exist: "
-                       f"{_rel(rp, project_root)}", module=m.module_id)
+                       f"{_rel(rp, scan_root)}", module=m.module_id)
                 continue
             for x in sorted(rp.rglob("*.xml")):
                 if set(x.parts) & {"target", "build"}:   # skip build output
@@ -1055,13 +1056,13 @@ def scan_project(config_path: Path):
     # mapper_root covers -> MAPPER_UNASSIGNED (a cross-module WRITE there must
     # never be silently ignored). Ordinary XML is not flagged.
     unassigned = []
-    for cand in _discover_resource_mappers(java_modules, project_root):
+    for cand in _discover_resource_mappers(java_modules, scan_root):
         if cand in file_owners:
             continue
         if _is_mapper_xml(cand):
             unassigned.append(cand)
     for cand in sorted(unassigned, key=str):
-        rel = _rel(cand, project_root)
+        rel = _rel(cand, scan_root)
         sf("MAPPER_UNASSIGNED",
            f"{rel}: MyBatis mapper XML not covered by any module mapper_roots",
            file=rel)
@@ -1089,7 +1090,7 @@ def scan_project(config_path: Path):
     # F-37 Phase 2: resolve includes against the global index, then classify.
     for xpath, owners in sorted(file_owners.items(), key=lambda kv: str(kv[0])):
         scanned_files += 1
-        rel = _rel(xpath, project_root)
+        rel = _rel(xpath, scan_root)
         if len(owners) > 1:
             sf("MODULE_AMBIGUOUS",
                f"{rel}: claimed by multiple modules "
@@ -1280,7 +1281,7 @@ def scan_project(config_path: Path):
     if required_missing or unassigned:
         if required_missing:
             reasons.append("required mapper_root(s) missing: " + ", ".join(
-                f"{mid}:{_rel(rp, project_root)}" for mid, rp in required_missing))
+                f"{mid}:{_rel(rp, scan_root)}" for mid, rp in required_missing))
         if unassigned:
             reasons.append(f"{len(unassigned)} MyBatis mapper XML file(s) "
                            f"not assignable to any module mapper_roots")

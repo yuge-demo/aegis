@@ -1,0 +1,449 @@
+{
+  "review": "devil's-advocate / 双根 + workflow_run 压测",
+  "repo": "/Users/lianyu_1/GHXXB/aegis",
+  "path_note": "所有引用路径相对 .aegis/；行号为本次只读核查所得",
+  "headline": "当前工作流最大的虚假 PASS 不是配置注入，而是：checker 根本不扫 PR 源码（扫的是可信 checkout 自身），风险证据完全由不可信 agent artifact 决定，且审批 ledger 每个 job 重建。双根若只把 project_root 换成 source_root 而不拆分 config/registry/artifact 权威，会把 PR yaml 变成执行权威。以下 26 条均落到代码 hook 点。",
+  "threats": [
+    {
+      "id": "T1.1",
+      "category": "1-PR配置覆盖执行权威",
+      "title": "双根朴素实现会让 PR yaml 成为所有 checker 的 --config 权威",
+      "attack_scenario": "run_checker 固定传 --config project_root/.aegis/aegis-project.yaml 且 cwd=project_root。若双根把 project_root 直接替换为 source_root，PR 的 yaml 成为权威：设 technology.java.enabled=false → 全部核心 checker SKIPPED(applicable=False) → aggregate SKIPPED → CLI exit 0（绿色）。",
+      "defended": "partial",
+      "evidence": [
+        "core/engine/scheduler.py:132-140 (cmd --config project_root/... ; cwd=project_root)",
+        "core/engine/scheduler.py:104-106 (NOT_APPLICABLE→SKIPPED, applicable=False)",
+        "scripts/aegis.py:51 (SKIPPED→exit 0)",
+        "core/engine/run.py:44 (project_root=Path(config.project_root)，无独立 source_root 参数)",
+        "core/loader.py:420-421 (project_root 由 config 文件目录+project.root 推导)",
+        "runners/github-actions/aegis-trusted-approval.yml:177-178 (现状用可信 config，已防)",
+        "scripts/mapper-check.py:955 / scripts/contract-check.py:489-503 (checker 从 cfg.project_root 取权威)"
+      ],
+      "minimal_mitigation": "给 run_governance/run_checker 增加显式 source_root 参数：config/registries/baseline/exceptions 永远从可信 project_root 加载；扫描路径=source_root+可信 config 的模块声明；禁止从 source_root 读任何 governance 字段。不要复用 project_root 一词承载两个根。"
+    },
+    {
+      "id": "T1.2",
+      "category": "1-PR配置覆盖执行权威",
+      "title": "governance 策略字段是合法 YAML 的旁路开关：baseline.enabled / baseline_path / adopted_domains",
+      "attack_scenario": "若这些字段来自 PR config（或 project_root 指向 source_root）：checker_settings.baseline.enabled=false → baseline 比较整体 DISABLED 且不 block；baseline_path 可写任意绝对路径（无 containment）指向 PR 伪造 baseline，使全部 findings 变 historical/RESOLVED；adopted_domains+预置 registry 文件可操纵采纳判定。",
+      "defended": "no",
+      "evidence": [
+        "core/engine/baseline_stage.py:203-205 (enabled=False→_disabled，无 block)",
+        "core/engine/baseline_stage.py:208-214 (baseline_path 绝对路径直接采用，无 containment)",
+        "core/engine/registry.py:143-157 (is_adopted 读 project_root 下 registry 文件)",
+        "core/engine/scheduler.py:110-114 (ADOPTED_REGISTRY_MISSING 判定同样基于 project_root)"
+      ],
+      "minimal_mitigation": "策略字段只读可信根；baseline_path 强制 trusted-root 前缀白名单+resolve containment；在 loader 语义校验中把『可改变 gate 行为的字段』列为仅可信根可写。"
+    },
+    {
+      "id": "T1.3",
+      "category": "1-BuildCommand/Node/Shell",
+      "title": "gate-check 的 npm run test 以 cwd 为执行根；env 全量继承含 runner secret",
+      "attack_scenario": "gate-check.py ROOT=os.getcwd()，run_build_check 执行 npm run test cwd=ROOT。若 cwd/扫描根是 PR 树，PR 的 package.json scripts=任意代码执行；scheduler env=dict(os.environ) 会把 AEGIS_TRUST_RUNNER_SECRET 等传给子进程。引擎本体不执行 config.build.commands（argv 仅数据，已防），但 legacy gate-check 路径与任何『在扫描根跑 build』的实现会破防。",
+      "defended": "partial",
+      "evidence": [
+        "scripts/gate-check.py:17-19 (ROOT=os.getcwd())",
+        "scripts/gate-check.py:74-89 (npm run test, cwd=ROOT)",
+        "core/engine/scheduler.py:134 (env=dict(os.environ) 全量继承)",
+        "core/loader.py:8,452-459 与 core/models.py:82-85 (commands 仅 argv 数据，不执行——已防)",
+        "core/validator.py:282-286 (argv 仅 sanity 校验)"
+      ],
+      "minimal_mitigation": "禁止在 source_root 执行任何 build/test；如必须，隔离沙箱+最小 env（显式剔除 AEGIS_TRUST_* 与 PATH 注入面）；scheduler 子进程 env 改为白名单。"
+    },
+    {
+      "id": "T1.4",
+      "category": "1-Hook/PythonImport",
+      "title": "pre-commit hook 用项目内 lock 文件定位 AEGIS_HOME → 恶意仓库可劫持 core 执行路径",
+      "attack_scenario": "hook 从 $ROOT/.aegis/state/aegis-version.lock 读 aegis_home 并执行 $AEGIS_HOME/scripts/aegis.py。恶意 PR 仓库预置 lock 指向攻击者控制的目录，开发者一 commit 就执行 PR 的 scripts。hook 的 CONFIG 也取 $ROOT（PR 树）的 yaml。",
+      "defended": "no",
+      "evidence": [
+        "templates/hooks/pre-commit:18-19 (ROOT=git toplevel; CONFIG=$ROOT/.aegis/aegis-project.yaml)",
+        "templates/hooks/pre-commit:26-41 (lock→aegis_home→执行其 scripts/aegis.py)",
+        "scripts/aegis-install.py:47,173-174 (--git-hook 安装入口)"
+      ],
+      "minimal_mitigation": "core 位置只信可信安装或显式 AEGIS_HOME env；忽略项目内 lock 的 aegis_home（或要求签名）；绝不把 hook 装进不可信扫描根。"
+    },
+    {
+      "id": "T1.5",
+      "category": "1-PythonImport/动态执行",
+      "title": "importlib exec_module 与脚本路径解析必须永远锚定 __file__，双根不得把 scripts_dir 切到 source_root",
+      "attack_scenario": "scheduler._classify_fn 用 importlib exec_module 加载 gate-check.py；gate-check.run_checker 用 ROOT/.aegis/scripts 拼脚本路径。现状 scripts_dir 锚定 __file__（已防）；若双根把 scripts_dir 或 cwd 切到 source_root，PR 脚本即被执行。mapper-check 无 config 时回退 cwd。",
+      "defended": "yes",
+      "evidence": [
+        "core/engine/scheduler.py:42-54 (_classify_fn importlib exec_module)",
+        "core/engine/run.py:45 (scripts_dir=Path(__file__).../scripts——当前已防)",
+        "scripts/gate-check.py:26-31 (script_path 由 cwd 拼接)",
+        "scripts/mapper-check.py:955 (无 cfg 时 Path(os.getcwd()))"
+      ],
+      "minimal_mitigation": "把『scripts_dir/core import 永远来自可信 __file__』写成引擎断言（scripts_dir.is_relative_to(trusted_core)），双根改造不得触碰该锚点；消灭 checker 的 cwd 回退。"
+    },
+    {
+      "id": "T1.6",
+      "category": "1-配置路径权威",
+      "title": "project.root 字段可词法重定向治理根，ensure_within 不约束它",
+      "attack_scenario": "loader project_root=config_dir+data.project.root（_norm 纯词法、无 realpath）；ensure_within 只约束 modules/source_roots/working_dir，不约束 project.root 本身。若 PR config 被加载，project.root='../../trusted' 可把治理根指向别处。",
+      "defended": "partial",
+      "evidence": [
+        "core/loader.py:322-324 (_norm 无 realpath)",
+        "core/loader.py:420-421 (project_root 推导)",
+        "core/loader.py:425-435,454-456 (ensure_within 仅用于 modules/roots/working_dir)",
+        "core/validator.py:299-304 (ensure_within 纯词法 is_relative_to)"
+      ],
+      "minimal_mitigation": "双根模式下忽略或强制 project.root==可信根；对 project.root 也做 containment。"
+    },
+    {
+      "id": "T2.1",
+      "category": "2-source_root路径穿越读",
+      "title": "不可信 changed-files 路径直接 root/p 拼接：绝对路径覆盖根、../ 逃逸，可读可信目录进公开证据",
+      "attack_scenario": "--changed-files 来自 agent job 的公开 artifact（不可信）。resolve_change_evidence 对每个 supplied 路径 fp=root/p：绝对路径直接覆盖 root，'../' 逃逸；_is_engine_output 只排除字面前缀。可把可信 checkout/runner 任意文件 sha256+内容摘要写进公开 evidence；fp.is_dir() 触发 rglob 全树哈希（DoS+泄露）。",
+      "defended": "no",
+      "evidence": [
+        "core/engine/risk.py:324-325 (fp=root/p，无 containment)",
+        "core/engine/risk.py:326-365 (manifest/哈希采集，_is_engine_output 字面前缀排除)",
+        "runners/github-actions/aegis-trusted-approval.yml:179 (--changed-files agent-out/changed-files.txt)",
+        "runners/github-actions/aegis-trusted-approval.yml:67-76 (agent-out 由不可信 job 生成)"
+      ],
+      "minimal_mitigation": "supplied 路径只接受相对路径；拒绝绝对/..；resolve()+is_relative_to(source_root) containment；拒绝 symlink 分量；越界路径记为 issue 而非读取。"
+    },
+    {
+      "id": "T2.2",
+      "category": "2-source_root路径穿越读",
+      "title": "扫描/配置路径全链路词法 containment，PR 预置 symlink 可让 checker 读可信目录",
+      "attack_scenario": "loader._norm 无 realpath、ensure_within 纯词法。PR 在 source_root 的声明 source_root/module 路径处预置 symlink 指向可信目录：arch-check sr.is_dir() 跟随 symlink、rglob+is_file 读可信文件；contract-check project_root/ref.file 与 adr_dir 同理。freshness 读侧已有 realpath+symlink 拒绝，但扫描侧没有。",
+      "defended": "no",
+      "evidence": [
+        "core/loader.py:322-324 与 core/validator.py:299-304 (词法)",
+        "scripts/arch-check.py:358-366 (sr.is_dir()/rglob 跟随 symlink)",
+        "scripts/contract-check.py:243,359 (project_root/ref.file、adr_dir)",
+        "core/baseline/freshness.py:368-380 (读侧 realpath+external-symlink 拒绝——仅此处已防)"
+      ],
+      "minimal_mitigation": "source_root resolve 后做 realpath containment；扫描路径逐分量拒绝 symlink（或 openat2 RESOLVE_BENEATH/O_NOFOLLOW）；把 freshness 读侧的防线推广到所有扫描/registry 加载点。"
+    },
+    {
+      "id": "T2.3",
+      "category": "2-路径穿越写(比读更重)",
+      "title": "artifact/quarantine/manifest 写路径无 realpath containment：symlink 父目录可把写操作_redirect_进可信树",
+      "attack_scenario": "若 runtime_root 未隔离、落在 source_root 内：PR 预置 .aegis/assessments/architecture 或 .aegis/state 为指向可信目录的 symlink。write_artifact_atomic 的 target.parent.mkdir+os.replace、quarantine 的 dest_dir.mkdir+os.replace、_build_manifest 的 mdir.mkdir+write_text 都会跟随 symlink，把 artifact/隔离文件/manifest 写进可信治理树（覆盖 registries/baseline）。validate_relpath 纯词法；runtime_dir 无 containment；quarantine_dir 直接拼 run_id。",
+      "defended": "no",
+      "evidence": [
+        "core/engine/artifact.py:102-118 (write_artifact_atomic mkdir+replace)",
+        "core/engine/artifact.py:157-164 (quarantine mkdir+os.replace)",
+        "core/engine/baseline_stage.py:160-164 (manifest mkdir+write_text)",
+        "core/engine/runtime_paths.py:65-72 (quarantine_dir 拼 run_id；runtime_dir 无 containment)",
+        "core/engine/artifact_paths.py:58-73 (validate_relpath 纯词法)"
+      ],
+      "minimal_mitigation": "runtime_root 必须在 source_root 之外（如 runner.temp）；写前对每级父目录 realpath 并断言 containment 于 runtime_root；拒绝 symlink 目录；run_id 做格式白名单。"
+    },
+    {
+      "id": "T3.1",
+      "category": "3-Artifact重放/身份",
+      "title": "run 内 artifact 重放已防（quarantine+强制身份+digest+mtime），但前提是写路径不被 symlink 劫持",
+      "attack_scenario": "PR 预置 artifact：运行前 quarantine 移走；运行后 verify_artifact 强制 run_id/project_id/checker_id/digest/mtime，run_id 每 run uuid4。静态 PR 数据无法并发写，mtime 伪造无实际窗口。残余风险=T2.3 的 symlink 劫持使 quarantine/verify 作用于错误目录。",
+      "defended": "yes",
+      "evidence": [
+        "core/engine/scheduler.py:122-130 (先 quarantine，失败 fail-closed)",
+        "core/engine/artifact.py:192-230 (mtime+身份+digest 强制，缺失即 issue)",
+        "core/engine/run.py:47 (run_id=new_run_id uuid4)"
+      ],
+      "minimal_mitigation": "保持现状；与 T2.3 联动确保 artifact 目录真实落在隔离 runtime_root。"
+    },
+    {
+      "id": "T3.2",
+      "category": "3-审批重放",
+      "title": "ledger 在 runner.temp 每 job 重建 → 已消费审批可跨 run 重放",
+      "attack_scenario": "init-ledger --path runner.temp/ledger.db 每个 job 全新 DB；consume 的 approval_id/nonce 单次语义只在单 DB 内有效。run A 消费过的审批，在 run B 对相同 change_digest 可再次消费成功。",
+      "defended": "no",
+      "evidence": [
+        "runners/github-actions/aegis-trusted-approval.yml:132-136 (init-ledger 于 runner.temp)",
+        "core/engine/approval_trust.py:246-283 (SQLite UNIQUE 单次消费，仅本 DB)",
+        "core/engine/run.py:117-123 (consume 调用点)"
+      ],
+      "minimal_mitigation": "ledger 持久化到受保护外部存储（跨 run 共享）；或审批绑定 run_id/PR head SHA 并在 consume 时校验。"
+    },
+    {
+      "id": "T3.3",
+      "category": "3-change_digest绑定污染",
+      "title": "change_digest 由不可信 supplied 证据决定（可信 checkout 无 PR 变更，git status 为空）→ 可复现已审批 digest",
+      "attack_scenario": "change_evidence_digest=supplied files/diff + 可信 git status。可信 checkout 干净→证据几乎全由 agent-out 决定。攻击者重放某已审批 run 的 changed-files/diff 复现旧 digest，而真实 PR 源码任意（扫描器又不扫 PR 源码，见 T5.1）→ 审批被挪用到完全不同的变更。",
+      "defended": "no",
+      "evidence": [
+        "core/engine/risk.py:431-452 (digest 计算；git+supplied provenance)",
+        "core/engine/run.py:79 (resolve_change_evidence(project_root, changed_files, diff_text))",
+        "runners/github-actions/aegis-trusted-approval.yml:179-180 (supplied=不可信 artifact)"
+      ],
+      "minimal_mitigation": "变更证据由可信工作流用已验证 base/head SHA 在可信侧计算（git diff），digest 纳入 PR head SHA；agent artifact 仅作 floor 补充。"
+    },
+    {
+      "id": "T3.4",
+      "category": "3-trust bundle重放",
+      "title": "load_trust_context 不校验 trusted_run_id/source_identity 与当前 run/repo 匹配；静态 secret 使旧 bundle HMAC 永久有效",
+      "attack_scenario": "引擎只要求 source_identity/trusted_run_id 非空。attestation secret 是静态 environment secret，旧 bundle 的 HMAC 永远有效。workflow_run 下若 bundle/attestation 来自上游 artifact，可重放旧 run 的 bundle（旧 approver keys/旧 revocation 快照/旧 ledger 路径）。",
+      "defended": "partial",
+      "evidence": [
+        "core/engine/approval_trust.py:207-222 (HMAC 校验+非空检查，无 run/repo 匹配)",
+        "runners/github-actions/aegis-trusted-approval.yml:138-149 (gen-bundle 嵌入 run-id，但引擎不核对)",
+        "runners/github-actions/aegis-trusted-approval.yml:153,166 (静态 secret)"
+      ],
+      "minimal_mitigation": "引擎接收可信注入的 expected run_id/repository_id/PR head SHA 并与 bundle 字段比对；bundle 必须本 job 生成，绝不接受上游 artifact 携带的 bundle/attestation。"
+    },
+    {
+      "id": "T3.5",
+      "category": "3-source_commit_sha不匹配",
+      "title": "manifest provenance 取自 project_root 的 git；双根下若在 source_root 跑 git，PR 自证 HEAD/working_tree",
+      "attack_scenario": "_git_provenance 在 project_root 跑 rev-parse/status。source_root 的 .git 由 PR 控制（可伪造 ref/graft）→ source_commit/working_tree_fingerprint 自证可信。freshness 只验 manifest↔artifact 一致，不与工作流验证的 SHA 交叉核对；且 _check_round_consistency 在 artifact 字段为空时跳过比较。",
+      "defended": "no",
+      "evidence": [
+        "core/engine/baseline_stage.py:88-98 (_git_provenance)",
+        "core/baseline/freshness.py:137-147 (一致性检查；:140-141 `if a_val and manifest_val` 空值跳过)",
+        "core/baseline/freshness.py:213-218 (仅要求非空，无外部锚)"
+      ],
+      "minimal_mitigation": "source_commit 必须等于工作流验证的 PR head SHA（可信 env 注入）；artifact provenance 字段缺失应记 issue 而非跳过。"
+    },
+    {
+      "id": "T3.6",
+      "category": "3-manifest覆盖自证",
+      "title": "coverage_complete=(mode=='full')、module_coverage=config.modules：覆盖度由 mode/config 自证，与实际扫描脱钩",
+      "attack_scenario": "manifest 声明 full 覆盖，但某模块 source root 在 PR 树缺失→实际 0 文件仍声明覆盖完整；validate_scan_bundle 的 module/profile 交叉核对是 config vs config（同源），恒真。",
+      "defended": "no",
+      "evidence": [
+        "core/engine/baseline_stage.py:153-155 (coverage_complete/module_coverage 来源)",
+        "core/baseline/freshness.py:185-189,232-242 (cov 取 bundle；交叉核对同源 config)"
+      ],
+      "minimal_mitigation": "覆盖度由各 checker 实际 per-module scanned 证据聚合，而非 mode/config；required 模块 0 文件→BLOCKED。"
+    },
+    {
+      "id": "T4.1",
+      "category": "4-零文件/空源码",
+      "title": "零扫描保护只看全局计数：单模块 source root 缺失静默贡献 0 文件，整体仍 PASS",
+      "attack_scenario": "collect_java_files 仅收集存在的 source root（sr.is_dir() 静默跳过）。PR 删除某模块源码目录，其他模块>0 文件→全局 scanned>0→不触发 ZERO_SCAN→该模块从未被扫却 PASS。",
+      "defended": "partial",
+      "evidence": [
+        "core/engine/scheduler.py:180-188 (ZERO_SCAN/SCAN_COUNT_UNVERIFIED 仅全局)",
+        "scripts/arch-check.py:358-361 (if sr.is_dir() 静默跳过)",
+        "scripts/arch-check.py:18-19 (零源 BLOCKED 仅针对整体空)"
+      ],
+      "minimal_mitigation": "per-module scanned 计数；required 模块 0 文件→BLOCKED；source root 缺失记为显式 issue。"
+    },
+    {
+      "id": "T4.2",
+      "category": "4-未声明模块漏扫",
+      "title": "PR 新增未声明 Maven 模块（含违规）只报 INFO『not scanned』→ 结构性虚假 PASS",
+      "attack_scenario": "可信 config 声明模块集合固定；PR 新增 evil-module 含 ARCH-003 WRITE 违规。arch-check 报 UNDECLARED_MAVEN_MODULE severity=INFO『not scanned』，不扫描→gate PASS。双根（可信 config+PR 源码）下这是必然漏扫面。",
+      "defended": "no",
+      "evidence": [
+        "scripts/arch-check.py:260-263 (UNDECLARED_MAVEN_MODULE INFO, not scanned)",
+        "scripts/arch-check.py:340-352 (只扫声明 source_roots)"
+      ],
+      "minimal_mitigation": "CI full 模式把未声明 Maven leaf 升为 BLOCKED（或自动扫描全部 leaf 并要求 config 同步）；不得以 INFO 放行。"
+    },
+    {
+      "id": "T4.3",
+      "category": "4-损坏文件静默降级",
+      "title": "parse_java_file errors='replace'：损坏/二进制 .java 被替换字符解码，regex 失配→违规漏检但仍计 scanned",
+      "attack_scenario": "PR 把违规文件编码破坏或伪装二进制，errors='replace' 使内容变替换字符，注入/依赖 regex 失配→无 findings，但文件计入 scanned→干净 PASS。",
+      "defended": "no",
+      "evidence": [
+        "scripts/arch-check.py:272 (open encoding=utf-8 errors=replace)",
+        "scripts/arch-check.py:274-337 (regex 检测基于解码后内容)"
+      ],
+      "minimal_mitigation": "解码失败/高比例替换字符→记 UNKNOWN finding 或 BLOCKED 计数，绝不静默计为 scanned-clean。"
+    },
+    {
+      "id": "T4.4",
+      "category": "4-stdout截断降级",
+      "title": "classify 只看 stdout[:5000]：ARCH-003 WRITE 的 BLOCK 令牌被日志挤出窗口→降级 REVIEW→exit 0",
+      "attack_scenario": "arch 的 BLOCK 判定依赖 stdout 子串 NEW_VIOLATION+WRITE。PR 制造>5000 字符前置日志把违规行挤出窗口→classify PASS→artifact COMPLETED_WITH_FINDINGS 仅升 REVIEW→exit 0。阻断级违规变建议级。",
+      "defended": "no",
+      "evidence": [
+        "core/engine/scheduler.py:157-159 (proc.stdout[:5000] 传 classify)",
+        "scripts/gate-check.py:134-138 (子串判定 BLOCK/REVIEW)",
+        "core/engine/scheduler.py:177-179 (COMPLETED_WITH_FINDINGS 仅升 REVIEW)",
+        "scripts/aegis.py:51 (REVIEW→exit 0)"
+      ],
+      "minimal_mitigation": "gate 判定改读 artifact 结构化字段（findings[].classification/severity），不依赖 stdout 子串；或 classify 用完整 stdout。"
+    },
+    {
+      "id": "T5.1",
+      "category": "5-checker扫可信Core而非PR",
+      "title": "当前工作流 checker 扫的是可信 checkout 自身，PR 源码仅下载无人扫——任何 PR 可伪造干净证据拿 PASS",
+      "attack_scenario": "gate 用可信 config，scheduler cwd=project_root=可信 checkout；PR 源码下载到 pr-source-data 后没有任何 checker 读它。扫描对象=可信 core 本身，PR 违规永不被检出；风险证据又来自不可信 agent-out（T3.3）。攻击者供干净 changed-files/diff→LOW→exit 0。这是当前设计最大虚假 PASS。",
+      "defended": "no",
+      "evidence": [
+        "runners/github-actions/aegis-trusted-approval.yml:124-130 (PR 源码仅下载到 pr-source-data)",
+        "runners/github-actions/aegis-trusted-approval.yml:177-181 (gate 用可信 config，无 source_root)",
+        "core/engine/scheduler.py:132-140 (cwd=project_root=可信 checkout)"
+      ],
+      "minimal_mitigation": "双根必须把扫描根切到 source_root（新增参数，不复用 project_root）；变更证据由可信侧从已验证 SHA 计算。否则双根只是把扫描对象从『可信 core』换成『另一个没人扫的目录』。"
+    },
+    {
+      "id": "T5.2",
+      "category": "5-exceptions/registry权威",
+      "title": "exceptions/registries 从 cfg.project_root 加载：若 project_root 切到 source_root，PR 预置 exceptions 白名单自己的违规",
+      "attack_scenario": "arch-check 从 project_root 读 exceptions.yaml；contract/security 等从 project_root 读 registries。project_root=source_root 时 PR 预置 exceptions 把自己的 ARCH-003 违规标为豁免→虚假 PASS。",
+      "defended": "no",
+      "evidence": [
+        "scripts/arch-check.py:407-428 (exceptions 从 cfg.project_root 加载)",
+        "scripts/contract-check.py:489-503 (registry 从 project_root)",
+        "core/engine/registry.py:143-157 (is_adopted 读 project_root)"
+      ],
+      "minimal_mitigation": "exceptions/registries/baseline 永远从可信 project_root；扫描数据从 source_root。每个加载点都要拆根，不能只改 scheduler。"
+    },
+    {
+      "id": "T6.1",
+      "category": "6-上游artifact解压穿越",
+      "title": "workflow_run 上游 artifact 解压到 workspace 可 zip-slip/symlink 覆盖可信 checkout",
+      "attack_scenario": "现状 download-artifact 为同 run。workflow_run 下取上游 run artifact：恶意 zip 含 ../ 条目或 symlink，解压到 workspace 可覆盖 .aegis/scripts、守卫脚本。",
+      "defended": "partial",
+      "evidence": [
+        "runners/github-actions/aegis-trusted-approval.yml:116-120 (download-artifact→agent-out/，同 run)"
+      ],
+      "minimal_mitigation": "解压到 workspace 外隔离目录；解压后逐条目校验（无绝对/..//symlink）；只接受白名单文件名（changed-files.txt/change.diff），其余拒绝；用 github.event.workflow_run.id 锁定来源 run。"
+    },
+    {
+      "id": "T6.2",
+      "category": "6-不可信JSON/文本字段",
+      "title": "supplied diff 仅喂 regex 启发式，攻击者省略危险内容即可绕 hard_triggers；|| true 使空证据成常态",
+      "attack_scenario": "hard trigger 检测基于 supplied diff 文本（regex）。攻击者供『干净小改』diff（隐去 auth/SQL 内容）→triggers 空→LOW。空证据→uncertain→HIGH floor 是唯一兜底，但伪造干净小改可拿 LOW。路径字段穿越见 T2.1。",
+      "defended": "partial",
+      "evidence": [
+        "core/engine/risk.py:173-183 (regex 启发式基于 supplied diff)",
+        "core/engine/risk.py:156-157 (uncertain→HIGH floor)",
+        "runners/github-actions/aegis-trusted-approval.yml:73-76 (git diff || true)"
+      ],
+      "minimal_mitigation": "hard trigger 检测基于可信侧从已验证 SHA 计算的完整 diff；supplied 证据仅作不可信 floor。"
+    },
+    {
+      "id": "T6.3",
+      "category": "6-上游代码执行",
+      "title": "source_root 必须是不变量级『只读数据』：禁 subprocess cwd=source_root、禁从 source_root import、禁在扫描根 pip/npm",
+      "attack_scenario": "workflow_run 不检出 PR 代码执行（设计正确），但潜在执行点仍在：gate-check npm（T1.3）、pre-commit AEGIS_HOME（T1.4）、importlib scripts_dir（T1.5）。若有人加 pip install -r pr-source-data/requirements.txt 或在扫描根 npm ci，即破防。",
+      "defended": "partial",
+      "evidence": [
+        "scripts/gate-check.py:74-89",
+        "templates/hooks/pre-commit:26-41",
+        "core/engine/scheduler.py:42-54"
+      ],
+      "minimal_mitigation": "把『source_root 只读数据』写成引擎不变量并加断言：无 subprocess cwd=source_root、无 sys.path/import 来自 source_root、无包管理器在扫描根运行。"
+    },
+    {
+      "id": "T6.4",
+      "category": "6-workflow_run事件校验",
+      "title": "verify-trusted-source.sh 依赖 pull_request 事件字段；workflow_run 下这些字段为空→守卫退化为仅查 ref 非空",
+      "attack_scenario": "守卫用 github.event.pull_request.head.sha/merge_commit_sha。workflow_run 事件无 pull_request 对象→两 env 空→L25-31 比较全部跳过，只剩 ref 非空检查。且未校验 repository_id/run_id/head_repository fork。",
+      "defended": "no",
+      "evidence": [
+        "runners/github-actions/verify-trusted-source.sh:15-31 (仅 ref 非空+head/merge 比较)",
+        "runners/github-actions/aegis-trusted-approval.yml:111-112 (PR_HEAD_SHA/PR_MERGE_SHA 来自 pull_request 事件)"
+      ],
+      "minimal_mitigation": "守卫重写为 workflow_run 字段：校验 event.workflow_run.repository_id==github.repository_id、head_sha==预期 PR head、conclusion=='success'、id==artifact 来源 run、head_repository fork 状态；字段缺失 fail-closed。"
+    },
+    {
+      "id": "T7.1",
+      "category": "7-PR改workflow伪造绿勾",
+      "title": "pull_request 触发执行 PR 版 workflow：可删守卫/改 exit 0 伪造 required check 绿勾，无需任何 secret",
+      "attack_scenario": "PR 修改 workflow 删掉 verify-trusted-source.sh 步骤、把 trusted-gate 改成 echo PASS; exit 0。branch protection 按 job 名匹配 required check，不验 workflow provenance→绿勾满足。yml:29-33 注释『不能自授信任』只对信任材料(secret/HMAC)成立，对 gate 结果完整性不成立。",
+      "defended": "no",
+      "evidence": [
+        "runners/github-actions/aegis-trusted-approval.yml:48-49 (on: pull_request)",
+        "runners/github-actions/aegis-trusted-approval.yml:29-33 (注释仅论证 secret 不可自授)"
+      ],
+      "minimal_mitigation": "这正是迁移 workflow_run 的核心理由（执行受保护分支版 workflow，PR 改不动）；branch protection 把 required check 钉到默认分支 workflow。"
+    },
+    {
+      "id": "T7.2",
+      "category": "7-trusted ref守卫残余",
+      "title": "守卫只比对本 PR head/merge SHA：merge_commit_sha 常 null、mutable 分支可被其他写权限 workflow 污染、不验 protected 祖先",
+      "attack_scenario": "(a) merge_commit_sha 常 null→该检查空转；(b) trusted ref 若是 mutable 分支且 repo 其他 workflow 有 contents:write，分支可被投毒，守卫只比对本 PR SHA 检不出其他恶意 commit；(c) 不验 ref 受保护/HEAD 在保护分支祖先链上。vars 本身 PR 作者改不了（仅 admin），这点已防。",
+      "defended": "partial",
+      "evidence": [
+        "runners/github-actions/verify-trusted-source.sh:21-31",
+        "runners/github-actions/aegis-trusted-approval.yml:103,110-112 (vars.AEGIS_TRUSTED_CORE_REF)"
+      ],
+      "minimal_mitigation": "钉 explicit SHA；git merge-base --is-ancestor 验 HEAD 在受保护分支祖先链；merge SHA 缺失 fail-closed；trusted ref 分支禁止任何 workflow 写。"
+    },
+    {
+      "id": "T7.3",
+      "category": "7-agent job加secrets/移environment",
+      "title": "environment-scoped secret + required reviewers 已防 PR 自授；残余=secret 误配 repo 级即暴露",
+      "attack_scenario": "PR 给 agent job 加 environment: aegis-trusted 仍需人工审批；无 environment 则 environment secret 不可用（平台保证）。已防。但若 secret 误配为 repo 级，pull_request 同仓 PR 即可读→立即暴露。",
+      "defended": "yes",
+      "evidence": [
+        "runners/github-actions/aegis-trusted-approval.yml:58-61 (agent 无 environment/secrets)",
+        "runners/github-actions/aegis-trusted-approval.yml:91 (trusted-gate environment)",
+        "runners/github-actions/aegis-trusted-approval.yml:35-44 (setup 要求 environment scope)"
+      ],
+      "minimal_mitigation": "保持 environment scope+required reviewers；加 CI lint 禁止 agent job 出现 secrets 表达式；定期审计 secret 作用域。"
+    },
+    {
+      "id": "T7.4",
+      "category": "7-上游artifact缺失/伪造",
+      "title": "workflow_run 下上游 PR workflow 可被 PR 改：伪造 artifact 内容或不上传→trusted gate 必须 fail-closed 而非跳过",
+      "attack_scenario": "PR 改上游 workflow 上传伪造 changed-files/diff，或干脆不上传。trusted gate 若对 download-artifact 缺失静默跳过→无证据放行。",
+      "defended": "no",
+      "evidence": [
+        "runners/github-actions/aegis-trusted-approval.yml:116-120 (download-artifact 无 if-no-files-found 失败约束)",
+        "runners/github-actions/aegis-trusted-approval.yml:73-76 (|| true 容忍空)"
+      ],
+      "minimal_mitigation": "artifact 缺失/校验失败 fail-closed；核对产出 run 的 head_sha==预期 PR head；证据由可信侧重算（T3.3）使伪造 artifact 无法决定结论。"
+    },
+    {
+      "id": "T8.1",
+      "category": "8-safe_load不足",
+      "title": "语法安全≠语义安全：safe_load 挡不住合法 YAML 的策略覆盖",
+      "attack_scenario": "loader 拒重复键/递归别名/python tag（已防），但 baseline.enabled/baseline_path/technology.enabled/adopted_domains 都是合法 YAML——safe_load 无法阻止策略旁路（T1.1/T1.2）。",
+      "defended": "partial",
+      "evidence": [
+        "core/loader.py:367-398 (重复键/递归别名/safe_load 防护)",
+        "core/engine/baseline_stage.py:203-214 (策略字段旁路)"
+      ],
+      "minimal_mitigation": "治理策略字段只读可信根；对『可改变 gate 行为的字段』加语义白名单校验，而非仅依赖 safe_load。"
+    },
+    {
+      "id": "T8.2",
+      "category": "8-safe_load不足/DoS",
+      "title": "非递归别名/merge key 仍可指数膨胀；config 整文件读入无大小上限",
+      "attack_scenario": "递归别名被拒，但非递归别名/<< merge 可指数展开；loader 无文件大小/节点数上限。100MB PR yaml 或别名炸弹→内存耗尽 DoS。",
+      "defended": "no",
+      "evidence": [
+        "core/loader.py:354-355 (整文件 read_text，无大小限制)",
+        "core/loader.py:367-373 (仅拒递归别名)"
+      ],
+      "minimal_mitigation": "config 文件大小上限+compose 预pass 顺带节点数上限；超限 STRUCTURE issue。"
+    },
+    {
+      "id": "T8.3",
+      "category": "8-JSON重复键",
+      "title": "artifact/manifest JSON 用 json.loads 无重复键拒绝（与 YAML F-26 不一致）",
+      "attack_scenario": "verify_artifact/_read_artifact json.loads 重复键 last-wins；digest 按解析后 dict 计算自洽，但人工审阅与机器解析可分歧，隐藏字段。",
+      "defended": "no",
+      "evidence": [
+        "core/engine/artifact.py:198 (json.loads)",
+        "core/engine/baseline_stage.py:106 (json.loads)",
+        "core/loader.py:367-381 (YAML 侧有 F-26 重复键拒绝，JSON 侧无)"
+      ],
+      "minimal_mitigation": "object_pairs_hook 拒绝重复键，对齐 YAML F-26。"
+    },
+    {
+      "id": "T8.4",
+      "category": "8-解析安全≠信任",
+      "title": "manifest/bundle 的 safe_load+结构校验只保证解析安全，信任需外部可信锚",
+      "attack_scenario": "freshness safe_load+结构校验（已防解析层），但 coverage/provenance 自证（T3.5/T3.6）与 bundle 重放（T3.4）需工作流注入的期望值交叉核对，safe_load 给不了。",
+      "defended": "partial",
+      "evidence": [
+        "core/baseline/freshness.py:329-352 (safe_load+结构校验)",
+        "core/engine/approval_trust.py:207-222 (HMAC 但无 run 锚)"
+      ],
+      "minimal_mitigation": "可信工作流注入 expected run_id/SHA/project_id 并交叉核对；解析安全与信任锚分离。"
+    }
+  ],
+  "top_priority_fixes": [
+    "P0 T5.1+T3.3：扫描根切 source_root（新参数）+ 变更证据由可信侧从已验证 SHA 计算——否则双根不解决任何虚假 PASS",
+    "P0 T1.1+T5.2：config/registries/exceptions/baseline 权威永远可信根，逐加载点拆根，不复用 project_root",
+    "P0 T2.3+T2.1：runtime_root 隔离于 source_root 外 + 写路径 realpath containment + supplied 路径 containment",
+    "P0 T7.1+T6.4：迁移 workflow_run 执行受保护分支版 workflow + 守卫重写为 workflow_run 字段并 fail-closed",
+    "P1 T3.2+T3.4：ledger 持久化 + bundle run/repo/SHA 绑定",
+    "P1 T4.2+T4.4：未声明模块 BLOCKED + gate 判定改读 artifact 结构化字段",
+    "P1 T1.4：pre-commit core 定位不信任项目内 lock"
+  ],
+  "constraints_honored": "只读；未修改/创建/删除任何文件；未执行 git 操作；全部结论基于 read_file/search_files 实证并附文件:行。"
+}

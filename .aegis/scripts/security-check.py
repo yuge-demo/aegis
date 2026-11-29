@@ -164,6 +164,7 @@ def scan_project(config_path: Path, registry_override=None) -> dict:
         return report
 
     project_root = Path(cfg.project_root).resolve()
+    scan_root = Path(cfg.scan_root).resolve()
     report = _base_report(project_root, config_path)
     report["project_id"] = cfg.project_id
     reasons: list = []
@@ -201,21 +202,21 @@ def scan_project(config_path: Path, registry_override=None) -> dict:
         return report
 
     # --- file discovery (bounded, read-only) ---
-    source_files = list(files.iter_source_files(project_root))
-    sql_files = list(files.iter_source_files(project_root, extensions=files.SQL_EXTENSIONS))
+    source_files = list(files.iter_source_files(scan_root))
+    sql_files = list(files.iter_source_files(scan_root, extensions=files.SQL_EXTENSIONS))
     migration_roots = settings["migration_scan"]["migration_roots"]
     if migration_roots is not None:
         prefixes = []
         for mr in migration_roots:
-            root_dir = (project_root / mr).resolve()
+            root_dir = (scan_root / mr).resolve()
             if not root_dir.is_dir():
                 report["reasons"] = [
                     f"configured migration_roots entry does not exist: {mr}"
                 ]
                 return report
-            prefixes.append(root_dir.relative_to(project_root).as_posix().rstrip("/") + "/")
+            prefixes.append(root_dir.relative_to(scan_root).as_posix().rstrip("/") + "/")
         sql_files = [sf for sf in sql_files if any(sf.rel.startswith(p) for p in prefixes)]
-    manifests = files.find_manifests(project_root)
+    manifests = files.find_manifests(scan_root)
     scanned = {sf.rel for sf in source_files} | {sf.rel for sf in sql_files}
     scanned |= {sf.rel for sf in manifests}
     report["summary"]["scanned_files"] = len(scanned)
@@ -228,7 +229,7 @@ def scan_project(config_path: Path, registry_override=None) -> dict:
         gl_findings = None
         if sec["use_gitleaks"]:
             gl_findings, gl_note = secrets.run_gitleaks(
-                project_root, sec["gitleaks_timeout_seconds"]
+                scan_root, sec["gitleaks_timeout_seconds"]
             )
             if gl_findings is None:
                 gl_status = "absent-or-failed"
@@ -265,7 +266,7 @@ def scan_project(config_path: Path, registry_override=None) -> dict:
             except adv.AdvisoryError as exc:
                 report["reasons"] = [f"malformed advisory database: {exc}"]
                 return report
-            deps, parse_errors = adv.collect_dependencies(project_root, cfg, manifests)
+            deps, parse_errors = adv.collect_dependencies(scan_root, cfg, manifests)
             report["summary"]["dependencies_declared"] = len(deps)
             for err in parse_errors:
                 findings.append({

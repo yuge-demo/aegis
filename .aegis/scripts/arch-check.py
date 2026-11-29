@@ -221,7 +221,7 @@ def identify_modules(cfg: ProjectConfig, maven: Dict[str, Any]
                         "detail": "config declares no java module to scan"})
     covered = set()
     for m in cfg.modules:
-        rel = _rel(m.module_path, cfg.project_root)
+        rel = _rel(m.module_path, cfg.scan_root)
         covered.add(rel)
         if not m.module_path.is_dir():
             reasons.append({"code": "MODULE_PATH_MISSING",
@@ -240,7 +240,7 @@ def identify_modules(cfg: ProjectConfig, maven: Dict[str, Any]
             if not sr.is_dir():
                 reasons.append({"code": "SOURCE_ROOT_MISSING",
                                 "detail": f"module {m.module_id}: source root does not exist: "
-                                          f"{_rel(sr, cfg.project_root)}"})
+                                          f"{_rel(sr, cfg.scan_root)}"})
         if maven["present"]:
             node = maven["nodes"].get(rel)
             if node is not None and node["is_aggregator"]:
@@ -378,7 +378,7 @@ def collect_java_files(cfg: ProjectConfig
             top_modules = sorted({mid for s, mid in containing if len(s) == max_len})
             if len(top_modules) > 1:
                 ambiguities.append({
-                    "file": _rel(p, cfg.project_root),
+                    "file": _rel(p, cfg.scan_root),
                     "modules": top_modules,
                     "source_roots": sorted({s for s, _ in containing if len(s) == max_len}),
                 })
@@ -573,7 +573,7 @@ def build_dependency_records(parsed_files: List[Dict[str, Any]], owner: Dict[str
         src = owner.get(pf["file"]) or pf["module"]
         if src is None:
             continue
-        file_rel = _rel(Path(pf["file"]), cfg.project_root)
+        file_rel = _rel(Path(pf["file"]), cfg.scan_root)
 
         def _push(fqn: str, form: str, line: int) -> None:
             tgt_mod = classify(fqn)
@@ -619,7 +619,7 @@ def scan_mapper_xmls(cfg: ProjectConfig, classify: Classifier,
                         content = f.read()
                 except OSError:
                     continue
-                file_rel = _rel(xml_file, cfg.project_root)
+                file_rel = _rel(xml_file, cfg.scan_root)
                 ns_match = re.search(r'namespace="([^"]+)"', content)
                 namespace = ns_match.group(1) if ns_match else ""
                 ns_module = classify(namespace) if namespace else None
@@ -718,7 +718,7 @@ def run_check(config_path: Optional[Path]) -> Dict[str, Any]:
             {"code": "CONFIG_WARNING", "severity": "WARN",
              "detail": f"{issue.code} at {issue.field}: {issue.message}"})
 
-    maven = discover_maven(cfg.project_root)
+    maven = discover_maven(cfg.scan_root)
     report["maven"] = maven
     reasons, structure = identify_modules(cfg, maven)
     report["structure_findings"].extend(structure)
@@ -747,7 +747,7 @@ def run_check(config_path: Optional[Path]) -> Dict[str, Any]:
             {"code": "SOURCE_ROOT_AMBIGUOUS",
              "detail": f"{a['file']} is claimed by modules {', '.join(a['modules'])} "
                        f"via equally specific source_roots "
-                       f"({', '.join(_rel(Path(s), cfg.project_root) for s in a['source_roots'])}); "
+                       f"({', '.join(_rel(Path(s), cfg.scan_root) for s in a['source_roots'])}); "
                        f"ownership is ambiguous — declare disjoint or nested source_roots"}
             for a in ambiguities]
         return report
