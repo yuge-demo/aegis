@@ -486,7 +486,7 @@ class TestSchemaPolicy(ConfigTestBase):
         self.assertIn(Code.SECRET_IN_CONFIG, codes(r))
         pem = SINGLE_MODULE.replace(
             "project_name: Demo Single Module",
-            'project_name: "-----BEGIN RSA PRIVATE KEY-----\\nMIIE..."')
+            'project_name: "-----BEGIN RSA PRIVATE KEY-----\nMIIE..."')
         r2 = self.load(pem)
         self.assertIn(Code.SECRET_IN_CONFIG, codes(r2))
 
@@ -1146,41 +1146,41 @@ class PyYAML604MergeRegressionTests(ConfigTestBase):
     def test_multicharacter_keys_first_source_wins(self):
         text = SINGLE_MODULE.replace(
             self._MODULES_BLOCK,
-            "modules:\\n"
-            '  - &m1 {module_id: alpha, module_path: "alpha", kind: java}\\n'
-            '  - &m2 {module_id: beta, module_path: "beta", kind: frontend}\\n'
-            "  - <<: [*m1, *m2]\\n"
-            "    module_id: gamma\\n"
-            '    module_path: "gamma"\\n')
+            "modules:\n"
+            '  - &m1 {module_id: alpha, module_path: "alpha", kind: java}\n'
+            '  - &m2 {module_id: beta, module_path: "beta", kind: frontend}\n'
+            "  - <<: [*m1, *m2]\n"
+            "    module_id: gamma\n"
+            '    module_path: "gamma"\n')
         result = self.load(text)
         self.assertTrue(result.ok, result.issues)
         self.assertEqual(ok_module(ok_config(result), "gamma").kind, "java")
 
     def test_repeated_alias_first_source_wins(self):
         text = SINGLE_MODULE.replace(
-            "governance:\\n  mode: observe",
-            "governance:\\n  <<: [{mode: review}, {mode: enforce}, {mode: review}]")
+            "governance:\n  mode: observe",
+            "governance:\n  <<: [{mode: review}, {mode: enforce}, {mode: review}]")
         result = self.load(text)
         self.assertTrue(result.ok, result.issues)
         self.assertEqual(ok_config(result).governance.mode, "review")
 
     def test_explicit_key_overrides_merge_regardless_of_position(self):
         for fields in (
-            "  <<: [{mode: enforce}]\\n  mode: review",
-            "  mode: review\\n  <<: [{mode: enforce}]",
+            "  <<: [{mode: enforce}]\n  mode: review",
+            "  mode: review\n  <<: [{mode: enforce}]",
         ):
             with self.subTest(fields=fields):
                 text = SINGLE_MODULE.replace(
-                    "governance:\\n  mode: observe", "governance:\\n" + fields)
+                    "governance:\n  mode: observe", "governance:\n" + fields)
                 result = self.load(text)
                 self.assertTrue(result.ok, result.issues)
                 self.assertEqual(ok_config(result).governance.mode, "review")
 
     def test_nested_merge_preserves_first_source(self):
         text = SINGLE_MODULE.replace(
-            "governance:\\n  mode: observe",
-            "governance:\\n"
-            "  <<: [{mode: review}, {mode: enforce}]\\n"
+            "governance:\n  mode: observe",
+            "governance:\n"
+            "  <<: [{mode: review}, {mode: enforce}]\n"
             "  mode: observe")
         result = self.load(text)
         self.assertTrue(result.ok, result.issues)
