@@ -79,3 +79,42 @@ each an independent commit, without expanding product scope or redesign.
   baseline, none removed. 17/17 real CLI/hook execution assertions PASS.
 - Remaining external dependency: GitHub server-side enforcement awaits admin
   authorization (documented plan in github-protection-report.md).
+
+## FINAL SECURITY CLOSURE (R1 / R2, baseline 464de1c)
+
+Closes the residual R1/R2 core security defects found by independent acceptance.
+
+### R1-A — Auto-risk identification cannot be bypassed
+- `--no-auto-risk` removed from the CLI; `run_governance` has no `auto_risk`
+  override. Standard Gate/Hook/CI always auto-identify risk.
+- `resolve_change_evidence` unions caller-supplied changed-files/diff with the
+  real Git worktree/staged state (floor: evidence can only widen scope). An empty
+  forged file cannot hide a HIGH/CRITICAL change. No trusted Git baseline →
+  uncertain → HIGH floor (never a safe LOW).
+
+### R1-B — Cryptographically trusted HUMAN approval
+- Stdlib Ed25519 (`approval_crypto`, RFC 8032 verified). The engine holds only
+  public keys (`governance/approval-trust.yaml`); the executing AI has no private
+  key and cannot forge approval. Signature binds project/task/action/scope/risk/
+  approver/time-window. `approved_at` must be valid; `expires_at` mandatory and
+  expiry rejected. Unverifiable signature/identity/scope/validity → refuse.
+  Legacy `bind=False` contract preserved.
+
+### R2-A — Mandatory artifact identity
+- run_id/project_id/checker_id/execution_status/artifact_digest all mandatory.
+  Missing → ARTIFACT_FIELD_MISSING (no `val is not None` skip); deleting the
+  digest → ARTIFACT_FIELD_MISSING (no integrity bypass); execution_status must be
+  legal (ARTIFACT_STATUS_INVALID).
+
+### R2-B — Fail-closed quarantine isolation
+- `quarantine_artifact` raises QuarantineError on failure; scheduler fail-closes
+  → BLOCKED(required)/UNKNOWN(optional), never PASS. Old artifacts preserved
+  (os.replace), never deleted. Strict run_id binding; scan_checker must prove an
+  applicable scan count (ZERO_SCAN / SCAN_COUNT_UNVERIFIED). Untrustworthy
+  evidence is BLOCKED/UNKNOWN, never PASS.
+
+### Consequences (closure)
+- Full canonical regression: **1410 OK (skipped=6)**, exit 0; +44 negative tests
+  vs the 1366 baseline, none removed. 7/7 real CLI/hook negative assertions PASS.
+- R3/R4 not redesigned (regression kept green); R5 Hook/CI preserved; GitHub
+  server-side protection still awaits admin authorization (no settings modified).

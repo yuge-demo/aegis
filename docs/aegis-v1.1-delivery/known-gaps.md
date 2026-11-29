@@ -62,3 +62,24 @@
 
 > D4 更新：opt-in 域现支持 `governance.adopted_domains` 显式采纳；已采纳域缺失组件→BLOCKED
 > （不再静默 SKIPPED）。未采纳域仍 SKIPPED（不产生假 PASS），安装引导仍列 Backlog OB-13。
+
+## H. FINAL SECURITY CLOSURE（R1 / R2，基线 464de1c）关闭的核心安全缺陷
+- **R1-A 关闭**：`--no-auto-risk` 已删除；自动风险识别不可被 Agent 关闭。`resolve_change_evidence`
+  以真实 Git 工作区/暂存区为 floor 与外部证据取并集（只能扩大不能缩小）；空伪造 changed-files 无法隐藏
+  HIGH/CRITICAL；无 Git 基线→uncertain→HIGH，绝不出可信 LOW。
+- **R1-B 关闭**：HUMAN 审批须由可信审批端 Ed25519 签名（纯标准库 `approval_crypto`，RFC 8032 验证），
+  引擎只持公钥信任锚，AI 无私钥不可伪造；签名绑定 project/task/action/scope/risk/时间窗；approved_at
+  须有效、expires_at 必填且过期拒绝；签名/身份/范围/有效期不可验→拒绝。完整字段但伪造未签名→仍失败。
+- **R2-A 关闭**：run_id/project_id/checker_id/execution_status/artifact_digest 全必填；缺失→
+  ARTIFACT_FIELD_MISSING（禁 `val is not None` 静默跳过）；删 digest→不可绕过完整性；execution_status
+  须合法（ARTIFACT_STATUS_INVALID）。
+- **R2-B 关闭**：quarantine 失败抛 QuarantineError，Scheduler fail-closed（BLOCKED/UNKNOWN）绝不 PASS；
+  旧 Artifact 保留不删；run_id 严格绑定；scan_checker 须验证适用扫描数（ZERO_SCAN/SCAN_COUNT_UNVERIFIED）。
+- 验证：canonical **1410 OK (skipped=6)** exit 0（+44 负向测试，无删减）；真实 CLI/Hook 负向 7/7 PASS。
+  详见 `final-acceptance-fix/security-closure-report.md`。
+
+## I. 安全闭合后仍存风险（非阻塞，已登记）
+- I1 信任锚 `approval-trust.yaml` 需安装时由可信方布署公钥；缺失→HIGH/CRITICAL 审批一律拒绝（fail-closed）。
+  审批端私钥管理/签发集成属外部系统（OB-17）。
+- I2 GitHub 服务端强制（classic protection / Required Status Checks）仍待 Admin 授权，匿名 401 未确认（OB-15）；
+  远程 CI 实际运行证据未取得（OB-16）。本轮未修改任何服务端设置。

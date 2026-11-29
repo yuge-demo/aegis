@@ -37,3 +37,16 @@
 > 统一全量回归：**1366 OK (skipped=6)**，104.014s，exit 0（基线 1267，+99，无删减）。
 > ADR-0013；交付报告见 `final-acceptance-fix/`。main=`39626a0` 未动；aegis-v1.0.0 Tag 未动。
 > 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪（diff 命中 0）。
+
+## FINAL SECURITY CLOSURE（R1 / R2，基线 464de1c → HEAD 7f3fcdf）
+
+| # | 提交 SHA | 整改 | 验证 |
+|---|---|---|---|
+| 19 | `2f15bc735a8b60d0eada27a1125333d6ae4512fc` | R1 不可绕过自动风险识别 + 密码学可信 HUMAN 审批 | test_r1_risk_approval 全绿；真实 CLI/Hook 7/7 |
+| 20 | `7f3fcdf9c0e3dd14498cc38653cd39022a84b05e` | R2 Artifact 必填身份 + 隔离 fail-closed + 44 项闭合负向测试 | test_security_closure 44 OK；canonical 1410 OK |
+
+> 统一全量回归：**1410 OK (skipped=6)**，123.7s，exit 0（基线 1366，+44，无删减）。
+> 真实 CLI/Hook 负向 ad-hoc：`HERMES_VERIFY_SECURITY_CLOSURE=PASS (7/7)` exit 0。
+> ADR-0013 增补；报告 `final-acceptance-fix/security-closure-report.md`。
+> main 未动（本地 `668b296`）；aegis-v1.0.0 Tag（`220e326`）未动；未合并/未创建 Release。
+> 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪。
