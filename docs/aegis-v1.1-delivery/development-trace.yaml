@@ -95,3 +95,50 @@ stop_conditions:
   delivery_list_provided: true
   gaps_and_risks_disclosed: true
   submitted_to_chatgpt_independent_acceptance: PENDING_USER_ACTION
+
+final_trust_boundary_hardening:
+  task_id: aegis-v1.1-final-trust-boundary-hardening
+  agent: Hermes (qwen4-max)
+  baseline: 6e96a6734d4316f9eecb3783024205e73773c3d8
+  branch: feature/aegis-v1.1-workflow-readiness
+  risk_tier: HIGH
+  mode: batch_fix
+  applied_rules: [EQ-05, EQ-08, EQ-09, EQ-10, EQ-11, EQ-16, ARCH-002]
+  design_decisions:
+    - "F1: attested runner-injected TrustContext (HMAC-SHA256 + protected runner secret); ledger reference taken from attested bundle; source constraints (out-of-project path / strict perms / trusted owner uid / non-empty identity); fail-closed"
+    - "F2: SQLite BEGIN IMMEDIATE + UNIQUE approval_id/nonce; check-and-consume single transaction; revoke priority; rollback on write failure; corrupt/read-only/in-project fail-closed"
+    - "F3: per-file content manifest (path+status+mode+sha256) sorted into change_digest; -uall expand untracked dirs; TOCTOU re-sample + stat guard; unreadable marked; git failure -> uncertain; engine output excluded"
+    - "F1/F2 share approval_trust.py trust-boundary module; F3 is risk.py; core+tests committed together to avoid red intermediate states"
+  changed_files:
+    - .aegis/core/engine/approval_trust.py
+    - .aegis/core/engine/run.py
+    - .aegis/core/engine/risk.py
+    - .aegis/tests/trust_fixtures.py
+    - .aegis/tests/test_f1_trust_provider.py
+    - .aegis/tests/test_f2_ledger_atomic.py
+    - .aegis/tests/test_f3_change_snapshot.py
+    - .aegis/tests/test_f123_integration.py
+  commits:
+    f1: ac953619d629ae999ef115b795ad157309f05178
+    f2: 21a1ae8f9ba12ecf63ae141feaf9cb4263f8b4cb
+    f3: 788885c68716b0341f7c29d06f784c52d428041f
+    integration: 675c9c04d8fd088e7c5d0b296735ef2a1816899f
+    docs: FINAL_HEAD
+  verification_evidence:
+    canonical: {total: 1486, passed: 1480, failed: 0, errors: 0, skipped: 6, elapsed_s: 144.382, result: OK, exit_code: 0, baseline: 1441, added: 45, removed: 0}
+    new_tests: {f1: 13, f2: 14, f3: 12, integration: 7}
+    ad_hoc: {marker: HERMES_VERIFY_R1R5_REAL=PASS, checks: 10, passed: 10, exit_code: 0, real_cli: true, real_pre_commit_hook: true, multiprocess: true}
+    environment: {python: 3.10.5, pyyaml: 6.0.1, platform: Darwin-arm64}
+  exceptions: []
+  external_not_integrated: [OB-18, OB-19, OB-20, OB-21]
+  final_status: COMPLETE_PENDING_INDEPENDENT_ACCEPTANCE
+  stop_conditions:
+    stopped_development: true
+    auto_second_round: false
+    auto_merge: false
+    release_created: false
+    main_modified: false
+    historical_tag_moved: false
+    nested_aegis_touched: false
+    pushed_feature_branch: true
+    submitted_to_chatgpt_independent_acceptance: PENDING_USER_ACTION

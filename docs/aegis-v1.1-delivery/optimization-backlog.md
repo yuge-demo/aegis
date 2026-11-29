@@ -25,6 +25,7 @@
 | OB-18 | 外部审批服务（独立签发端）未接入 | 人工批准/私钥签发/责任人记录在外部系统；本轮仅 env/受保护文件接口边界 | 集成独立 Approval Issuer 服务（展示真实变更→收集人工批准→签发→供信任根/凭证） | 高 |
 | OB-19 | 人类身份认证（自然人↔公钥）未接入 | Ed25519 仅证明私钥持有，不证明自然人身份 | 外部审批端做身份认证（SSO/实名）并把公钥绑定到可信自然人 | 高 |
 | OB-20 | 信任根/防重放账本为受保护文件实现 | 生产级防篡改/可用性不足 | 接 KMS / OS keychain 信任根 + 外部持久化审批账本（事务/审计/高可用） | 中 |
+| OB-21 | F1 runner secret 的平台级保护依赖部署（CI protected variable / root-owned 受保护文件） | 若 secret 可被 Agent 步骤读/覆盖，attestation 边界失效 | CI 平台强制 protected variable / 受保护文件注入 secret，Agent 步骤不可读改；部署校验来源约束 | 高 |
 
 ## 本轮已立即解决（非 Backlog，符合"不能延期"清单）
 - Gate 静默放行风险：scheduler fail-closed（缺工具/崩溃/超时/零扫描→BLOCKED，非 PASS），6 态语义齐全，真实测试。
@@ -53,3 +54,11 @@
 
 > 仍留 Backlog（外部能力，未冒充完成）：OB-18（外部审批服务集成）；OB-19（人类身份认证）；
 > OB-20（KMS/OS keychain 信任根 + 外部持久化账本）。OB-15/16/17 沿用。
+
+## FINAL TRUST BOUNDARY HARDENING（F1/F2/F3，基线 6e96a67）本轮已立即解决（非 Backlog）
+- F1 信任来源替换：attested TrustContext（HMAC + 受保护 runner secret）+ 来源约束（项目外/权限/owner/身份）+ 账本引用取自 attested bundle；不可验 → fail-closed。
+- F2 并发重放：SQLite `BEGIN IMMEDIATE` + 唯一约束，检查消费同事务，撤销优先，写失败回滚；真实多进程恒 1 胜者，崩溃回滚，跨重启识别。
+- F3 变更摘要遗漏：逐文件内容 manifest（含未跟踪/二进制/模式）入 digest；TOCTOU 重采 + 不可读 → uncertain；Git 失败绝不出可信 LOW；引擎产物排除。
+
+> 仍留 Backlog：OB-18/19/20（外部审批服务/人类身份/KMS 与高可用账本）；新增 OB-21（runner secret 平台级保护部署）；OB-15/16/17 沿用。
+> F2 账本生产级高可用/外部持久化并入 OB-20；F3 非数据库级强一致快照以 uncertain fail-closed 兜底（known-gaps M3，非阻塞）。

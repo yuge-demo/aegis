@@ -67,3 +67,22 @@
 > 外部能力诚实区分：密码学验证已实现；人类身份认证/外部审批服务/KMS 信任根**未接入**（OB-18/19/20），期间 HIGH/CRITICAL 保持 BLOCKED。
 > 权威远端 `github`=yuge-demo/aegis（`56841e5..HEAD` fast-forward，0/0）；`origin`=Gitee 镜像。
 > 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪（diff 命中 0）。
+
+## FINAL TRUST BOUNDARY HARDENING（F1/F2/F3，基线 6e96a67 → HEAD）
+
+| # | 提交 SHA | 整改 | 验证 |
+|---|---|---|---|
+| 24 | `ac953619d629ae999ef115b795ad157309f05178` | F1 attested Trust Provider 注入边界（+ F2 SQLite substrate，共享 trust-boundary 模块）+ run 接线 + 夹具 | test_f1_trust_provider 13 OK |
+| 25 | `21a1ae8f9ba12ecf63ae141feaf9cb4263f8b4cb` | F2 跨进程原子消费证明套件（真实多进程 subprocess） | test_f2_ledger_atomic 14 OK |
+| 26 | `788885c68716b0341f7c29d06f784c52d428041f` | F3 内容绑定 change_digest + 一致性快照 | test_f3_change_snapshot 12 OK |
+| 27 | `675c9c04d8fd088e7c5d0b296735ef2a1816899f` | F1+F2+F3 完整审批链组合集成 | test_f123_integration 7 OK |
+| 28 | （docs 提交，最终 HEAD） | ADR-0013 / known-gaps / backlog / commit-list / trust-boundary-report / development-trace | 文档与实现一致 |
+
+> 统一全量回归：**1486 OK (skipped=6)**，144.382s，exit 0（基线 1441，+45，无删减）。
+> ad-hoc 真实 CLI/Hook + Core 攻击模拟：`HERMES_VERIFY_R1R5_REAL=PASS (10/10)` exit 0。
+> F1/F2 共享 trust-boundary 模块（approval_trust.py），F3 为 risk.py；每修复独立提交，完整回归后推送。
+> ADR-0013 增补；报告 `final-acceptance-fix/trust-boundary-report.md`。
+> main 未动（GitHub `39626a0`；本地/Gitee 独立仓 `668b296`）；aegis-v1.0.0 Tag（`220e326`）未动；未合并/未创建 Release。
+> 外部能力诚实区分：attestation 校验/SQLite 原子消费/内容绑定 digest 已实现；人类身份/外部审批服务/KMS/runner secret 平台保护未接入（OB-18/19/20/21），期间 HIGH/CRITICAL 保持 BLOCKED。
+> 权威远端 `github`=yuge-demo/aegis（`6e96a67..HEAD` fast-forward，0/0）；`origin`=Gitee 镜像。
+> 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪（diff 命中 0）。

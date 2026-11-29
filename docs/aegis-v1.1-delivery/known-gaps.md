@@ -108,3 +108,28 @@
 - K4 I1 已被 R1-B-01 取代：信任根不再依赖项目内 `approval-trust.yaml`；缺外部信任根/账本 → HIGH/CRITICAL 一律 BLOCKED。
 - K5 外部能力未接入期间，相关 HIGH/CRITICAL 操作**保持 BLOCKED**（fail-closed），不以本地签名测试冒充完整审批系统投产。
 - K6 GitHub 服务端强制 / 远程 CI 运行证据仍待 Admin 授权 / 推送后采集（OB-15/16，本轮未改服务端设置）。
+
+## L. FINAL TRUST BOUNDARY HARDENING（F1/F2/F3，基线 6e96a67 → ac95361/21a1ae8/788885c/675c9c0）关闭的核心缺陷
+- **F1 关闭**：信任根/账本来源不可被 Agent 替换——权威源为受信任 Runner 注入的 attested TrustContext
+  （HMAC-SHA256 attestation + 受保护 runner secret）；校验 attestation + 来源约束（项目外路径/严格权限/可信 owner uid/
+  非空来源身份与 run id）；账本引用取自 attested bundle。伪造 inline root/替换文件路径/项目内路径/权限不符/来源缺失/
+  不可验 attestation/替换账本引用 → 一律 fail-closed，HIGH/CRITICAL BLOCKED。私钥不入 AEGIS。
+- **F2 关闭**：审批账本跨进程原子消费——SQLite `BEGIN IMMEDIATE` + approval_id/nonce 唯一约束，检查与消费同事务；
+  撤销优先；写失败回滚；corrupt/read-only/项目内 DB fail-closed；审计保留。真实多进程竞争恒恰 1 胜者；崩溃事务回滚；
+  多次启动仍识别已消费。
+- **F3 关闭**：变更摘要遗漏未跟踪内容——逐文件内容 manifest（path+status+mode+sha256 真实字节）排序入 change_digest；
+  未跟踪目录展开/聚合；不可读文件标记不静默跳过；采集后重采 git status + 读前后 stat → TOCTOU/不可读 → uncertain；
+  Git 失败 → no-trusted-baseline（绝不出可信 LOW）；引擎产物排除。
+- 验证：canonical **1486 OK (skipped=6)**，144.382s，exit 0（+45，无删减）；ad-hoc 真实 CLI/Hook + Core **10/10 PASS**
+  （`HERMES_VERIFY_R1R5_REAL=PASS`）；F1+F2+F3 完整审批链集成 7 例绿。详见 `final-acceptance-fix/trust-boundary-report.md`。
+
+## M. F1/F2/F3 闭合后仍存风险 / 边界假设（诚实披露，非阻塞，已登记 Backlog）
+- M1 **runner secret 平台级保护是 F1 边界前提**：attestation 强度依赖 secret 由 CI protected variable / root-owned
+  受保护文件注入，Agent 步骤不可读/覆盖。引擎校验 attestation + 来源约束并 fail-closed；普通本地 CLI 无受信任注入 →
+  absent → BLOCKED（已测）。「Agent 完全拥有 Runner 环境含 secret」超出威胁模型（Runner 按定义可信），生产部署须由
+  CI 平台/受保护文件强制 secret 不可覆盖（OB-21）。
+- M2 F2 账本为本地 SQLite 受保护文件实现：跨进程原子性已真实验证；生产级高可用/外部持久化/KMS 仍未接入（OB-20）。
+- M3 F3 一致性快照为「采集后重采 + 读前后 stat」漂移检测：检测到漂移 → uncertain → 阻断高风险；非数据库级事务快照，
+  极端并发下以 fail-closed（uncertain）兜底，不冒充强一致快照。
+- M4 人类身份认证/外部审批服务/KMS 信任根仍未接入（OB-18/19/20）；期间相关 HIGH/CRITICAL 保持 BLOCKED。
+- M5 GitHub 服务端强制/远程 CI 运行证据仍待 Admin 授权/推送后采集（OB-15/16，本轮未改服务端设置）。

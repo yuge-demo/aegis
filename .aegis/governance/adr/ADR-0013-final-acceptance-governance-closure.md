@@ -172,3 +172,49 @@ ordinary project config. R1-B only; no other governance module rebuilt.
   stay BLOCKED (fail-closed); a local signature test is NOT claimed as a production
   approval system. GitHub server-side enforcement / remote CI evidence still pending
   (OB-15/16); no server settings modified.
+
+## FINAL TRUST BOUNDARY HARDENING (F1 / F2 / F3, baseline 6e96a67)
+
+### F1 — Attested trusted-runner Trust Provider
+- The authoritative trust source is a runner-injected `TrustContext` carrying an
+  HMAC-SHA256 attestation over the bundle (keys + source identity + trusted run id
+  + ledger reference), keyed by a PROTECTED runner secret. `load_trust_context`
+  verifies the attestation (constant-time) AND source constraints: path outside the
+  project, no group/world-write, trusted owner uid, non-empty source/run identity.
+  The ledger reference is read FROM the attested bundle, so the agent cannot point
+  it at a store it controls. Forged inline root / swapped ledger / in-project path /
+  permission or owner violation / missing or unverifiable attestation all fail
+  closed (ok=False) -> HIGH/CRITICAL BLOCKED. No approval private seed in AEGIS.
+- Boundary assumption: the runner secret must be platform-protected (CI protected
+  variable / root-owned protected file) so the agent step cannot read or override
+  it. A plain local CLI with no trusted injection fails closed (absent). An agent
+  that fully owns the runner env (incl. the secret) is out of the threat model
+  (the runner is trusted by definition); production deployment must enforce secret
+  protection (OB-21).
+
+### F2 — Atomic cross-process consumption (SQLite)
+- `ApprovalLedger` is SQLite-backed: `BEGIN IMMEDIATE` + UNIQUE approval_id/nonce,
+  check-and-consume in ONE transaction, revocation checked before consumption,
+  audit rows preserved, rollback on any write failure. Corrupt / read-only /
+  unwritable / in-project store -> available=False (fail-closed). Proven with REAL
+  independent processes (subprocess): N racing one credential -> exactly one winner;
+  crashed transaction rolls back; persistence across restarts.
+
+### F3 — Content-bound change_digest + consistent snapshot
+- `resolve_change_evidence` builds a per-file content manifest (path + status + mode
+  + sha256 of real bytes) for staged/unstaged/untracked/new/deleted/renamed/binary/
+  mode-changed files, sorted into `change_evidence_digest`. Untracked directories
+  expanded (-uall) / aggregated. Unreadable files marked (not skipped); git status
+  re-sampled after collection + per-file stat before/after read -> TOCTOU mutation
+  or unreadable => uncertain; git failure => no-trusted-baseline (never trustworthy
+  LOW). Engine run output excluded.
+
+### Consequences (F1/F2/F3 closure)
+- Full canonical regression: **1486 OK (skipped=6)**, 144.382s, exit 0; +45 tests vs
+  the 1441 baseline, none removed. ad-hoc real CLI/Hook + Core attack simulation
+  10/10 PASS (HERMES_VERIFY_R1R5_REAL=PASS). Combined approval-chain integration
+  (real git -> digest -> issuance -> provider verify -> Ed25519 -> SQLite consume ->
+  gate) green; breaking any step keeps HIGH from PASSing.
+- F1 and F2 share the trust-boundary module (approval_trust.py); F3 is risk.py.
+  External integration honestly distinguished (OB-18/19/20/21); GitHub server-side
+  enforcement / remote CI evidence still pending (OB-15/16); no server settings modified.
