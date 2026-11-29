@@ -271,11 +271,13 @@ def parse_registry(text: str) -> BusinessRegistry:
         return BusinessRegistry((), (RegistryError(
             "REGISTRY_DEPENDENCY", "PyYAML is required to parse the registry",
             "registry"),))
+    from core.loader import safe_load_yaml, RegistryParseError
     try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+        data = safe_load_yaml(text)
+    except RegistryParseError as exc:
         return BusinessRegistry((), (RegistryError(
-            "REGISTRY_YAML_ERROR", f"registry YAML parse error: {exc}", "registry"),))
+            "REGISTRY_YAML_ERROR", f"registry YAML: {exc.code}: {exc.message}",
+            "registry"),))
     if data is None:
         return BusinessRegistry((), (RegistryError(
             "REGISTRY_SHAPE", "registry is empty", "registry"),))

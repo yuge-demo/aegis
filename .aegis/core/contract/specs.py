@@ -43,10 +43,11 @@ def read_spec_file(path: Path) -> Tuple[Optional[Any], Optional[str]]:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         return None, f"cannot read spec file: {exc}"
+    from core.loader import safe_load_yaml, RegistryParseError
     try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        return None, f"spec parse error: {exc}"
+        doc = safe_load_yaml(text)
+    except RegistryParseError as exc:
+        return None, f"spec {exc.code}: {exc.message}"
     if doc is None:
         return None, "spec file is empty"
     return doc, None

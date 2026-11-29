@@ -151,21 +151,9 @@ def read_registry(path: Path) -> Tuple[Optional[Any], Optional[str]]:
     except OSError as exc:
         return None, f"cannot read registry: {exc}"
     try:
-        loader_mod._check_recursive_aliases(text)
-    except loader_mod._RecursiveAliasError as exc:
-        return None, f"RECURSIVE_YAML_ALIAS: {exc}"
-    except yaml.YAMLError as exc:
-        return None, f"YAML_PARSE_ERROR: {exc}"
-    try:
-        loader_mod._check_duplicate_keys(text)
-    except loader_mod._DuplicateKeyError as exc:
-        return None, f"DUPLICATE_YAML_KEY: {exc}"
-    except yaml.YAMLError as exc:
-        return None, f"YAML_PARSE_ERROR: {exc}"
-    try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        return None, f"YAML_PARSE_ERROR: {exc}"
+        data = loader_mod.safe_load_yaml(text)
+    except loader_mod.RegistryParseError as exc:
+        return None, f"{exc.code}: {exc.message}"
     return data, None
 
 

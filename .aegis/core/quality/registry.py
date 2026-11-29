@@ -155,8 +155,9 @@ def load_registry(path: Path, project_root: Path) -> Tuple[dict, List[str]]:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         return {}, [f"registry read failed: {exc}"]
+    from core.loader import safe_load_yaml, RegistryParseError
     try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        return {}, [f"registry YAML parse error: {exc}"]
+        data = safe_load_yaml(text)
+    except RegistryParseError as exc:
+        return {}, [f"registry {exc.code}: {exc.message}"]
     return validate_registry(data, project_root)

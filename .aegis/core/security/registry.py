@@ -87,10 +87,11 @@ def load_registry(path: Path) -> Dict:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise RegistryError(f"registry unreadable: {path}: {exc}")
+    from core.loader import safe_load_yaml, RegistryParseError
     try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise RegistryError(f"registry is not valid YAML: {path}: {exc}")
+        doc = safe_load_yaml(text)
+    except RegistryParseError as exc:
+        raise RegistryError(f"registry {exc.code}: {path}: {exc.message}")
     if not isinstance(doc, dict):
         raise RegistryError(f"registry must be a YAML mapping: {path}")
     unknown = set(doc) - {"version", "checker", "settings"}

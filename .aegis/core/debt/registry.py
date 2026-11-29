@@ -338,15 +338,12 @@ def load_debt_registry(path: Any) -> dict:
     except OSError as exc:
         _err(errors, "REGISTRY_READ_ERROR", f"cannot read registry: {exc}", "$")
         return result
+    from core.loader import safe_load_yaml, RegistryParseError
     try:
-        loader = _AegisSafeLoader(text)
-        try:
-            raw = loader.get_single_data()
-        finally:
-            loader.dispose()
-    except yaml.YAMLError as exc:
+        raw = safe_load_yaml(text)
+    except RegistryParseError as exc:
         _err(errors, "REGISTRY_PARSE_ERROR",
-             f"YAML parse failed (safe loader only): {exc}", "$")
+             f"YAML parse failed ({exc.code}): {exc.message}", "$")
         return result
     if raw is None:
         raw = {}

@@ -104,10 +104,11 @@ def load_advisories(sources: List[Path]) -> List[Dict]:
         else:
             raise AdvisoryError(f"advisory source not found: {p}")
         for f in files:
+            from core.loader import load_yaml_file, RegistryParseError
             try:
-                doc = yaml.safe_load(f.read_text(encoding="utf-8"))
-            except (OSError, yaml.YAMLError, UnicodeDecodeError) as exc:
-                raise AdvisoryError(f"advisory file unreadable/invalid YAML: {f}: {exc}")
+                doc = load_yaml_file(f)
+            except RegistryParseError as exc:
+                raise AdvisoryError(f"advisory file {exc.code}: {f}: {exc.message}")
             if isinstance(doc, dict):
                 raw = doc.get("advisories")
             elif isinstance(doc, list):

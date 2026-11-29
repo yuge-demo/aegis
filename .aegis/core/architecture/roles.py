@@ -133,11 +133,12 @@ def _read_yaml_mapping(path: Path, code_prefix: str) -> Dict[str, Any]:
     except (OSError, UnicodeDecodeError) as exc:
         raise ArchitectureInputError(
             f"{code_prefix}_READ_ERROR", f"cannot read {path}: {exc}", path)
+    from core.loader import safe_load_yaml, RegistryParseError
     try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+        data = safe_load_yaml(text)
+    except RegistryParseError as exc:
         raise ArchitectureInputError(
-            f"{code_prefix}_YAML_PARSE_ERROR", f"{path}: {exc}", path)
+            f"{code_prefix}_{exc.code}", f"{path}: {exc.message}", path)
     if not isinstance(data, dict):
         raise ArchitectureInputError(
             f"{code_prefix}_STRUCTURE",

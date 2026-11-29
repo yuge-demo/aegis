@@ -199,27 +199,13 @@ def load_registry(registry_path: Path, project_root: Path) -> RegistryResult:
             "REGISTRY_READ_ERROR", f"cannot read registry: {exc}", where))
         return res
 
-    # Reuse the frozen loader's construction-stage safety pre-passes (EQ-05).
-    # They RAISE yaml.YAMLError subclasses on violation (F-26 duplicate keys,
-    # P1.1.1 recursive aliases); convert to registry issues, fail-closed.
-    from core import loader as _loader
+    # Unified safe parse (EQ-05 single authority): the core loader performs the
+    # recursive-alias / duplicate-key / syntax safety pre-passes; fail-closed.
+    from core.loader import safe_load_yaml, RegistryParseError
     try:
-        _loader._check_recursive_aliases(text)
-        _loader._check_duplicate_keys(text)
-    except yaml.YAMLError as exc:
-        code = ("RECURSIVE_YAML_ALIAS"
-                if type(exc).__name__ == "_RecursiveAliasError"
-                else "DUPLICATE_YAML_KEY"
-                if type(exc).__name__ == "_DuplicateKeyError"
-                else "YAML_PARSE_ERROR")
-        issues.append(RegistryIssue(code, f"registry YAML: {exc}", where))
-        return res
-
-    try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        issues.append(RegistryIssue(
-            "YAML_PARSE_ERROR", f"registry YAML parse error: {exc}", where))
+        doc = safe_load_yaml(text)
+    except RegistryParseError as exc:
+        issues.append(RegistryIssue(exc.code, f"registry YAML: {exc.message}", where))
         return res
 
     if not isinstance(doc, dict):
