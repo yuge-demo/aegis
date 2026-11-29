@@ -1,0 +1,38 @@
+# AEGIS v1.1 WP-F — example opt-in security registry (ADR-0009).
+#
+# Copy this file to <project_root>/.aegis/governance/registries/security.yaml
+# to enable the security checker for a project. The checker is OPT-IN:
+#   registry absent      -> SKIPPED (exit 0, explicitly not a PASS)
+#   registry malformed   -> BLOCKED (exit 4, fail-closed)
+#
+# All settings shown are the defaults; every sub-scan can be disabled
+# independently. Unknown keys are rejected (fail-closed).
+version: 1
+checker: security
+settings:
+  secret_scan:
+    enabled: true
+    # gitleaks is used additively when installed; the built-in pattern +
+    # entropy scanner ALWAYS runs, so a missing gitleaks is never a silent PASS.
+    use_gitleaks: true
+    gitleaks_timeout_seconds: 120
+  advisory_scan:
+    enabled: true
+    # Optional override of the advisory database locations. Paths are relative
+    # to THIS registry file's directory. Default (key omitted): the AEGIS-shipped
+    # generic database at <aegis>/.aegis/governance/advisories plus the project's
+    # own <project_root>/.aegis/governance/advisories when present.
+    # An explicit empty list [] disables advisory matching (recorded as a reason).
+    # advisory_sources:
+    #   - ../advisories
+  code_patterns:
+    enabled: true
+  migration_scan:
+    enabled: true
+    # Optional restriction of SQL migration discovery to these project-root-
+    # relative directories. Default (key omitted): every *.sql / *.ddl file in
+    # the project tree (VCS/build/dependency directories are always skipped).
+    # migration_roots:
+    #   - db/migration
+  data_deletion:
+    enabled: true

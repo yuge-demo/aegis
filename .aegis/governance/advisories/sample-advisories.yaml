@@ -1,0 +1,59 @@
+# AEGIS v1.1 WP-F — GENERIC sample advisory database (ADR-0009).
+#
+# This file is a SAMPLE shipped with AEGIS. All packages below are FICTIONAL
+# placeholders so the sample never produces findings on real projects. Replace
+# or extend with real, project-agnostic vulnerability intelligence.
+#
+# Format (validated fail-closed by core/security/advisories.py):
+#   advisory_id      unique stable id (required)
+#   package          dependency name as declared (required); maven uses
+#                    "groupId:artifactId"
+#   ecosystem        npm | pypi | maven | go | module | any   (default: any)
+#                    "module" matches modules[].allowed_dependencies in
+#                    aegis-project.yaml (internal module ids)
+#   affected_versions  range string or list of range strings (OR semantics);
+#                    comma-separated clauses are AND. "*" = all versions.
+#   severity         critical | high | medium | low (required);
+#                    critical/high matches are BLOCKING findings
+#   fixed_version    optional first fixed version
+#   title / description / references  optional context
+#
+# A project finding is formed ONLY when an advisory matches a DECLARED
+# dependency of the scanned project. Undeterminable declared versions yield
+# UNKNOWN (fail-closed), never a fabricated match or a silent PASS.
+advisories:
+  - advisory_id: AEGIS-SAMPLE-0001
+    package: acme-logger
+    ecosystem: npm
+    affected_versions: "<1.4.2"
+    severity: high
+    fixed_version: 1.4.2
+    title: "SAMPLE (fictional): prototype pollution in acme-logger"
+    description: >
+      Fictional sample entry demonstrating the generic advisory format.
+      acme-logger does not exist; this entry matches nothing in real projects.
+    references:
+      - "https://example.invalid/advisories/AEGIS-SAMPLE-0001"
+  - advisory_id: AEGIS-SAMPLE-0002
+    package: "com.example:widget-core"
+    ecosystem: maven
+    affected_versions: ">=2.0.0,<2.3.1"
+    severity: medium
+    fixed_version: 2.3.1
+    title: "SAMPLE (fictional): path traversal in com.example:widget-core"
+    description: >
+      Fictional sample entry demonstrating a maven groupId:artifactId advisory
+      with a bounded version range. Matches nothing in real projects.
+    references:
+      - "https://example.invalid/advisories/AEGIS-SAMPLE-0002"
+  - advisory_id: AEGIS-SAMPLE-0003
+    package: shared-lib
+    ecosystem: module
+    affected_versions: "*"
+    severity: low
+    title: "SAMPLE (fictional): internal module governance notice"
+    description: >
+      Fictional sample entry demonstrating an advisory against an internal
+      module id declared via modules[].allowed_dependencies. Replace with real
+      internal governance notices as needed.
+    references: []
