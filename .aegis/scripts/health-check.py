@@ -921,6 +921,8 @@ def scan_project(config_path):
     # never from os.getcwd() (task §3 forbids cwd-based root inference).
     project_root = (Path(cfg.project_root).resolve() if cfg
                     else Path(config_path).resolve().parent.parent)
+    scan_root = (Path(cfg.scan_root).resolve() if cfg
+                 else Path(config_path).resolve().parent.parent)
     module_stats = []
     findings = []
     reasons = []
@@ -979,7 +981,7 @@ def scan_project(config_path):
 
     for m in sorted(cfg.modules, key=lambda x: x.module_id):
         langs, skip_reason = _module_languages(m, tech)
-        stat = {"module_id": m.module_id, "module_path": _rel(m.module_path, project_root),
+        stat = {"module_id": m.module_id, "module_path": _rel(m.module_path, scan_root),
                 "kind": m.kind, "status": STATUS_PASS, "files_scanned": 0,
                 "by_language": {}, "dedup_skipped": 0, "reasons": [],
                 "discovered_files": 0, "analyzed_files": 0, "skipped_files": 0,
@@ -1008,7 +1010,7 @@ def scan_project(config_path):
         for root in m.source_roots:
             rp = Path(root)
             if not rp.is_dir():
-                missing_roots.append(_rel(rp, project_root))
+                missing_roots.append(_rel(rp, scan_root))
                 continue
             for f in sorted(rp.rglob("*")):
                 if not f.is_file() or _is_generated(f):
@@ -1026,7 +1028,7 @@ def scan_project(config_path):
         for f in discovered:
             ext = f.suffix.lower()
             lang = ext_map.get(ext)
-            relf = _rel(f, project_root)
+            relf = _rel(f, scan_root)
             if lang is not None:
                 source_discovered += 1
                 if lang not in langs:
@@ -1050,7 +1052,7 @@ def scan_project(config_path):
                         {"file": relf, "extension": ext, "reason": "no registered analyzer"})
                     continue
                 try:
-                    r = analyzer.analyze(str(f), project_root, adapters_by_lang.get(lang, []))
+                    r = analyzer.analyze(str(f), scan_root, adapters_by_lang.get(lang, []))
                 except Exception as e:
                     errors.append(f"read error: {relf}: {e}")
                     continue

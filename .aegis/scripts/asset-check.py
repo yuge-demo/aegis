@@ -1328,6 +1328,8 @@ def scan_project(config_path):
     cfg = cfg_result.config
     project_root = (Path(cfg.project_root).resolve() if cfg
                     else Path(config_path).resolve().parent.parent)
+    scan_root = (Path(cfg.scan_root).resolve() if cfg
+                 else Path(config_path).resolve().parent.parent)
     if cfg is None:
         reasons = ["config could not be loaded"]
         for iss in cfg_result.issues:
@@ -1342,22 +1344,22 @@ def scan_project(config_path):
     _t0 = time.perf_counter()
     try:
         assets, out_of_scope, disc_stats, exclusions = discover_assets(
-            project_root, cfg, settings)
-        tests, gaps, missing_roots = discover_tests(cfg, project_root)
-        refs = build_references(tests, assets, cfg, project_root)
+            scan_root, cfg, settings)
+        tests, gaps, missing_roots = discover_tests(cfg, scan_root)
+        refs = build_references(tests, assets, cfg, scan_root)
         ownership, contents, sql_assets = build_ddl_ownership(assets, cfg)
         seed_issues = check_seed_idempotency(contents)
         ddl_issues = check_ddl_idempotency(contents)
-        deleted, git_ok = git_deletions(project_root)
+        deleted, git_ok = git_deletions(scan_root)
         owners_by_table = defaultdict(list)
         for m in cfg.modules:
             for tbl in m.owned_tables:
                 owners_by_table[_norm_table(tbl)].append(m.module_id)
         disambig = disambiguate_deletion_refs(refs["missing_fixtures"], deleted,
-                                              project_root)
+                                              scan_root)
         impacts, broken = build_deletion_impacts(deleted, refs["reverse_index"],
                                                  refs["missing_fixtures"], ownership,
-                                                 assets, project_root, owners_by_table,
+                                                 assets, scan_root, owners_by_table,
                                                  disambig=disambig)
     except Exception as exc:                       # Tier-1: never crash silently
         return _report(STATUS_UNKNOWN, project_root,
