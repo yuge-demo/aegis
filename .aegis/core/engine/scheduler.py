@@ -32,9 +32,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .artifact import (new_run_id, quarantine_artifact, verify_artifact,
-                       QuarantineError)
+                       QuarantineError, stamp_artifact, write_artifact_atomic,
+                       ArtifactWriteError)
 from .registry import CheckerRegistry, CheckerSpec, is_adopted
 from .result import CheckerOutcome, GateState, GATE_PRECEDENCE
+from .source_adapter import scan_integrity_block
 
 _GATE_CLASSIFY = None
 
@@ -101,7 +103,8 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
                 timeout: int = 120, run_id: Optional[str] = None,
                 run_start_ts: Optional[float] = None,
                 project_id: str = "",
-                adopted_domains: Optional[List[str]] = None) -> CheckerOutcome:
+                adopted_domains: Optional[List[str]] = None,
+                source_context: Optional[Dict[str, Any]] = None) -> CheckerOutcome:
     run_id = run_id or new_run_id()
     run_start_ts = run_start_ts if run_start_ts is not None else time.time()
     # R3: adoption (project config) is separate from intrinsic `required`; an
@@ -178,6 +181,33 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
     reason = None
     if art is not None:
         counts = _artifact_counts(art)
+        # WP-02: in trusted PR mode the engine binds a trusted source_integrity
+        # block (source manifest digest + PR/core identity + real scan count) onto
+        # the artifact and re-stamps it. Additive; local mode (no source_context)
+        # leaves the checker's artifact untouched (historical behavior preserved).
+        if source_context and spec.artifact_relpath:
+            integrity = scan_integrity_block(
+                trusted_core_sha=source_context.get("trusted_core_sha"),
+                source_commit_sha=source_context.get("source_commit_sha"),
+                source_root=source_context.get("source_root"),
+                project_id=project_id,
+                manifest=source_context.get("manifest") or {},
+                scan_count=int(counts.get("scanned_files") or 0),
+                scan_status=counts.get("execution_status") or "")
+            integrity["pr_number"] = source_context.get("pr_number") or ""
+            art["source_integrity"] = integrity
+            try:
+                art = stamp_artifact(
+                    art, run_id=run_id, project_id=project_id,
+                    checker_id=spec.checker_id,
+                    execution_status=counts.get("execution_status"),
+                    started_at=art.get("started_at"),
+                    completed_at=art.get("completed_at"),
+                    exit_code=proc.returncode,
+                    scanned_files=counts.get("scanned_files"))
+                write_artifact_atomic(project_root, spec.artifact_relpath, art)
+            except ArtifactWriteError:
+                art_issues.append("SOURCE_INTEGRITY_WRITE_FAILED")
         exec_status = counts.get("execution_status")
         if exec_status == "BLOCKED":
             state, reason = GateState.BLOCKED, "CHECKER_BLOCKED"
@@ -235,7 +265,8 @@ def schedule_checkers(registry: CheckerRegistry, scripts_dir: Path,
                       only: Optional[List[str]] = None,
                       run_id: Optional[str] = None,
                       project_id: str = "",
-                      adopted_domains: Optional[List[str]] = None) -> List[CheckerOutcome]:
+                      adopted_domains: Optional[List[str]] = None,
+                      source_context: Optional[Dict[str, Any]] = None) -> List[CheckerOutcome]:
     """Run all applicable checkers (or a named subset) under one run identity."""
     run_id = run_id or new_run_id()
     run_start_ts = time.time()
@@ -246,7 +277,8 @@ def schedule_checkers(registry: CheckerRegistry, scripts_dir: Path,
         outcomes.append(run_checker(spec, scripts_dir, project_root,
                                     technology, mode, timeout, run_id=run_id,
                                     run_start_ts=run_start_ts, project_id=project_id,
-                                    adopted_domains=adopted_domains))
+                                    adopted_domains=adopted_domains,
+                                    source_context=source_context))
     # R3: a requested or adopted checker with no legal registration is BLOCKED
     # (unknown checker), never silently dropped or turned into a false PASS.
     known = {s.checker_id for s in registry.all()}

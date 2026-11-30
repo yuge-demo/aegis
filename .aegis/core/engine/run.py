@@ -27,6 +27,7 @@ from .risk import (assess_risk, identify_change_risk, resolve_change_evidence,
 from .scheduler import schedule_checkers
 from .baseline_stage import run_baseline_compare
 from .change_evidence import build_trusted_change_evidence
+from .source_pipeline import begin_source_scan, finalize_source_scan
 
 
 def run_governance(config_path: Path, mode: str = "full",
@@ -47,6 +48,24 @@ def run_governance(config_path: Path, mode: str = "full",
     reg = registry or full_registry()
     run_id = new_run_id()
 
+    # WP-01: Trusted Change Evidence Provider — authoritative PR base..head change
+    # set from the trusted runner (None in local single-root mode). Computed once
+    # so risk grading, artifact binding and the evidence bundle share one identity.
+    trusted_pr = build_trusted_change_evidence(project_root)
+    # WP-02: pre-scan Source Manifest + trusted source context. In PR mode the
+    # scheduler binds a source_integrity block onto each artifact; in local mode
+    # pre_manifest is None and the historical path is untouched.
+    pre_manifest = begin_source_scan(config)
+    source_context = None
+    if pre_manifest is not None:
+        source_context = {
+            "manifest": pre_manifest,
+            "source_root": config.source_root,
+            "trusted_core_sha": trusted_pr.get("trusted_core_sha") or "",
+            "source_commit_sha": trusted_pr.get("head_sha") or "",
+            "pr_number": trusted_pr.get("pr_number") or "",
+        }
+
     technology = {
         k: {"enabled": (v.get("enabled", False) if hasattr(v, "get")
                         else getattr(v, "enabled", False))}
@@ -55,24 +74,28 @@ def run_governance(config_path: Path, mode: str = "full",
     outcomes = schedule_checkers(reg, scripts_dir, project_root, technology,
                                  mode="ci", timeout=timeout, only=only,
                                  run_id=run_id, project_id=config.project_id,
-                                 adopted_domains=list(config.governance.adopted_domains))
+                                 adopted_domains=list(config.governance.adopted_domains),
+                                 source_context=source_context)
     # WP-02 §F: real scan -> Artifact verification (scheduler) -> Scan Manifest ->
     # Baseline Compare -> Finding aggregation -> Gate. Read-only w.r.t. the formal
     # baseline; fail-closed when scan evidence is untrusted.
     bl_stage = run_baseline_compare(config, project_root, outcomes, run_id,
                                     mode=mode, only=only)
+    # WP-02: Source Gate — post-scan consistency + artifact identity + coverage.
+    # Injected as a REQUIRED synthetic outcome so it actually changes the final Gate.
+    source_gate = finalize_source_scan(config, run_id, outcomes, pre_manifest,
+                                       trusted_pr=trusted_pr)
+    if source_gate.active:
+        outcomes.append(source_gate.to_outcome(run_id, config.project_id))
     overall = aggregate_gate(outcomes)
     if bl_stage.block and overall != GateState.BLOCKED:
         overall = GateState.BLOCKED
 
     issues: List[str] = []
     issues.extend(bl_stage.issues)
+    issues.extend(f"SOURCE_GATE:{i}" for i in source_gate.issues)
     policy_blocked = False
     expected_change_digest = ""
-    # WP-01: Trusted Change Evidence Provider — authoritative PR base..head change
-    # set from the trusted runner (None in local single-root mode). Computed once
-    # so both risk grading and the evidence bundle bind the same trusted identity.
-    trusted_pr = build_trusted_change_evidence(project_root)
     change_ev: Dict[str, Any] = {}
     try:
         policy = load_risk_policy()
@@ -137,6 +160,7 @@ def run_governance(config_path: Path, mode: str = "full",
     trace_id = make_trace_id(config.project_id, mode, evidence["config_digest"])
     evidence["trace_id"] = trace_id
     evidence["baseline"] = bl_stage.to_evidence()
+    evidence["source_gate"] = source_gate.to_evidence()
     # WP-01: bind the trusted change-evidence identity into the evidence bundle so
     # the run proves WHICH trusted change set it graded (base/head SHA, PR, repo).
     evidence["change_evidence"] = {
