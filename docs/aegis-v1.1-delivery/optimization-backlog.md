@@ -81,3 +81,11 @@
   uncovered_count 输出；剩余「按 module kind/框架适配器的精确 glob + 逐文件明细」仍为普通优化，沿用 OB-22。
 - 本轮无新增 Backlog：F1/F2/F3 均属会造成虚假 PASS 的 Gate 级缺口，已纳入本轮修复并关闭；
   其余（远程 Actions OB-23、Manifest 性能 OB-24、形式化 Schema OB-25）沿用，不纳入本轮。
+
+## WP-12 最终 Scheduler SKIPPED 集成收口（基线 bc780fc → e39594c / f2fb80a）
+- 空适用范围闭环已**立即修复**（非 Backlog）：两种 SKIPPED 区分、可信 primary scope 裁决、Source Pipeline
+  四类区分与三态终判、非空范围 fail-closed。详见 known-gaps §O 与 unified-trust-evidence-report §7。
+- OB-22 部分推进：新增 primary applicable scope（mapper resources XML 精确化）裁决空范围；剩余「按
+  module kind/框架适配器的精确 glob + 逐文件明细」仍为普通优化，沿用 OB-22（known-gaps M11）。
+- 本轮无新增 Backlog：空适用范围误判（伪造空范围/删 Outcome/Artifact/Manifest 绕过）属会造成虚假 PASS 的
+  Gate 级缺口，已纳入本轮修复并关闭；OB-23/24/25 及其余沿用，不纳入本轮。

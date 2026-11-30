@@ -278,3 +278,62 @@ stop_conditions:
   nested_aegis_touched: false
   pushed_feature_branch_both_remotes: true
   submitted_to_chatgpt_independent_acceptance: PENDING_USER_ACTION
+
+---
+# AEGIS v1.1.0 — WP-12 FINAL SCHEDULER SKIPPED INTEGRATION CLOSURE
+task_id: aegis-v1.1.0-wp12-scheduler-skipped-integration
+agent: Hermes Senior Engineer / System Architect (qwen4-max)
+risk_tier: MEDIUM            # 既有 Scheduler/Source Pipeline 加性收口；可逆、本地、无生产数据/凭据；未触发 HIGH/CRITICAL 硬触发器
+branch: feature/aegis-v1.1-workflow-readiness
+repository: https://github.com/yuge-demo/aegis.git
+baseline_sha: bc780fc88ae682ac5db24d042dc9399ebb0a9dcc
+applied_rules:
+  - EQ-04 抽象正当性      # primary_applicable_paths 命名真实能力（主扫描范围裁决）；接线既有组件，非新治理域
+  - EQ-05 单一权威        # 空范围权威=可信 Source Manifest 重算；预期 Checker 集合权威=可信 full_registry（沿用 WP-11 F2）
+  - EQ-06 删除治理        # 本轮无删除；加性字段，宽覆盖范围与历史消费者不破坏
+  - EQ-08 错误语义        # 非空范围缺 Outcome/Artifact/Manifest/自称 SKIPPED → BLOCKED；空范围显式 SKIPPED；fail-closed
+  - EQ-09 测试真实        # 真实 Scheduler 子进程 + 真实双根 git Java+MyBatis 夹具 + 真实 aggregate_gate + 2 真实 CLI，无手工 Outcome 代替
+  - EQ-11 安全            # 不触碰凭据；空范围不可由 Agent 自声明；既有安全门禁不降低
+  - EQ-15/16 债务/例外    # known-gaps §O + optimization-backlog 登记
+design_decisions:
+  - id: WP12-D1
+    decision: 主范围与覆盖范围分离——CHECKER_PRIMARY_SUFFIXES/primary_applicable_paths 仅裁决 EMPTY_SOURCE_SCOPE；宽覆盖范围不变；mapper 主目标=resources 下 MyBatis XML（pom.xml 排除）
+    rationale: 保住 1767 历史断言；对齐 mapper-check.py 发现规则；否则 Java 项目 mapper 范围永远非空，场景 1 不成立
+  - id: WP12-D2
+    decision: EMPTY_SOURCE_SCOPE 只由可信 manifest 重算驱动；范围非空却 SKIPPED → REQUIRED_CHECKER_SELF_SKIPPED BLOCKED（判定前置于通用 not-executed，避免死代码）
+    rationale: 空范围权威单一，Agent 不可自声明；伪造空范围/擅自 SKIPPED 一律阻断
+  - id: WP12-D3
+    decision: Source Gate 三态——有 issue BLOCKED / 有真实执行 PASS / 全合法 SKIPPED 显式 SKIPPED applicable=false；保留 SOURCE_EMPTY fail-closed
+    rationale: 全 SKIPPED 不制造假 PASS 也不拖动适用治理 PASS；只放行树里有文件但某 checker 主范围为空
+changed_files:
+  - .aegis/core/engine/coverage.py
+  - .aegis/core/engine/scheduler.py
+  - .aegis/core/engine/source_pipeline.py
+  - .aegis/tests/test_wp12_scheduler_skipped.py
+commits:
+  wp12_code: e39594caf270212e43ad1c803434efeb46af30c5
+  wp12_tests: f2fb80a7b7ceb014743402f8b7c6682529779825
+  docs: FINAL_HEAD
+verification_evidence:
+  canonical: {total: 1779, passed: 1773, failed: 0, errors: 0, skipped: 6, elapsed_s: 227.640, result: OK, exit_code: 0, baseline: 1767, added: 12, removed: 0}
+  new_tests: {wp12: 12}
+  integration: {real_scheduler: true, real_source_pipeline: true, real_aggregate_gate: true, real_cli: 2, real_java_mybatis_fixture: true, hand_built_outcome_substitute: false}
+  card_scenarios: {s1_no_mapper_skipped: true, s2_with_mapper_executes: true, s3_arch_not_empty: true, s4_sql_only_asset_real_scope: true, s5_script_missing_blocked: true, s6_artifact_missing_blocked: true, s7_forged_empty_blocked: true, s8_delete_outcome_blocked: true, s9_delete_manifest_blocked: true, s10_all_skipped_no_fake_pass: true}
+  environment: {python: 3.10.5, pyyaml: 6.0.1, platform: Darwin-arm64}
+exceptions:
+  - "M11（known-gaps §O）：primary scope 为后缀/路径近似并对齐生产发现集，逐文件精确 glob 沿用 OB-22（普通优化，不造假 PASS）"
+external_not_integrated: [OB-18, OB-19, OB-20, OB-21]
+remote_actions_verified: false        # 沿用 M6/OB-23；本轮未改服务端设置
+final_status: COMPLETE_PENDING_INDEPENDENT_ACCEPTANCE
+stop_conditions:
+  stopped_development: true
+  auto_second_round: false
+  auto_merge: false
+  release_created: false
+  main_modified: false
+  historical_tag_moved: false
+  business_projects_modified: false
+  historical_records_deleted: false
+  nested_aegis_touched: false
+  pushed_feature_branch_both_remotes: true
+  submitted_to_chatgpt_independent_acceptance: PENDING_USER_ACTION

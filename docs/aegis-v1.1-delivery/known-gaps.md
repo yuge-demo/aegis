@@ -158,3 +158,21 @@
 - M10 **适用范围矩阵为 suffix 近似**：F3 的 checker scope 以文件后缀矩阵表达并对齐生产发现集，已能拦截
   零扫描/穿越/越界/计数不符；按 module kind / 框架适配器的逐文件精确 glob 仍属普通优化（OB-22），
   不造成虚假 PASS（applicable>0 必须有真实合法 scanned_paths）。
+
+## O. WP-12 最终 Scheduler SKIPPED 集成收口（基线 bc780fc → e39594c / f2fb80a）关闭的空适用范围缺口
+- **两种 SKIPPED 区分关闭**：NOT_APPLICABLE（技术栈不适用）与 EMPTY_SOURCE_SCOPE（技术栈适用但可信
+  Source Manifest 内无该 Checker 主扫描文件）均合法，各有明确原因与可信证据。EMPTY_SOURCE_SCOPE 由可信
+  manifest 重算的 primary applicable scope 驱动，Scheduler 显式 `SKIPPED / applicable=false /
+  reason=EMPTY_SOURCE_SCOPE`，不触发 ZERO_SCAN、不伪造 PASS、不允许 Agent 自行声明空范围。
+- **主范围契约**：mapper 主目标 = module resource roots 下的 MyBatis XML（pom.xml 排除）；宽覆盖范围
+  （applicable_paths / verify_scan_coverage）保持不变，1767 历史断言零改坏。
+- **Source Pipeline 四类区分 + 三态终判**：技术栈预期 / 实际适用 / 合法 SKIPPED / 必须执行但缺失；
+  范围非空缺 Outcome/Artifact/可信 Manifest、范围非空却自称 EMPTY_SOURCE_SCOPE、Checker 擅自 SKIPPED
+  一律 BLOCKED；全合法 SKIPPED → 显式 SKIPPED（applicable=false），最终结果交其他适用治理项，无虚假 PASS。
+  删 Outcome/Artifact 不能把必需 Checker 变成合法 SKIPPED（预期集合仍由可信 registry × technology/adoption 推导）。
+- 验证：canonical **1779 OK (skipped=6)**，≈227.6s，exit 0（1767 历史零删减，+12）；WP-12 真实集成 12/12
+  （真实 Scheduler→Source Pipeline→aggregate_gate + 2 真实 CLI；真实 Java+MyBatis 夹具）。
+  详见 `final-acceptance-fix/unified-trust-evidence-report.md` §7。
+- M11 **主范围为后缀/路径近似**：primary scope 以「后缀 + mapper resources 路径」表达并对齐生产发现集，
+  已能正确裁决空范围与非空范围；按 module kind / 框架适配器的逐文件精确 glob 仍属普通优化（沿用 OB-22），
+  不造成虚假 PASS（非空范围必须真实执行 + 可信 artifact + 合法 scanned_paths，空范围只由可信 manifest 重算）。

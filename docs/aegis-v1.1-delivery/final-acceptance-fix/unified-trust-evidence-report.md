@@ -178,3 +178,72 @@
   历史 1757 全部保留（零删减），本轮新增 10；WP-02/03 夹具强化为完整 PR 身份 + 真实 technology/adoption。
 - 受影响 9 模块复跑 125 OK；WP-11 10/10 OK。
 - 未修改其他已通过模块；未改 main / 未合并 / 未发布 / 未同步业务项目。
+
+## 7. WP-12 最终 Scheduler SKIPPED 集成收口（基线 bc780fc → e39594c / f2fb80a）
+
+针对独立验收提出的「空适用范围闭环」缺口，本轮在既有 Scheduler / Source Pipeline 上加性收口
+（不新建治理域、不重构其他治理模块），完成真实 `Scheduler → Source Pipeline → aggregate_gate` 闭环。
+
+### 7.1 两种合法 SKIPPED 的区分（均有可信证据）
+- **NOT_APPLICABLE**：项目技术栈不适用该 Checker（`spec.applicable(technology)` 为假）。
+- **EMPTY_SOURCE_SCOPE**：技术栈适用，但**可信 Source Manifest** 中不存在该 Checker 负责扫描的文件。
+  由可信 manifest 重算的 **primary applicable scope** 为空时，Scheduler 显式返回
+  `SKIPPED / applicable=false / reason=EMPTY_SOURCE_SCOPE`；**不触发 ZERO_SCAN、不伪造 PASS、
+  不允许 Agent 自行声明空范围**（空范围权威只来自可信 manifest 重算，绝不取自 outcome）。
+
+### 7.2 架构决议（ADR — ACCEPTED）
+- **WP12-D1 主范围与覆盖范围分离**：新增 `CHECKER_PRIMARY_SUFFIXES` / `primary_applicable_paths`
+  仅裁决「是否有真实工作要做」（EMPTY_SOURCE_SCOPE）；既有宽覆盖范围
+  `CHECKER_SCOPE_SUFFIXES` / `applicable_paths` / `verify_scan_coverage` **保持不变**，
+  以保住 1767 项历史断言不被改坏。mapper 主目标按 `mapper-check.py` 发现规则精确化为
+  「module resource roots 下的 MyBatis XML」（`_is_mapper_primary_target`：`.xml` 且路径含 `/resources/`），
+  Maven `pom.xml` 位于模块根、非 resources 树，**排除**——否则 Java 项目 mapper 范围永远非空，场景 1 无法成立。
+- **WP12-D2 空范围权威单一**：EMPTY_SOURCE_SCOPE 只由可信 manifest 重算驱动；outcome 的
+  `EMPTY_SOURCE_SCOPE` 仅在可信重算也为空时被接受。范围非空却声明 SKIPPED →
+  `REQUIRED_CHECKER_SELF_SKIPPED` → BLOCKED（判定顺序前置于通用 not-executed 信号，避免死代码）。
+- **WP12-D3 Source Gate 三态**：有 issue → BLOCKED；有真实执行 → PASS；全部合法 SKIPPED →
+  显式 SKIPPED 且 `applicable=false`，最终结果交其他适用治理项决定——**全 SKIPPED 不制造假 PASS，
+  也不拖动适用治理 PASS**。保留 `file_count==0 → SOURCE_EMPTY` 的 WP-05 fail-closed，
+  只放行「树里有文件但某 checker 主范围为空」，不削弱空源门禁。
+
+### 7.3 Source Pipeline 判定表（与 card §3 一致）
+| 情况 | 最终判定 |
+|---|---|
+| 技术栈不适用 | SKIPPED（NOT_APPLICABLE） |
+| 技术栈适用但主范围为空，有可信 SKIPPED 记录 | SKIPPED（EMPTY_SOURCE_SCOPE） |
+| 技术栈适用、范围非空、正常执行 | 正常判定 |
+| 范围非空但没有 Outcome | BLOCKED（REQUIRED_OUTCOME_MISSING） |
+| 范围非空但没有 Artifact | BLOCKED（REQUIRED_ARTIFACT_MISSING） |
+| 范围非空却声明 EMPTY_SOURCE_SCOPE | BLOCKED（REQUIRED_CHECKER_SELF_SKIPPED） |
+| 缺少可信 Manifest | BLOCKED（SOURCE_MANIFEST_MISSING） |
+| Checker 擅自声明 SKIPPED | BLOCKED（REQUIRED_CHECKER_SELF_SKIPPED / REQUIRED_CHECKER_MISSING） |
+
+> 删 Outcome / Artifact 不能把必需 Checker 变成合法 SKIPPED：预期集合仍由可信 full_registry ×
+> technology/adoption 推导（WP-11 F2），非空范围必须有真实执行 + 可信 artifact + 合法 scanned_paths。
+
+### 7.4 WP-12 真实集成测试（`tests/test_wp12_scheduler_skipped.py`，12 项）
+| # | 场景 | 手法 | 最终判定 |
+|---|---|---|---|
+| 1 | Java 无 Mapper XML | 真实 scheduler + finalize + aggregate | mapper SKIPPED（EMPTY_SOURCE_SCOPE），无 ZERO_SCAN |
+| 2 | Java 有 Mapper XML | 同上 | mapper 真实执行（artifact + scanned_paths） |
+| 3 | 有 Java 文件 | 同上 | arch 不允许 EMPTY_SOURCE_SCOPE |
+| 4 | 仅 SQL 无其他资产 | 同上 | asset 按真实适用范围判定（非空，不空跳） |
+| 5 | 脚本缺失（范围非空） | scripts_dir 副本缺 arch-check.py | BLOCKED（TOOL_MISSING） |
+| 6 | Artifact 缺失（范围非空） | 删真实 runtime artifact | BLOCKED（REQUIRED_ARTIFACT_MISSING） |
+| 7 | Agent 伪造 EMPTY_SOURCE_SCOPE | 篡改真实 scheduler outcome | BLOCKED（REQUIRED_CHECKER_SELF_SKIPPED） |
+| 8 | 删 Checker Outcome（范围非空） | 删真实 outcome | BLOCKED（REQUIRED_OUTCOME_MISSING） |
+| 9 | 删 Source Manifest | 剥离可信 manifest files | BLOCKED（SOURCE_MANIFEST_MISSING） |
+| 10 | 全部合法 SKIPPED | bin-only 源 + full registry | 显式 SKIPPED，无虚假 PASS |
+| 11 | 真实 CLI 无 Mapper XML | `aegis.py run --mode full --json` | source gate 非 BLOCKED，mapper EMPTY_SOURCE_SCOPE |
+| 12 | 真实 CLI 有 Mapper XML | 同上 | mapper 真实执行（scanned_files>0） |
+
+> 全部直驱真实生产链 `full_registry() / schedule_checkers()（真实子进程扫描，真实双根 git
+> Java+MyBatis 夹具）/ finalize_source_scan() / aggregate_gate()`，**不以手工 CheckerOutcome 代替 Scheduler**。
+> 结构攻击（5–9）从真实 scheduler 输出出发再篡改，模拟攻击者。11/12 走真实 CLI 端到端。
+> 脚本缺失用 scripts_dir 副本构造（不改可信代码）；良性 base≠head 变更用 `.md`（不在任何 checker scope）。
+
+### 7.5 WP-12 回归证据
+- **canonical 全量：1779 tests，OK，skipped=6，failed=0，errors=0，elapsed≈227.6s，exit 0。**
+  历史 1767 全部保留（零删减），本轮新增 12；真实 Java + MyBatis 夹具（`build_java_project`）真实执行。
+- WP-12 12/12 OK（含真实 CLI 两组）；WP-02/03/05/11 受影响模块复跑全绿。
+- 未降低原有安全门禁；未修改其他已通过模块；未改 main / 未合并 / 未发布 / 未同步业务项目。

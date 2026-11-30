@@ -125,3 +125,21 @@
 > 远程 GitHub Actions 仍未验证（workflow_run 需文件在默认分支，需管理员合并 main——本轮未执行，沿用 M6/OB-23）。
 > 权威远端 `github`=yuge-demo/aegis；`origin`=Gitee 镜像；feature 分支推送两远端一致。
 > 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪。
+
+## WP-12 FINAL SCHEDULER SKIPPED INTEGRATION CLOSURE（基线 bc780fc → HEAD）
+
+| # | 提交 SHA | 整改 | 验证 |
+|---|---|---|---|
+| 40 | `e39594caf270212e43ad1c803434efeb46af30c5` | Scheduler EMPTY_SOURCE_SCOPE 闭环：可信 primary scope 裁决合法 SKIPPED；非空范围 fail-closed（自称 SKIPPED/缺 Outcome/Artifact/Manifest → BLOCKED）；Source Gate 三态（coverage/scheduler/source_pipeline） | test_wp12_scheduler_skipped 12 OK；canonical **1779 OK (skipped=6)** |
+| 41 | `f2fb80a7b7ceb014743402f8b7c6682529779825` | WP-12 真实集成测试 12 项（card §4 场景 1–10 + 真实 CLI 11/12；真实 Scheduler→Source Pipeline→aggregate_gate，真实双根 git Java+MyBatis 夹具，无手工 Outcome 代替） | 12/12 OK（含 2 真实 CLI） |
+| 42 | （docs 提交，最终 HEAD） | unified-trust-evidence-report §7（含 ADR WP12-D1/D2/D3）/ known-gaps §O / optimization-backlog / commit-list / development-trace 增补 | 文档与实现一致 |
+
+> 统一全量回归：**1779 OK (skipped=6)**，≈227.6s，exit 0（基线 1767，+12，无删减）。
+> WP-12 真实集成 12/12：真实 Scheduler→Source Pipeline→aggregate_gate + 2 真实 CLI（aegis.py run --mode full --json）；
+> card §4 场景 1–10 全覆盖（无 Mapper XML 合法 SKIPPED / 有 XML 真实执行 / arch 不空跳 / 仅 SQL asset 真实判定 /
+> 脚本缺失·Artifact 缺失·伪造空范围·删 Outcome·删 Manifest → BLOCKED / 全 SKIPPED 无假 PASS）。
+> 报告 `final-acceptance-fix/unified-trust-evidence-report.md` §7。
+> main 未动；aegis-v1.0.0 Tag 未动；未合并/未创建 Release；未改 budget-server/zichan-0324；未删历史 Finding/Baseline/ADR/Trace。
+> 远程 GitHub Actions 仍未验证（沿用 M6/OB-23）；本轮未改服务端设置。
+> 权威远端 `github`=yuge-demo/aegis；`origin`=Gitee 镜像；feature 分支推送两远端一致。
+> 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪。
