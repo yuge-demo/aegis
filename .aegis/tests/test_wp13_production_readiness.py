@@ -567,5 +567,64 @@ class TestWP04MainChainE2E(_WP12Harness):
         self.assertEqual(p.returncode, 3)
 
 
+class TestWP05WorkflowConvergence(unittest.TestCase):
+    """WP-05: the deployed trusted gate (.github) and the reusable template
+    (.aegis/runners) share one authoritative security contract; the deployed
+    gate resolves exactly one non-fork PR and fails closed otherwise."""
+
+    def _load(self, p):
+        return yaml.safe_load(Path(p).read_text(encoding="utf-8"))
+
+    def _deployed(self):
+        return self._load(AEGIS.parent / ".github/workflows/aegis-trusted-gate.yml")
+
+    def _template(self):
+        return self._load(AEGIS / "runners/github-actions/aegis-trusted-approval.yml")
+
+    def test_key_invariants_consistent(self):
+        deployed, template = self._deployed(), self._template()
+        self.assertIn("workflow_run", deployed.get("on", deployed.get(True)))
+        self.assertIn("workflow_run", template.get("on", template.get(True)))
+        d_job = deployed["jobs"]["trusted-gate"]
+        t_job = template["jobs"]["trusted-gate"]
+        d_run = next(s for s in d_job["steps"]
+                     if s.get("name", "").startswith("Run AEGIS trusted gate"))
+        t_run = next(s for s in t_job["steps"]
+                     if s.get("name", "").startswith("Gate "))
+        # Both explicitly pass the trusted config (never rely on a default file).
+        for run in (d_run["run"], t_run["run"]):
+            self.assertIn("--config .aegis/aegis-project.yaml", run)
+        # Both isolate the untrusted source from the runtime artifacts.
+        self.assertIn("AEGIS_RUNTIME_ROOT", d_run["env"])
+        self.assertIn("AEGIS_RUNTIME_ROOT", t_job.get("env", {}))
+        self.assertIn("pr-source", d_run["env"]["AEGIS_SOURCE_ROOT"])
+        self.assertIn("pr-source", t_run["env"]["AEGIS_SOURCE_ROOT"])
+        # No step executes a script out of the untrusted PR source dir.
+        for job in (d_job, t_job):
+            for s in job["steps"]:
+                run = str(s.get("run", ""))
+                self.assertNotIn("bash pr-source", run)
+                self.assertNotIn("python3 pr-source", run)
+        # Both pin a trusted core checkout (default branch / protected ref).
+        self.assertTrue(any("Checkout trusted core" in s.get("name", "")
+                            for s in d_job["steps"]))
+        self.assertTrue(any("TRUSTED AEGIS core" in s.get("name", "")
+                            for s in t_job["steps"]))
+
+    def test_deployed_resolves_exactly_one_nonfork_pr(self):
+        deployed = self._deployed()
+        resolve = next(s for s in deployed["jobs"]["trusted-gate"]["steps"]
+                       if s.get("id") == "pr")
+        run = resolve["run"]
+        for token in ("PR_COUNT", "FORK_PR_UNSUPPORTED", "HEAD SHA mismatch",
+                      ".pull_requests[0].number", ".base.repo.id", ".head.repo.id"):
+            self.assertIn(token, run, token)
+
+    def test_deployed_gate_has_no_pull_request_trigger(self):
+        on = self._deployed().get("on", self._deployed().get(True))
+        self.assertNotIn("pull_request", on)
+        self.assertNotIn("pull_request_target", on)
+
+
 if __name__ == "__main__":
     unittest.main()
