@@ -87,7 +87,8 @@ def run_governance(config_path: Path, mode: str = "full",
     # aggregation -> Gate. Read-only w.r.t. the formal baseline; fail-closed when
     # scan evidence is untrusted.
     bl_stage = run_baseline_compare(config, project_root, outcomes, run_id,
-                                    mode=mode, only=only, source_gate=source_gate)
+                                    mode=mode, only=only, source_gate=source_gate,
+                                    source_manifest=pre_manifest)
     # Injected as a REQUIRED synthetic outcome so it actually changes the final Gate.
     if source_gate.active:
         outcomes.append(source_gate.to_outcome(run_id, config.project_id))

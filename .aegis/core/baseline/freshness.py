@@ -222,7 +222,7 @@ def validate_scan_bundle(bundle: ScanBundle, *, expected_project_id: Optional[st
     if _check_digests(bundle, issues):
         incomparable = True
 
-    required = tuple(bundle.required_checkers) or CHECKER_IDS
+    required = tuple(bundle.required_checkers)
     completeness = {}
     for checker in required:
         completeness[checker] = _checker_completeness(bundle, checker, issues)
@@ -399,7 +399,9 @@ def load_scan_bundle(manifest_path: Any, *, artifact_dir: Any = None) -> tuple:
         working_tree_fingerprint=raw.get("working_tree_fingerprint"),
         scan_timestamp=raw.get("scan_timestamp"), coverage_complete=raw.get("coverage_complete"),
         profiles=tuple(raw.get("profiles") or ()), module_coverage=tuple(raw.get("module_coverage") or ()),
-        required_checkers=tuple(raw.get("required_checkers") or CHECKER_IDS),
+        required_checkers=(tuple(raw["required_checkers"])
+                           if raw.get("required_checkers") is not None
+                           else CHECKER_IDS),
         checker_versions=raw.get("checker_versions") or {},
         checker_execution_status=raw.get("checker_execution_status") or {},
         artifact_digests=raw.get("artifact_digests") or {}, artifacts=artifacts,

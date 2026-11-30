@@ -126,38 +126,128 @@ def _canonical_exec_status(raw: str, findings_count: int) -> str:
     return raw
 
 
+def _classify_core_outcome(outcome: Any, spec: Any, technology: dict,
+                           source_manifest: Any) -> Tuple[str, str]:
+    """Classify a core checker outcome for the baseline manifest (WP-13 WP-02).
+
+    Legitimacy is judged by the TRUSTED registry/technology + TRUSTED Source
+    Manifest + the scheduler outcome — never by ``outcome.reason`` alone:
+      * EXECUTED           — a real scan; an artifact is required.
+      * LEGIT_NOT_APPLICABLE — SKIPPED and the registry's technology gate is
+        genuinely off (recomputed here, not trusted from the reason string).
+      * LEGIT_EMPTY_SOURCE_SCOPE — SKIPPED and the TRUSTED Source Manifest shows
+        zero primary applicable paths for this checker (recomputed here).
+      * ILLEGAL_SKIP       — SKIPPED for an unverifiable/contradicted reason;
+        the caller fails closed (BLOCKED).
+    """
+    if outcome.state != GateState.SKIPPED:
+        return "EXECUTED", ""
+    reason = outcome.reason or ""
+    if reason == "NOT_APPLICABLE":
+        if spec is not None and not spec.applicable(technology):
+            return "LEGIT_NOT_APPLICABLE", ""
+        return "ILLEGAL_SKIP", "NOT_APPLICABLE claimed but the technology gate applies"
+    if reason == "EMPTY_SOURCE_SCOPE":
+        if isinstance(source_manifest, dict) and isinstance(source_manifest.get("files"), list):
+            from .coverage import primary_applicable_paths
+            if not primary_applicable_paths(outcome.checker_id, source_manifest):
+                return "LEGIT_EMPTY_SOURCE_SCOPE", ""
+            return "ILLEGAL_SKIP", "EMPTY_SOURCE_SCOPE claimed but trusted scope is non-empty"
+        return "ILLEGAL_SKIP", "EMPTY_SOURCE_SCOPE unverifiable without a trusted Source Manifest"
+    return "ILLEGAL_SKIP", f"unverified skip reason {reason!r}"
+
+
 def _build_manifest(config: Any, project_root: Path, core_outcomes: list,
-                    run_id: str, mode: str) -> Tuple[Optional[Path], list]:
+                    run_id: str, mode: str,
+                    source_manifest: Any = None) -> Tuple[Optional[Path], list]:
     """Assemble a Scan Manifest from the verified core artifacts (runtime state).
+
+    WP-13 WP-02: a checker that is LEGITIMATELY skipped (technology not
+    applicable, or an empty trusted source scope) is recorded as SKIPPED with
+    ``artifact_required: false`` and is NOT required to have a fictional
+    artifact. A skipped checker that cannot be justified (or a required checker
+    that never ran / whose artifact is missing) fails closed (BLOCKED).
+
     Returns (manifest_path, build_issues). Writing the manifest is NOT a write to
-    the formal baseline; compare stays strictly read-only w.r.t. the baseline."""
+    the formal baseline; compare stays strictly read-only w.r.t. the baseline.
+    """
     issues: List[str] = []
     rels, digests, versions, statuses = {}, {}, {}, {}
-    required = []
+    required: List[str] = []
+    skipped: List[str] = []
+    checker_states: List[dict] = []
+    technology = {
+        k: {"enabled": (v.get("enabled", False) if hasattr(v, "get")
+                        else getattr(v, "enabled", False))}
+        for k, v in config.technology.items()
+    }
+    from .registry import full_registry
+    specs = {s.checker_id: s for s in full_registry().all()
+             if s.checker_id in CHECKER_IDS}
+    present = {o.checker_id for o in core_outcomes}
+    # A REQUIRED core checker (registry required + technology-applicable) that
+    # never produced an outcome is a missing required checker -> fail closed.
+    for cid, spec in specs.items():
+        if spec.required and spec.applicable(technology) and cid not in present:
+            issues.append(f"BASELINE_REQUIRED_CHECKER_MISSING:{cid}")
+
     for o in core_outcomes:
         c = o.checker_id
+        spec = specs.get(c)
+        verdict, detail = _classify_core_outcome(o, spec, technology, source_manifest)
+        if verdict == "LEGIT_NOT_APPLICABLE":
+            skipped.append(c)
+            checker_states.append({"checker_id": c, "execution_status": "SKIPPED",
+                                   "applicability": "NOT_APPLICABLE",
+                                   "skip_reason": "NOT_APPLICABLE",
+                                   "artifact_required": False, "artifact_digest": None})
+            continue
+        if verdict == "LEGIT_EMPTY_SOURCE_SCOPE":
+            skipped.append(c)
+            checker_states.append({"checker_id": c, "execution_status": "SKIPPED",
+                                   "applicability": "EMPTY_SOURCE_SCOPE",
+                                   "skip_reason": "EMPTY_SOURCE_SCOPE",
+                                   "artifact_required": False, "artifact_digest": None})
+            continue
+        if verdict == "ILLEGAL_SKIP":
+            issues.append(f"BASELINE_CHECKER_SELF_SKIPPED:{c}")
+            checker_states.append({"checker_id": c, "execution_status": "SKIPPED",
+                                   "applicability": "UNVERIFIED",
+                                   "skip_reason": o.reason or "",
+                                   "artifact_required": True, "artifact_digest": None})
+            continue
+        # EXECUTED: a real scan; an artifact is mandatory.
         required.append(c)
         relpath = getattr(o, "artifact", None) or ARTIFACT_RELPATHS.get(c)
         art = _read_artifact(project_root, relpath) if relpath else None
         if art is None:
             issues.append(f"BASELINE_ARTIFACT_MISSING:{c}")
+            checker_states.append({"checker_id": c, "execution_status": "MISSING",
+                                   "applicability": "APPLICABLE", "skip_reason": None,
+                                   "artifact_required": True, "artifact_digest": None})
             continue
         rels[c] = relpath
         digests[c] = _artifact_digest(thaw(art))
         versions[c] = art.get("version") or ""
         statuses[c] = _canonical_exec_status(art.get("execution_status") or "",
                                              getattr(o, "findings_count", 0) or 0)
+        checker_states.append({"checker_id": c, "execution_status": statuses[c],
+                               "applicability": "APPLICABLE", "skip_reason": None,
+                               "artifact_required": True,
+                               "artifact_digest": digests[c]})
     commit, wt = _git_provenance(project_root)
     if not commit:
         issues.append("BASELINE_SCAN_PROVENANCE_UNAVAILABLE")
     manifest = {
-        "format": _MANIFEST_FORMAT, "schema_version": 1,
+        "format": _MANIFEST_FORMAT, "schema_version": 2,
         "project_id": config.project_id, "scan_id": run_id,
         "source_commit": commit, "working_tree_fingerprint": wt,
         "scan_timestamp": "", "coverage_complete": (mode == "full"),
         "profiles": list(config.governance.applicable_profiles),
         "module_coverage": [m.module_id for m in config.modules],
         "required_checkers": required,
+        "skipped_checkers": skipped,
+        "checker_states": checker_states,
         "checker_versions": versions, "checker_execution_status": statuses,
         "artifact_digests": digests, "artifacts": rels,
     }
@@ -199,7 +289,8 @@ def _finding_dicts(findings: list) -> tuple:
 def run_baseline_compare(config: Any, project_root: Any, outcomes: list,
                          run_id: str, *, mode: str = "full",
                          only: Optional[list] = None,
-                         source_gate: Any = None) -> BaselineStageResult:
+                         source_gate: Any = None,
+                         source_manifest: Any = None) -> BaselineStageResult:
     """Read-only Baseline Compare stage. See module docstring for fail-closed rules.
 
     WP-06: ``source_gate`` (the Source Gate outcome) binds the baseline to the
@@ -224,7 +315,8 @@ def run_baseline_compare(config: Any, project_root: Any, outcomes: list,
         bp = root / ".aegis/assessments/architecture/baseline.yaml"
 
     issues: List[str] = []
-    mp, build_issues = _build_manifest(config, root, core_outcomes, run_id, mode)
+    mp, build_issues = _build_manifest(config, root, core_outcomes, run_id, mode,
+                                       source_manifest=source_manifest)
     issues.extend(build_issues)
     from .artifact import _runtime_base
     bundle, missues = load_scan_bundle(mp, artifact_dir=_runtime_base(root))
@@ -252,7 +344,8 @@ def run_baseline_compare(config: Any, project_root: Any, outcomes: list,
     else:
         state = P.BASELINE_FORMAL
 
-    untrusted_scan = (fr.status != SCAN_COMPLETE) or bool(missues)
+    untrusted_scan = ((fr.status != SCAN_COMPLETE) or bool(missues)
+                      or bool(build_issues))
     # WP-06: a failed Source Gate means the scanned source itself is unverified —
     # the baseline must not yield a trusted PASS / RESOLVED claim on it.
     if (source_gate is not None and getattr(source_gate, "active", False)
