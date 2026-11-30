@@ -64,6 +64,51 @@ CHECKER_SCOPE_BASENAMES: Dict[str, frozenset] = {
     "security": frozenset({"Pipfile", "Gemfile", "go.mod", "packages.config"}),
 }
 
+# WP-12: PRIMARY scan-target applicability — drives the trusted EMPTY_SOURCE_SCOPE
+# decision (scheduler + source pipeline). Distinct from CHECKER_SCOPE_SUFFIXES,
+# which is the broader set of paths a checker may legitimately REPORT as scanned.
+# mapper's primary scan target is MyBatis Mapper XML discovered under module
+# resource roots (mapper-check.py rglobs *.xml under mapper_roots / src/main/
+# resources). Maven pom.xml and other root-level XML are NOT mapper targets, so a
+# Java project with NO Mapper XML has an EMPTY mapper applicability scope
+# (legitimate SKIPPED), while a Java project WITH Mapper XML must really run mapper.
+# Every other checker's primary scope equals its coverage scope (no divergence).
+CHECKER_PRIMARY_SUFFIXES: Dict[str, frozenset] = {
+    "mapper": frozenset({".xml"}),
+}
+
+
+def _is_mapper_primary_target(path: str) -> bool:
+    """A MyBatis Mapper XML candidate: an .xml file under a module resource tree.
+
+    Mirrors mapper-check.py discovery (mapper_roots / src/main/resources rglob
+    *.xml). pom.xml sits at module roots, never under a resources tree, so it is
+    excluded — a Maven project without Mapper XML has an empty mapper scope.
+    """
+    p = path.replace("\\", "/").lower()
+    return p.endswith(".xml") and "/resources/" in p
+
+
+def primary_applicable_paths(checker_id: str, manifest: Dict[str, Any]) -> List[str]:
+    """Manifest paths within a checker's PRIMARY scan-target scope (WP-12).
+
+    Used to decide whether a source checker has any real work to do. An empty
+    result is a trusted EMPTY_SOURCE_SCOPE (the checker legitimately SKIPs); it is
+    computed here from the trusted manifest, never declared by the agent/outcome.
+    """
+    basenames = CHECKER_SCOPE_BASENAMES.get(checker_id, frozenset())
+    if checker_id == "mapper":
+        return sorted(f.get("path", "") for f in manifest.get("files", [])
+                      if _is_mapper_primary_target(f.get("path", "")))
+    suffixes = CHECKER_PRIMARY_SUFFIXES.get(
+        checker_id, CHECKER_SCOPE_SUFFIXES.get(checker_id, frozenset()))
+    out = []
+    for f in manifest.get("files", []):
+        p = f.get("path", "")
+        if posixpath.splitext(p)[1].lower() in suffixes or posixpath.basename(p) in basenames:
+            out.append(p)
+    return sorted(out)
+
 
 def applicable_paths(checker_id: str, manifest: Dict[str, Any]) -> List[str]:
     """The manifest paths that fall within a checker's real applicable scope."""

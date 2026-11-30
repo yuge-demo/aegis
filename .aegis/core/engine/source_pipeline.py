@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .artifact import _runtime_base
-from .coverage import verify_scan_coverage
+from .coverage import verify_scan_coverage, primary_applicable_paths
 from .registry import full_registry, is_adopted
 from .result import CheckerOutcome, GateState
 from .source_adapter import assess_source_scan, build_source_manifest
@@ -116,13 +116,19 @@ class SourceGateOutcome:
         }
 
     def to_outcome(self, run_id: str, project_id: str) -> CheckerOutcome:
+        # WP-12: a Source Gate with nothing to govern (every expected source checker
+        # legitimately SKIPPED, no issues) is itself SKIPPED and non-applicable, so
+        # it never manufactures a false PASS nor drags an applicable governance PASS.
+        # BLOCKED / PASS stay required + applicable (they change the final gate).
         return CheckerOutcome(
             checker_id=SOURCE_GATE_CHECKER_ID, state=self.state,
-            required=True, applicable=True,
+            required=True, applicable=(self.state != GateState.SKIPPED),
             findings_count=0, blocking_count=0,
             reason=("; ".join(self.issues) if self.issues else None),
             run_id=run_id, project_id=project_id,
-            execution_status="COMPLETED" if self.state == GateState.PASS else "BLOCKED")
+            execution_status=("COMPLETED" if self.state == GateState.PASS
+                              else "SKIPPED" if self.state == GateState.SKIPPED
+                              else "BLOCKED"))
 
 
 def _read_artifact(runtime: Path, relpath: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -178,6 +184,16 @@ def finalize_source_scan(config: Any, run_id: str,
         consistent = False
         issues.extend(structure_issues)
 
+    # WP-12: a trusted Source Manifest is mandatory in PR mode. A structurally
+    # missing manifest (no file list) is BLOCKED — never an empty-scope PASS. A
+    # genuinely empty source tree (file_count == 0) stays fail-closed (WP-05
+    # SOURCE_EMPTY); a per-checker EMPTY scope (tree has files, none in scope) is
+    # handled below as a legitimate SKIPPED.
+    if not isinstance(pre_manifest.get("files"), list):
+        issues.append("SOURCE_MANIFEST_MISSING")
+    if pre_manifest.get("file_count", 0) == 0:
+        issues.append("SOURCE_EMPTY")
+
     reg = full_registry()
     runtime = _runtime_base(config.project_root)
     om = {o.checker_id: o for o in outcomes}
@@ -204,10 +220,19 @@ def finalize_source_scan(config: Any, run_id: str,
         expected.append(cid)
     coverage: Dict[str, Any] = {}
 
+    real_executed = False
     for cid in expected:
         spec = reg.get(cid)
         assert spec is not None
         outcome = om.get(cid)
+        # WP-12: trusted PRIMARY applicable scope, recomputed from the trusted
+        # manifest (never from the outcome). Empty => the checker legitimately
+        # SKIPs; non-empty => it MUST really run and produce a verified artifact.
+        trusted_applicable = primary_applicable_paths(cid, pre_manifest)
+        trusted_empty_skip = (
+            not trusted_applicable and outcome is not None
+            and outcome.state == GateState.SKIPPED
+            and outcome.reason == "EMPTY_SOURCE_SCOPE")
         artifact = _read_artifact(runtime, spec.artifact_relpath)
         art = artifact or {}
         # Source Gate identity verification against the trusted pre-scan manifest.
@@ -252,10 +277,22 @@ def finalize_source_scan(config: Any, run_id: str,
             "applicable_count": cov["applicable_count"],
             "covered_count": cov["covered_count"],
             "uncovered_count": cov["uncovered_count"],
+            "primary_applicable_count": len(trusted_applicable),
+            "empty_source_scope": trusted_empty_skip,
             "checker_scan_count": scan_count,
             "manifest_file_count": pre_manifest.get("file_count", 0),
             "outcome_state": outcome.state if outcome else "MISSING",
         }
+        if trusted_empty_skip:
+            # Legitimate empty-source-scope SKIP: the trusted manifest proves this
+            # checker has no applicable files. No execution / artifact is required
+            # and no ZERO_SCAN is raised. Manifest-level trust failures still surface.
+            for r in scan["reasons"]:
+                if r["code"] == "ZERO_SCAN":
+                    continue
+                issues.append(f"{cid}:SCAN_{r['code']}")
+            continue
+        # Non-empty scope (or an untrustworthy SKIPPED claim): full verification.
         for r in sg["reasons"]:
             if r["code"] == "ZERO_SCAN":
                 continue  # scope-aware coverage contract is the zero-scan authority
@@ -266,15 +303,32 @@ def finalize_source_scan(config: Any, run_id: str,
             issues.append(f"{cid}:SCAN_{r['code']}")
         for r in cov["reasons"]:
             issues.append(f"{cid}:COV_{r['code']}")
-        # F2: every expected checker must have a real executed outcome + artifact.
+        # F2: every expected checker with a non-empty scope must have a real
+        # executed outcome + artifact; deleting either cannot manufacture a SKIP.
         if outcome is None:
             issues.append(f"REQUIRED_OUTCOME_MISSING:{cid}")
+        elif trusted_applicable and outcome.state == GateState.SKIPPED:
+            # WP-12: a checker may not self-declare SKIPPED while the trusted
+            # manifest still lists applicable files (forged EMPTY_SOURCE_SCOPE or
+            # an unauthorized skip). BLOCKED. Checked before the generic
+            # not-executed signal so the precise self-skip reason is surfaced.
+            issues.append(f"REQUIRED_CHECKER_SELF_SKIPPED:{cid}")
         elif cid not in executed:
             issues.append(f"REQUIRED_CHECKER_MISSING:{cid}")
+        else:
+            real_executed = True
         if artifact is None:
             issues.append(f"REQUIRED_ARTIFACT_MISSING:{cid}")
 
-    state = GateState.BLOCKED if issues else GateState.PASS
+    if issues:
+        state = GateState.BLOCKED
+    elif real_executed:
+        state = GateState.PASS
+    else:
+        # WP-12: every expected source checker legitimately SKIPPED (empty scope).
+        # The Source Gate is explicitly SKIPPED — never a manufactured PASS. The
+        # final gate is then decided by the remaining applicable governance items.
+        state = GateState.SKIPPED
     return SourceGateOutcome(
         active=True, state=state, issues=issues,
         manifest_digest=pre_manifest.get("manifest_digest", ""),

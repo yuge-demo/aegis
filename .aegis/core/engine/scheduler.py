@@ -37,6 +37,7 @@ from .artifact import (new_run_id, quarantine_artifact, verify_artifact,
 from .registry import CheckerRegistry, CheckerSpec, is_adopted
 from .result import CheckerOutcome, GateState, GATE_PRECEDENCE
 from .source_adapter import scan_integrity_block
+from .coverage import primary_applicable_paths, CHECKER_SCOPE_SUFFIXES
 
 _GATE_CLASSIFY = None
 
@@ -118,6 +119,21 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
     if not spec.applicable(technology):
         return CheckerOutcome(state=GateState.SKIPPED, applicable=False,
                               reason="NOT_APPLICABLE", **base)
+
+    # WP-12: trusted EMPTY_SOURCE_SCOPE. For a source-scanning checker whose PRIMARY
+    # applicable scope — recomputed HERE by trusted code from the trusted Source
+    # Manifest + the Checker Scope Contract — is empty, the checker legitimately
+    # SKIPs without running: no ZERO_SCAN, no fabricated PASS, and the empty claim
+    # is never taken from the agent/outcome (it is derived from the trusted manifest).
+    # A non-empty scope falls through to real execution (script/artifact/zero-scan
+    # fail-closed rules below still apply). Requires a trusted manifest (files list).
+    if (source_context and spec.scan_checker
+            and spec.checker_id in CHECKER_SCOPE_SUFFIXES):
+        manifest = source_context.get("manifest")
+        if isinstance(manifest, dict) and isinstance(manifest.get("files"), list):
+            if not primary_applicable_paths(spec.checker_id, manifest):
+                return CheckerOutcome(state=GateState.SKIPPED, applicable=False,
+                                      reason="EMPTY_SOURCE_SCOPE", **base)
 
     # R3: a project-declared adopted domain whose registry is missing is BLOCKED
     # (adoption without its governance configuration is untrustworthy).
