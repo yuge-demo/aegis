@@ -1,0 +1,53 @@
+name: AEGIS PR Scan
+
+# WP-07 — Upstream PR workflow: PUBLIC AUXILIARY DATA producer ONLY.
+#
+# This workflow runs on the untrusted PR head. Its changed-files.txt / change.diff
+# outputs are convenience data for humans; they are NOT authoritative change
+# evidence. The downstream "AEGIS Trusted Gate" (workflow_run, default-branch
+# authority) recomputes the trusted base..head diff itself and never shrinks its
+# reviewed scope to whatever this workflow uploads. A forged empty diff here can
+# never lower the risk tier the Trusted Gate computes.
+#
+# Nothing this workflow produces can override the Trusted Core, Trust Context,
+# Runtime Root or Source Root of the Trusted Gate.
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aegis-pr-scan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-aux:
+    name: Produce auxiliary change data (untrusted)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute auxiliary changed-files / diff (data only)
+        run: |
+          set -euo pipefail
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          git diff --no-ext-diff --no-textconv --find-renames --name-only \
+            "${BASE}" "${HEAD}" > changed-files.txt || true
+          git diff --no-ext-diff --no-textconv --find-renames --binary \
+            "${BASE}" "${HEAD}" > change.diff || true
+
+      - name: Upload auxiliary data (untrusted)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-aux-data
+          path: |
+            changed-files.txt
+            change.diff

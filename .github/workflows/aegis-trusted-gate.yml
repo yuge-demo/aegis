@@ -1,0 +1,154 @@
+name: AEGIS Trusted Gate
+
+# WP-07 — Trusted Workflow final closure.
+#
+# TRUST MODEL (card §8):
+#   * This workflow is triggered by `workflow_run`, which GitHub ONLY fires when
+#     this file exists on the DEFAULT branch. The job therefore runs with the
+#     default branch's workflow definition + permissions (the trusted core), never
+#     the PR's copy of the workflow. This is the default-branch authority mechanism.
+#   * The upstream "AEGIS PR Scan" workflow produces changed-files.txt / change.diff
+#     as PUBLIC AUXILIARY DATA only. They are downloaded as data and NEVER used as
+#     authoritative change evidence: the Trusted Gate recomputes the base..head diff
+#     itself (core.engine.change_evidence) with external diff drivers disabled.
+#   * PR identity (repository_id / pr_number / base_sha / head_sha / run_id /
+#     attempt / conclusion) is cross-validated against the trusted GitHub API from
+#     the workflow_run event, then injected via env. The engine reads ONLY env —
+#     never an agent-submitted JSON artifact or the PR yaml.
+#   * Untrusted artifacts can never override the Trusted Core, Trust Context,
+#     Runtime Root or Source Root: those are set by THIS trusted job, not the PR.
+#
+# DEPLOYMENT PRECONDITION (requires repository admin — NOT yet applied):
+#   This file must be merged to the DEFAULT branch before workflow_run can trigger.
+#   Until then the remote Actions path is UNVERIFIED; local verification only.
+
+on:
+  workflow_run:
+    workflows: ["AEGIS PR Scan"]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+concurrency:
+  group: aegis-trusted-gate-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  trusted-gate:
+    name: Trusted change evidence + source gate
+    runs-on: ubuntu-latest
+    # Only gate successful upstream scans; a failed/cancelled upstream is fail-closed.
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      # 1. Trusted core: the DEFAULT branch checkout (workflow_run authority).
+      - name: Checkout trusted core (default branch)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted-core
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependency
+        run: python -m pip install --upgrade pip "PyYAML==6.0.4"
+
+      # 2. Cross-validate PR identity from the trusted workflow_run event + API.
+      #    The upstream artifact is NOT consulted for identity.
+      - name: Resolve and cross-validate trusted PR identity
+        id: pr
+        working-directory: trusted-core
+        run: |
+          set -euo pipefail
+          RUN_ID="${{ github.event.workflow_run.id }}"
+          ATTEMPT="${{ github.event.workflow_run.run_attempt }}"
+          REPO="${{ github.repository }}"
+          REPO_ID="${{ github.event.repository.id }}"
+          # The workflow_run event carries the triggering PR(s); take the first.
+          PR_NUMBER=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" \
+            --jq '.pull_requests[0].number // empty')
+          if [ -z "${PR_NUMBER}" ]; then
+            echo "No PR associated with workflow_run ${RUN_ID}; fail-closed." >&2
+            exit 1
+          fi
+          # Authoritative base/head from the trusted PR API (not the artifact).
+          BASE_SHA=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.base.sha')
+          HEAD_SHA=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
+          PR_REPO_ID=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.base.repo.id')
+          # Cross-validate repository identity matches the trusted event repo.
+          if [ "${PR_REPO_ID}" != "${REPO_ID}" ]; then
+            echo "Repository ID mismatch: PR ${PR_REPO_ID} != event ${REPO_ID}" >&2
+            exit 1
+          fi
+          TRUSTED_CORE_SHA=$(git rev-parse HEAD)
+          {
+            echo "pr_number=${PR_NUMBER}"
+            echo "base_sha=${BASE_SHA}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "repository_id=${REPO_ID}"
+            echo "repository=${REPO}"
+            echo "workflow_run_id=${RUN_ID}"
+            echo "run_attempt=${ATTEMPT}"
+            echo "trusted_core_sha=${TRUSTED_CORE_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      # 3. Untrusted PR source: checkout the PR head into an ISOLATED source_root.
+      #    This tree is DATA only; it never supplies the engine, config or workflow.
+      - name: Checkout untrusted PR source (data only)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.pr.outputs.head_sha }}
+          path: pr-source
+          fetch-depth: 0
+
+      # 4. Fetch the base commit so the trusted diff base..head is computable.
+      - name: Fetch trusted base commit
+        working-directory: pr-source
+        run: git fetch --no-tags origin "${{ steps.pr.outputs.base_sha }}"
+
+      # 5. Download upstream auxiliary artifacts as DATA only (never authoritative).
+      - name: Download upstream auxiliary data (untrusted, data only)
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-aux-data
+          path: upstream-aux
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+        continue-on-error: true
+
+      # 6. Run the Trusted Gate. The engine recomputes the trusted diff itself and
+      #    binds source manifest / artifact identity / baseline / gate. The isolated
+      #    runtime root keeps untrusted artifacts away from the trusted core.
+      - name: Run AEGIS trusted gate (full)
+        working-directory: trusted-core
+        env:
+          AEGIS_REPOSITORY_ID: ${{ steps.pr.outputs.repository_id }}
+          AEGIS_REPOSITORY: ${{ steps.pr.outputs.repository }}
+          AEGIS_WORKFLOW_RUN_ID: ${{ steps.pr.outputs.workflow_run_id }}
+          AEGIS_RUN_ATTEMPT: ${{ steps.pr.outputs.run_attempt }}
+          AEGIS_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          AEGIS_PR_BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          AEGIS_PR_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          AEGIS_TRUSTED_CORE_SHA: ${{ steps.pr.outputs.trusted_core_sha }}
+          AEGIS_SOURCE_ROOT: ${{ github.workspace }}/pr-source
+          AEGIS_RUNTIME_ROOT: ${{ github.workspace }}/aegis-runtime
+        run: |
+          set -euo pipefail
+          mkdir -p "${AEGIS_RUNTIME_ROOT}"
+          python3 .aegis/scripts/aegis.py run --mode full --json
+
+      - name: Upload trusted evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-trusted-evidence
+          path: ${{ github.workspace }}/aegis-runtime
