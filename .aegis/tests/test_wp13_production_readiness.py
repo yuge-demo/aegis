@@ -29,7 +29,9 @@ for _p in (str(AEGIS), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from tests.test_wp12_scheduler_skipped import _WP12Harness  # noqa: E402
+from tests.test_wp12_scheduler_skipped import (  # noqa: E402
+    _WP12Harness, _write, _commit)
+from java_fixture import build_java_project  # noqa: E402
 from core.engine.baseline_stage import run_baseline_compare  # noqa: E402
 from core.engine.result import CheckerOutcome, GateState  # noqa: E402
 from core.engine.source_pipeline import SOURCE_CHECKER_IDS  # noqa: E402
@@ -489,6 +491,80 @@ class TestWP03BaselineAwareGate(ef._Fixture):
         self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=domain_fail,
                               bl_stage=bl(), governance=gov("observe", True),
                               source_gate=ok)[0], GateState.FAIL)
+
+
+class TestWP04MainChainE2E(_WP12Harness):
+    """WP-04: real CLI main-chain E2E with COMPLETE final-result assertions
+    (per-checker state + source gate + baseline + overall + exit code)."""
+
+    def _build_java_custom(self, *, mapper_xml=True, debt=False, cross_table=None):
+        build_java_project(self.src, project_id="wp12", debt=debt, git=True)
+        if not mapper_xml:
+            for p in list(self.src.rglob("*.xml")):
+                if "/resources/" in str(p).replace("\\", "/"):
+                    p.unlink()
+            _commit(self.src, "remove mapper xml")
+        if cross_table:
+            ef.write_cross_mapper(self.src,
+                                  "core/src/main/resources/mapper/CrossMapper.xml",
+                                  "com.demo.core.mapper.CrossMapper", cross_table)
+            _commit(self.src, "cross write")
+        return self._clone()
+
+    def _run_cli(self, cfg, base, head, env=None):
+        args = [sys.executable, str(self.scripts / "aegis.py"), "run",
+                "--config", str(cfg), "--mode", "full", "--json"]
+        p = subprocess.run(args, cwd=str(AEGIS), env=env or self._env(base, head),
+                           capture_output=True, text=True, timeout=240)
+        return p, json.loads(p.stdout)
+
+    def test_01_normal_pr_full_gate(self):
+        cfg, base, head = self._build_java_custom(mapper_xml=True)
+        p, d = self._run_cli(cfg, base, head)
+        out = {o["checker_id"]: o for o in d["outcomes"]}
+        for cid in ("asset", "arch", "health"):
+            self.assertEqual(out[cid]["state"], GateState.PASS, f"{cid}: {out[cid]}")
+        self.assertIn(out["mapper"]["state"], (GateState.PASS, GateState.SKIPPED))
+        sg = d["evidence"]["source_gate"]
+        self.assertTrue(sg["active"])
+        self.assertEqual(sg["state"], GateState.PASS, sg["issues"])
+        self.assertEqual(d["evidence"]["baseline"]["state"], "NOT_INITIALIZED")
+        self.assertEqual(d["overall"], GateState.PASS, p.stdout[:600] + p.stderr[:400])
+        self.assertEqual(p.returncode, 0)
+
+    def test_02_violation_pr_mapper_fail(self):
+        cfg, base, head = self._build_java_custom(mapper_xml=True, cross_table="app_common")
+        p, d = self._run_cli(cfg, base, head)
+        out = {o["checker_id"]: o for o in d["outcomes"]}
+        self.assertEqual(out["mapper"]["state"], GateState.FAIL, out["mapper"])
+        # Scan is trustworthy (Source Gate PASS) yet the checker really failed.
+        self.assertEqual(d["evidence"]["source_gate"]["state"], GateState.PASS)
+        self.assertTrue(any(f.get("checker_id") == "mapper" for f in d["findings"]),
+                        "mapper finding anchor missing")
+        self.assertEqual(d["overall"], GateState.FAIL, p.stdout[:600])
+        self.assertEqual(p.returncode, 2)
+
+    def test_03_java_no_mapper_xml_no_false_block(self):
+        cfg, base, head = self._build_java_custom(mapper_xml=False)
+        p, d = self._run_cli(cfg, base, head)
+        out = {o["checker_id"]: o for o in d["outcomes"]}
+        self.assertEqual(out["mapper"]["state"], GateState.SKIPPED)
+        self.assertEqual(out["mapper"]["reason"], "EMPTY_SOURCE_SCOPE")
+        sg = d["evidence"]["source_gate"]
+        self.assertNotEqual(sg["state"], GateState.BLOCKED, sg["issues"])
+        self.assertNotIn("BASELINE_ARTIFACT_MISSING:mapper", ";".join(d["issues"]))
+        self.assertNotEqual(d["overall"], GateState.BLOCKED, p.stdout[:600])
+        self.assertEqual(p.returncode, 0)
+
+    def test_04_asset_legacy_write_failure_blocks_final_gate(self):
+        cfg, base, head = self._build_java_custom(mapper_xml=True)
+        env = self._env(base, head)
+        bad = self.base_dir / "bad_runtime"
+        bad.write_text("not a dir", encoding="utf-8")
+        env["AEGIS_RUNTIME_ROOT"] = str(bad)
+        p, d = self._run_cli(cfg, base, head, env=env)
+        self.assertEqual(d["overall"], GateState.BLOCKED, p.stdout[:600])
+        self.assertEqual(p.returncode, 3)
 
 
 if __name__ == "__main__":
