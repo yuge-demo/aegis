@@ -56,10 +56,34 @@ def is_pr_mode(config: Any) -> bool:
 
 def begin_source_scan(config: Any) -> Optional[Dict[str, Any]]:
     """Pre-scan snapshot of the trusted source_root (a manifest dict). None in
-    local mode."""
+    local mode. WP-05: full ordinary-file manifest (no suffix whitelist) so binary
+    resources / project assets are not silently omitted."""
     if not is_pr_mode(config):
         return None
-    return build_source_manifest(config.source_root)
+    return build_source_manifest(config.source_root, all_files=True)
+
+
+def _snapshot_consistency(pre: Dict[str, Any], post: Dict[str, Any]) -> List[str]:
+    """WP-05 F3: detect file deletion / addition / permission-mode mutation between
+    the pre- and post-scan snapshots. Content mutation is caught separately by the
+    manifest-digest comparison. A plain stat check cannot prove absence of TOCTOU;
+    any detected change refuses a trusted PASS (fail-closed)."""
+    issues: List[str] = []
+    pre_files = {f["path"]: f for f in pre.get("files", [])}
+    post_files = {f["path"]: f for f in post.get("files", [])}
+    deleted = sorted(set(pre_files) - set(post_files))
+    added = sorted(set(post_files) - set(pre_files))
+    if deleted:
+        issues.append("SOURCE_FILE_DELETED:" + ",".join(deleted[:10]))
+    if added:
+        issues.append("SOURCE_FILE_ADDED:" + ",".join(added[:10]))
+    mode_changed = sorted(
+        p for p in set(pre_files) & set(post_files)
+        if pre_files[p].get("mode") is not None
+        and pre_files[p].get("mode") != post_files[p].get("mode"))
+    if mode_changed:
+        issues.append("SOURCE_MODE_CHANGED:" + ",".join(mode_changed[:10]))
+    return issues
 
 
 @dataclass
@@ -122,10 +146,14 @@ def finalize_source_scan(config: Any, run_id: str,
 
     # F3 / WP-05: re-snapshot and require pre/post identity. Any mutation during
     # the scan window means we cannot prove what was scanned -> fail-closed.
-    post_manifest = build_source_manifest(config.source_root)
+    post_manifest = build_source_manifest(config.source_root, all_files=True)
     consistent = (pre_manifest.get("manifest_digest") == post_manifest.get("manifest_digest"))
     if not consistent:
         issues.append("SOURCE_TOCTOU_MUTATION")
+    structure_issues = _snapshot_consistency(pre_manifest, post_manifest)
+    if structure_issues:
+        consistent = False
+        issues.extend(structure_issues)
 
     reg = full_registry()
     runtime = _runtime_base(config.project_root)

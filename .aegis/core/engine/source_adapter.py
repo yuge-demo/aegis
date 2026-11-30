@@ -64,11 +64,16 @@ def ensure_within_source(path: Any, source_root: Any) -> Path:
 
 
 def iter_source_files(source_root: Any,
-                      suffixes: Optional[set] = None) -> Tuple[List[Path], List[Dict[str, str]]]:
+                      suffixes: Optional[set] = None,
+                      all_files: bool = False) -> Tuple[List[Path], List[Dict[str, str]]]:
     """Walk source_root yielding regular files (data only). Returns (files,
     read_errors). Symlinks are NOT followed (a symlinked dir/file is recorded as
     an error rather than silently traversed out of the root). Unreadable entries
-    are recorded, never silently dropped."""
+    are recorded, never silently dropped.
+
+    WP-05: ``all_files=True`` enumerates EVERY regular file (no suffix whitelist)
+    so binary resources / project assets are not silently omitted from the
+    manifest; the default (False) preserves the historical suffix-scoped walk."""
     root = resolve_source_root(source_root)
     suffixes = SOURCE_SUFFIXES if suffixes is None else suffixes
     files: List[Path] = []
@@ -93,7 +98,7 @@ def iter_source_files(source_root: Any,
             if full.is_symlink():
                 errors.append({"code": "SOURCE_SYMLINK_FILE", "detail": str(full)})
                 continue
-            if suffixes is not None and full.suffix.lower() not in suffixes:
+            if not all_files and suffixes is not None and full.suffix.lower() not in suffixes:
                 continue
             files.append(full)
     files.sort()
@@ -101,13 +106,19 @@ def iter_source_files(source_root: Any,
 
 
 def build_source_manifest(source_root: Any,
-                          files: Optional[List[Path]] = None) -> Dict[str, Any]:
+                          files: Optional[List[Path]] = None,
+                          all_files: bool = False) -> Dict[str, Any]:
     """Deterministic manifest of the untrusted source: per-file relpath/sha256/
     size + an aggregate digest. `files` may be a pre-enumerated subset (e.g. the
-    exact files a checker scanned); otherwise the whole source tree is hashed."""
+    exact files a checker scanned); otherwise the whole source tree is hashed.
+
+    WP-05: ``all_files=True`` hashes EVERY regular file (full ordinary-file
+    manifest, explicit SKIP_DIRS exclusions) and records each file's permission
+    mode so a mode-only mutation during the scan window is detectable. The digest
+    canon (path:sha256:size) is unchanged so historical digests are preserved."""
     root = resolve_source_root(source_root)
     if files is None:
-        files, walk_errors = iter_source_files(root)
+        files, walk_errors = iter_source_files(root, all_files=all_files)
     else:
         walk_errors = []
         files = sorted(files)
@@ -125,8 +136,14 @@ def build_source_manifest(source_root: Any,
         except OSError as exc:
             read_errors.append({"code": "SOURCE_READ_FAILED", "detail": f"{rel}: {exc}"})
             continue
-        entries.append({"path": rel.replace(os.sep, "/"),
-                        "sha256": _sha256_bytes(data), "size": len(data)})
+        entry: Dict[str, Any] = {"path": rel.replace(os.sep, "/"),
+                                 "sha256": _sha256_bytes(data), "size": len(data)}
+        if all_files:
+            try:
+                entry["mode"] = p.stat().st_mode & 0o7777
+            except OSError:
+                entry["mode"] = None
+        entries.append(entry)
     entries.sort(key=lambda e: e["path"])
     canon = "\n".join(f"{e['path']}:{e['sha256']}:{e['size']}" for e in entries)
     digest = _sha256_bytes(canon.encode("utf-8"))
@@ -136,6 +153,7 @@ def build_source_manifest(source_root: Any,
         "files": entries,
         "manifest_digest": digest,
         "read_errors": read_errors,
+        "all_files": all_files,
     }
 
 
