@@ -133,3 +133,14 @@
   极端并发下以 fail-closed（uncertain）兜底，不冒充强一致快照。
 - M4 人类身份认证/外部审批服务/KMS 信任根仍未接入（OB-18/19/20）；期间相关 HIGH/CRITICAL 保持 BLOCKED。
 - M5 GitHub 服务端强制/远程 CI 运行证据仍待 Admin 授权/推送后采集（OB-15/16，本轮未改服务端设置）。
+
+## UNIFIED TRUST & EVIDENCE CLOSURE（v1.1.0）
+- M6 远程 GitHub Actions（`aegis-trusted-gate.yml` workflow_run）**尚未验证**：workflow_run 仅当工作流文件
+  存在于默认分支才触发，需管理员将其合并到 main（本轮严禁改 main，未执行）。代码与结构信任属性已本地测试
+  （test_wp07_workflow 8 OK）；不声称任何远程运行结果。部署前置见 `docs/aegis-v1.1-wp07-workflow-deployment.md`。
+- M7 Source Gate 覆盖契约对「部分覆盖」视为正常（不同 Checker 覆盖不同合法子集），仅零扫描/穿越/符号链接/
+  不在 Manifest 才 fail-closed；未采纳治理域（quality/security 未 adopt）合法 SKIPPED，非缺失。
+- M8 WP-05 全量 Manifest 的 mode/删除/新增检测仍属「采集前后快照比对」漂移检测，非数据库级事务快照；
+  极端并发以 fail-closed（BLOCKED）兜底，不冒充强一致（沿用 M3 口径）。
+- M9 E2E 正常 PR 夹具中 asset 对「新增无测试源码」报 FAIL 属真实测试覆盖治理发现（非管道故障）；
+  正常 PR 的 Source Gate 仍 PASS、适用项真实执行。

@@ -86,3 +86,26 @@
 > 外部能力诚实区分：attestation 校验/SQLite 原子消费/内容绑定 digest 已实现；人类身份/外部审批服务/KMS/runner secret 平台保护未接入（OB-18/19/20/21），期间 HIGH/CRITICAL 保持 BLOCKED。
 > 权威远端 `github`=yuge-demo/aegis（`6e96a67..HEAD` fast-forward，0/0）；`origin`=Gitee 镜像。
 > 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪（diff 命中 0）。
+
+## UNIFIED TRUST & EVIDENCE CLOSURE（v1.1.0，基线 02f65f5 → HEAD）
+
+| # | 提交 SHA | 工作包 | 验证 |
+|---|---|---|---|
+| 29 | `e3f2caddac343f867ea26f50ba3a9f3bb8729aeb` | WP-01 Trusted Change Evidence Provider 接入统一引擎 | test_wp01_change_evidence 19 OK |
+| 30 | `31ef72ef46366343d52c1e47fa7a739d00799f06` | WP-02 Source Manifest + Source Gate 接入 run_governance | test_wp02_source_integration 9 OK |
+| 31 | `be337b16ffd40567ce54d21e0bf4ff7a6c7b432b` | WP-03 Checker 扫描覆盖契约 + 可信验证 | test_wp03_coverage 11 OK |
+| 32 | `116f1039f39b1bcd4187e47e8761b4df7249c34e` | WP-04 Artifact↔Source Gate 身份绑定 + 包含关系修正 | test_wp04_artifact_binding 10 OK |
+| 33 | `1e3e2bbeb876e859524ae4015407951cb4b63461` | WP-05 全量 Manifest + F3/TOCTOU 硬化 | test_wp05_toctou 10 OK |
+| 34 | `f8211d6fb2e4b5363057492faeeb4d32e46b672d` | WP-06 Baseline 绑定 Source-Gate 可信扫描 | test_wp06_baseline_trust 5 OK |
+| 35 | `14118a13c8104aee1e040491f1e86d38033fe897` | WP-07 Trusted Workflow 收口（workflow_run 默认分支权威） | test_wp07_workflow 8 OK |
+| 36 | `2837f3fcf49dd9a467fb8959f6b6a9fc549344b7` | WP-08 真实 E2E + 集成缺口修复 | test_wp08_e2e 5 OK |
+| 37 | （docs 提交，最终 HEAD） | WP-09/10 回归记录 + 交付文档 + Trace | 文档与实现一致 |
+
+> 统一全量回归：**1757 OK (skipped=6)**，≈178.6s，exit 0（基线 1680，+77，无删减）。
+> 真实 CLI `aegis.py run --mode full --json` 双根 git 夹具：正常 PR source gate PASS；违规 PR exit 4 FAIL；伪造空 diff 风险仍 HIGH。
+> 报告 `final-acceptance-fix/unified-trust-evidence-report.md`；WP-07 部署前置 `docs/aegis-v1.1-wp07-workflow-deployment.md`。
+> main 未动；aegis-v1.0.0 Tag 未动；未合并/未创建 Release；未改 budget-server/zichan-0324；未删历史 Finding/Baseline/ADR/Trace。
+> 远程 GitHub Actions **尚未验证**（workflow_run 需文件在默认分支，需管理员合并 main——本轮未执行）。
+> 外部能力诚实区分：人类身份/外部审批服务/KMS/runner secret 平台保护未接入（OB-18/19/20/21），期间 HIGH/CRITICAL 保持 BLOCKED。
+> 权威远端 `github`=yuge-demo/aegis；`origin`=Gitee 镜像；feature 分支推送两远端一致。
+> 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪。

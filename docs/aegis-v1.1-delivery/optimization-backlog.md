@@ -62,3 +62,14 @@
 
 > 仍留 Backlog：OB-18/19/20（外部审批服务/人类身份/KMS 与高可用账本）；新增 OB-21（runner secret 平台级保护部署）；OB-15/16/17 沿用。
 > F2 账本生产级高可用/外部持久化并入 OB-20；F3 非数据库级强一致快照以 uncertain fail-closed 兜底（known-gaps M3，非阻塞）。
+
+## UNIFIED TRUST & EVIDENCE CLOSURE（v1.1.0）新增 Backlog（非阻塞，普通优化）
+- OB-22 Checker 覆盖矩阵精细化：当前适用范围以 suffix 矩阵表达；后续可按 module kind / 框架适配器
+  细化每个 Checker 的真实适用 glob，并在证据中输出逐文件 covered/uncovered 明细（已记录 uncovered_count）。
+- OB-23 远程 Trusted Workflow 验证：管理员合并 workflow 到默认分支后，采集真实 workflow_run 运行证据
+  （上游 conclusion 交叉验证、PR API 身份、隔离 root），补 WP-07 远程实证（known-gaps M6）。
+- OB-24 全量 Manifest 性能：超大源码树的全量哈希 + 前后双快照成本随文件数线性增长；后续可增量哈希 /
+  缓存（不削弱 TOCTOU fail-closed 语义）。
+- OB-25 source_integrity 与 Artifact Contract 形式化 Schema：当前为加性 dict 字段；后续可纳入统一
+  Schema 校验器（保持加性、不破坏历史消费者）。
+> 沿用 OB-15/16/17/18/19/20/21。本轮新增 OB-22/23/24/25 均为普通优化，不造成虚假 PASS/数据损坏/权限绕过/主链路不可用，故不纳入本轮修复。
