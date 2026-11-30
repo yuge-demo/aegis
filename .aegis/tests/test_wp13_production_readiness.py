@@ -34,6 +34,11 @@ from core.engine.baseline_stage import run_baseline_compare  # noqa: E402
 from core.engine.result import CheckerOutcome, GateState  # noqa: E402
 from core.engine.source_pipeline import SOURCE_CHECKER_IDS  # noqa: E402
 from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+from core.engine.run import apply_baseline_policy  # noqa: E402
+from core.baseline.proposal import BASELINE_FORMAL  # noqa: E402
+from core.baseline.model import SCAN_COMPLETE  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+import test_e2e_fixtures as ef  # noqa: E402
 
 LEG_REL = ".aegis/assessments/architecture/p3a-scan.json"
 ART_REL = ".aegis/assessments/architecture/phase3-asset-gate.json"
@@ -301,6 +306,189 @@ class TestWP02BaselineLegitimateSkipped(_WP12Harness):
         self.assertFalse(bp.exists())
         self._baseline(base, head, r)
         self.assertFalse(bp.exists(), "compare must stay read-only (no auto-apply)")
+
+
+def _set_mode(cfg, mode, observe_non_blocking=None):
+    p = Path(cfg)
+    text = p.read_text(encoding="utf-8").replace("  mode: observe", f"  mode: {mode}")
+    if observe_non_blocking is not None:
+        flag = "true" if observe_non_blocking else "false"
+        text = text.replace(f"  mode: {mode}",
+                            f"  mode: {mode}\n  observe_non_blocking: {flag}")
+    p.write_text(text, encoding="utf-8")
+
+
+class TestWP03BaselineAwareGate(ef._Fixture):
+    """WP-03: governance.mode + baseline-aware gate over the REAL CLI and the
+    REAL baseline propose/approve/apply lifecycle (Java + MyBatis fixture)."""
+
+    # Reuse Fixture2's real debt/propose/approve helpers WITHOUT inheriting its
+    # test methods (thin unbound delegation).
+    def build_debt(self):
+        return ef.Fixture2HistoricalDebt.build_debt(self)
+
+    def propose(self, cfg):
+        return ef.Fixture2HistoricalDebt.propose(self, cfg)
+
+    def approve_apply(self, prop):
+        return ef.Fixture2HistoricalDebt.approve_apply(self, prop)
+
+    def _init_baseline(self):
+        cfg = self.build_debt()
+        prop, _ = self.propose(cfg)
+        self.approve_apply(prop)
+        return cfg
+
+    def test_01_enforce_historical_unchanged_not_blocking(self):
+        cfg = self._init_baseline()
+        _set_mode(cfg, "enforce")
+        rc, j, out, err = ef.run_cli(self.root, cfg)
+        self.assertIsNotNone(j, err[:400])
+        self.assertEqual(j["overall"], GateState.REVIEW, err[:400])
+        self.assertEqual(rc, 0)
+        gov = j["evidence"]["governance"]
+        self.assertEqual(gov["mode"], "enforce")
+        self.assertIn("GATE_HISTORICAL_RELAXED", gov["policy"])
+        comp = j["evidence"]["baseline"]["comparison"]
+        hist = comp["view_counts"].get("UNCHANGED", 0) + comp["view_counts"].get("EXISTING", 0)
+        self.assertGreater(hist, 0)
+
+    def test_02_enforce_new_finding_blocks(self):
+        cfg = self._init_baseline()
+        _set_mode(cfg, "enforce")
+        ef.write_cross_mapper(self.root,
+                              "core/src/main/resources/mapper/NewCrossMapper.xml",
+                              "com.demo.core.mapper.NewCrossMapper", "app_core")
+        ef.git(self.root, "add", "-A")
+        ef.git(self.root, "commit", "-m", "new cross write", "--no-verify")
+        rc, j, out, err = ef.run_cli(self.root, cfg)
+        self.assertEqual(j["overall"], GateState.FAIL, err[:400])
+        self.assertIn("GATE_NEW_OR_EXPANDED", j["evidence"]["governance"]["policy"])
+
+    def test_03_enforce_without_baseline_strict(self):
+        cfg = self.build_debt()
+        _set_mode(cfg, "enforce")
+        rc, j, out, err = ef.run_cli(self.root, cfg)
+        self.assertEqual(j["overall"], GateState.FAIL, err[:400])
+        self.assertIn("GATE_NO_TRUSTED_BASELINE", j["evidence"]["governance"]["policy"])
+
+    def test_04_observe_opt_in_non_blocking(self):
+        cfg = self.build_debt()
+        _set_mode(cfg, "observe", observe_non_blocking=True)
+        rc, j, out, err = ef.run_cli(self.root, cfg)
+        self.assertEqual(j["overall"], GateState.REVIEW, err[:400])
+        self.assertEqual(rc, 0)
+        self.assertIn("GATE_OBSERVE_NON_BLOCKING", j["evidence"]["governance"]["policy"])
+
+    def test_05_observe_default_strict_compat(self):
+        cfg = self.build_debt()  # mode: observe, no opt-in flag
+        rc, j, out, err = ef.run_cli(self.root, cfg)
+        self.assertEqual(j["overall"], GateState.FAIL, err[:400])
+        self.assertIn("GATE_OBSERVE_STRICT", j["evidence"]["governance"]["policy"])
+
+    def test_06_observe_non_blocking_still_blocks_integrity(self):
+        cfg = self._init_baseline()
+        _set_mode(cfg, "observe", observe_non_blocking=True)
+        bp = self.root / ef.BASELINE_REL
+        bp.write_text("corrupt: [\n", encoding="utf-8")
+        rc, j, out, err = ef.run_cli(self.root, cfg)
+        self.assertEqual(j["overall"], GateState.BLOCKED, err[:400])
+        self.assertIn("GATE_BASELINE_UNTRUSTED", j["evidence"]["governance"]["policy"])
+
+    def test_07_file_change_does_not_silently_hide_history(self):
+        cfg = self._init_baseline()
+        _set_mode(cfg, "enforce")
+        extra = self.root / "biz/src/main/resources/mapper/BizCrossMapper.xml"
+        if extra.exists():
+            # Rewriting a historical finding's file must NOT be claimed RESOLVED:
+            # the engine surfaces it as NOT_COMPARABLE (+NEW), so enforce must not
+            # silently exempt it.
+            extra.write_text(extra.read_text(encoding="utf-8").replace("app_core", "app_biz"),
+                             encoding="utf-8")
+            ef.git(self.root, "add", "-A")
+            ef.git(self.root, "commit", "-m", "rewrite debt", "--no-verify")
+        rc, j, out, err = ef.run_cli(self.root, cfg)
+        comp = j["evidence"]["baseline"]["comparison"]
+        self.assertEqual(comp["view_counts"].get("RESOLVED", 0), 0)
+        self.assertIn(j["overall"], (GateState.FAIL, GateState.UNKNOWN), err[:400])
+        self.assertNotEqual(j["overall"], GateState.REVIEW)
+
+    def test_08_ai_cannot_apply_baseline(self):
+        cfg = self.build_debt()
+        prop, _ = self.propose(cfg)
+        bp = self.root / ef.BASELINE_REL
+        res = ef.B.apply_proposal(prop, baseline_path=bp, project_root=str(self.root),
+                                  acting_principal="human-lead",
+                                  trust_root=ef.tf.trust_root(),
+                                  ledger=ef.tf.fresh_ledger())
+        self.assertFalse(res.ok)
+        self.assertFalse(bp.exists())
+
+    def test_09_policy_matrix(self):
+        def bl(state=BASELINE_FORMAL, block=False, counts=None, severity="LOW",
+               unresolved=False):
+            return SimpleNamespace(
+                state=state, block=block,
+                comparison={"scan_state": SCAN_COMPLETE, "view_counts": counts or {},
+                            "unresolved_scope": [{}] if unresolved else []},
+                findings=({"severity": severity},) if severity else ())
+
+        def gov(mode, opt=False):
+            return SimpleNamespace(mode=mode, observe_non_blocking=opt)
+
+        core_fail = [CheckerOutcome(checker_id="arch", state=GateState.FAIL)]
+        ok = SimpleNamespace(active=True, state=GateState.PASS)
+        fail_sg = SimpleNamespace(active=True, state=GateState.FAIL)
+        call = apply_baseline_policy
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(), governance=gov("enforce"),
+                              source_gate=fail_sg)[0], GateState.BLOCKED)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(block=True), governance=gov("enforce"),
+                              source_gate=ok)[0], GateState.BLOCKED)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(counts={"UNCHANGED": 3}),
+                              governance=gov("enforce"), source_gate=ok)[0],
+                         GateState.REVIEW)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(counts={"NEW": 1}),
+                              governance=gov("enforce"), source_gate=ok)[0],
+                         GateState.FAIL)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(counts={"EXPANDED": 1}),
+                              governance=gov("enforce"), source_gate=ok)[0],
+                         GateState.FAIL)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(counts={"NOT_COMPARABLE": 1}),
+                              governance=gov("enforce"), source_gate=ok)[0],
+                         GateState.UNKNOWN)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(state="NOT_INITIALIZED", counts={}),
+                              governance=gov("enforce"), source_gate=ok)[0],
+                         GateState.FAIL)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(), governance=gov("observe", True),
+                              source_gate=ok)[0], GateState.REVIEW)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(), governance=gov("observe", False),
+                              source_gate=ok)[0], GateState.FAIL)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(counts={"UNCHANGED": 3}, severity="CRITICAL"),
+                              governance=gov("enforce"), source_gate=ok)[0],
+                         GateState.FAIL)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(counts={"RESOLVED": 3}),
+                              governance=gov("enforce"), source_gate=ok)[0],
+                         GateState.REVIEW)
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=core_fail,
+                              bl_stage=bl(counts={"UNCHANGED": 3}, unresolved=True),
+                              governance=gov("enforce"), source_gate=ok)[0],
+                         GateState.UNKNOWN)
+        domain_fail = core_fail + [CheckerOutcome(checker_id="security",
+                                                  state=GateState.FAIL)]
+        self.assertEqual(call(raw_overall=GateState.FAIL, outcomes=domain_fail,
+                              bl_stage=bl(), governance=gov("observe", True),
+                              source_gate=ok)[0], GateState.FAIL)
 
 
 if __name__ == "__main__":
