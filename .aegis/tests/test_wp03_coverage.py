@@ -88,12 +88,14 @@ class TestCoverageContract(unittest.TestCase):
         self.assertTrue(any(x["code"] == "SCAN_COUNT_MISMATCH" for x in r["reasons"]))
 
     def test_empty_applicable_scope_not_zero_scan(self):
-        # asset scope on a java-only project: applicable=0, scanning 0 is legitimate
-        m = _manifest(["A.java"])
+        # WP-11 F3: asset scope now includes test code (.java); use a file type
+        # outside every asset suffix so the applicable scope is genuinely empty.
+        m = _manifest(["A.txt"])
         art = {"scanned_paths": [], "scanned_count": 0}
         r = verify_scan_coverage("asset", art, m)
         self.assertTrue(r["ok"], r["reasons"])
         self.assertEqual(r["applicable_count"], 0)
+        self.assertEqual(r["status"], "SKIPPED")
 
     def test_partial_coverage_surfaced_not_blocked(self):
         m = _manifest(["A.java", "B.java", "C.java"])

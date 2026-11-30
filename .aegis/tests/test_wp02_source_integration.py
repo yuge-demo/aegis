@@ -27,7 +27,26 @@ _REG = full_registry()
 
 def _cfg(src: Path, core: Path, project_id: str = "proj-x") -> SimpleNamespace:
     return SimpleNamespace(source_root=str(src), project_root=str(core),
-                           project_id=project_id)
+                           project_id=project_id,
+                           technology={"java": {"enabled": True},
+                                       "mybatis": {"enabled": True}},
+                           governance=SimpleNamespace(
+                               adopted_domains=["quality", "security"]))
+
+
+# WP-11 F1: a COMPLETE trusted PR identity (all fields mandatory in PR mode).
+HEAD_SHA = "a" * 40
+BASE_SHA = "b" * 40
+CORE_SHA = "c" * 40
+
+
+def _full_trusted_pr(src: Path) -> Dict[str, Any]:
+    return {"present": True, "ok": True, "head_sha": HEAD_SHA,
+            "base_sha": BASE_SHA, "trusted_core_sha": CORE_SHA,
+            "repository_id": "123", "pr_number": "42",
+            "workflow_run_id": "999", "run_attempt": "1",
+            "source_root": str(src), "changed_files": ["A.java"],
+            "evidence_level": "trusted"}
 
 
 def _valid_artifact(cid: str, manifest: Dict[str, Any], src: Path, core: Path,
@@ -38,13 +57,18 @@ def _valid_artifact(cid: str, manifest: Dict[str, Any], src: Path, core: Path,
     spec = _REG.get(cid)
     assert spec is not None and spec.artifact_relpath
     integrity = scan_integrity_block(
-        trusted_core_sha="c" * 40, source_commit_sha=head, source_root=str(src),
+        trusted_core_sha=CORE_SHA, source_commit_sha=head, source_root=str(src),
         project_id=project_id, manifest=manifest, scan_count=scan_count,
-        scan_status="COMPLETED")
+        scan_status="COMPLETED", repository_id="123", base_sha=BASE_SHA,
+        pr_number=pr)
     integrity["pr_number"] = pr
+    integrity["trusted_core_sha"] = CORE_SHA
+    # WP-11 F3: mandatory scan-coverage evidence (paths within scope, count match).
+    scanned_paths = ["A.java", "B.java"][:max(scan_count, 0)]
     report: Dict[str, Any] = {
         "checker_id": cid, "findings": [], "scanned_files": scan_count,
         "scan_count": scan_count, "execution_status": "COMPLETED",
+        "scanned_paths": scanned_paths, "scanned_count": scan_count,
         "source_integrity": integrity,
     }
     report = stamp_artifact(report, run_id=run_id, project_id=project_id,
@@ -80,6 +104,7 @@ class TestSourcePipelineIntegration(unittest.TestCase):
         self.head = "a" * 40
         self.pr = "42"
         self.cfg = _cfg(self.src, self.core)
+        self.tpr = _full_trusted_pr(self.src)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -112,7 +137,7 @@ class TestSourcePipelineIntegration(unittest.TestCase):
             _valid_artifact(cid, pre, self.src, self.core, self.run_id,
                             "proj-x", self.head, self.pr, scan_count=2)
         sg = sp.finalize_source_scan(self.cfg, self.run_id, _outcomes(), pre,
-                                     trusted_pr={"head_sha": self.head, "pr_number": self.pr})
+                                     trusted_pr=self.tpr)
         self.assertTrue(sg.active)
         self.assertTrue(sg.pre_post_consistent)
         self.assertEqual(sg.state, GateState.PASS, sg.issues)
@@ -126,7 +151,7 @@ class TestSourcePipelineIntegration(unittest.TestCase):
         # mutate the source during the scan window
         (self.src / "A.java").write_text("class A { /* changed */ }\n", encoding="utf-8")
         sg = sp.finalize_source_scan(self.cfg, self.run_id, _outcomes(), pre,
-                                     trusted_pr={"head_sha": self.head, "pr_number": self.pr})
+                                     trusted_pr=self.tpr)
         self.assertEqual(sg.state, GateState.BLOCKED)
         self.assertFalse(sg.pre_post_consistent)
         self.assertIn("SOURCE_TOCTOU_MUTATION", sg.issues)
@@ -148,7 +173,7 @@ class TestSourcePipelineIntegration(unittest.TestCase):
                               checker_id="arch", execution_status="COMPLETED")
         p.write_text(json.dumps(data), encoding="utf-8")
         sg = sp.finalize_source_scan(self.cfg, self.run_id, _outcomes(), pre,
-                                     trusted_pr={"head_sha": self.head, "pr_number": self.pr})
+                                     trusted_pr=self.tpr)
         self.assertEqual(sg.state, GateState.BLOCKED)
         self.assertTrue(any("MANIFEST_DIGEST_MISMATCH" in i for i in sg.issues))
 
@@ -162,7 +187,7 @@ class TestSourcePipelineIntegration(unittest.TestCase):
             _valid_artifact(cid, pre, self.src, self.core, self.run_id,
                             "proj-x", self.head, self.pr, scan_count=2)
         sg = sp.finalize_source_scan(self.cfg, self.run_id, _outcomes(), pre,
-                                     trusted_pr={"head_sha": self.head, "pr_number": self.pr})
+                                     trusted_pr=self.tpr)
         self.assertEqual(sg.state, GateState.BLOCKED)
         # a missing artifact fails closed on its missing source identity/manifest
         self.assertFalse(sg.coverage["security"]["artifact_present"])
@@ -176,7 +201,7 @@ class TestSourcePipelineIntegration(unittest.TestCase):
             _valid_artifact(cid, pre, self.src, self.core, self.run_id,
                             "proj-x", self.head, self.pr, scan_count=0)
         sg = sp.finalize_source_scan(self.cfg, self.run_id, _outcomes(), pre,
-                                     trusted_pr={"head_sha": self.head, "pr_number": self.pr})
+                                     trusted_pr=self.tpr)
         self.assertEqual(sg.state, GateState.BLOCKED)
         self.assertTrue(any("ZERO_SCAN" in i for i in sg.issues))
 
@@ -187,7 +212,7 @@ class TestSourcePipelineIntegration(unittest.TestCase):
         assert pre is not None
         (self.src / "A.java").write_text("mutated\n", encoding="utf-8")
         sg = sp.finalize_source_scan(self.cfg, self.run_id, _outcomes(), pre,
-                                     trusted_pr={"head_sha": self.head, "pr_number": self.pr})
+                                     trusted_pr=self.tpr)
         outcomes = _outcomes()  # all PASS
         self.assertEqual(aggregate_gate(outcomes), GateState.PASS)
         outcomes.append(sg.to_outcome(self.run_id, "proj-x"))

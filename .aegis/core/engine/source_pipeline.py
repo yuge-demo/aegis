@@ -1,18 +1,21 @@
-"""WP-02 — Source Manifest integration into the unified engine.
+"""WP-02 / WP-11 — Source Manifest integration into the unified engine.
 
 Wires the (previously standalone) Source Adapter / Source Gate into
 ``run_governance`` so a trusted PR run is grounded in a verified source snapshot:
 
     begin_source_scan    -> pre-scan Source Manifest (trusted source_root)
     [real checkers run]  -> scheduler binds a trusted ``source_integrity`` block
-    finalize_source_scan -> post-scan Manifest + F3 pre/post consistency +
+    finalize_source_scan -> post-scan Manifest + pre/post consistency +
+                            F1 full-PR-identity enforcement +
+                            F2 expected-checker completeness +
                             per-checker Source Gate identity verification +
-                            scan-coverage assessment -> a Source Gate outcome
+                            F3 scan-coverage assessment -> a Source Gate outcome
 
 The Source Gate outcome is injected into the gate aggregation as a REQUIRED
 synthetic checker, so an untrusted source snapshot (TOCTOU mutation, foreign /
-replayed / zero-scan artifact, manifest mismatch) actually changes the final
-Gate (BLOCKED/UNKNOWN) — it is not a decorative source-gate.json.
+replayed / zero-scan artifact, manifest mismatch, missing identity / checker /
+artifact) actually changes the final Gate (BLOCKED/UNKNOWN) — it is not a
+decorative source-gate.json.
 
 Local single-root mode (source_root == project_root) is INACTIVE: the historical
 working-tree behavior is preserved unchanged (no source gate added).
@@ -27,7 +30,7 @@ from typing import Any, Dict, List, Optional
 
 from .artifact import _runtime_base
 from .coverage import verify_scan_coverage
-from .registry import full_registry
+from .registry import full_registry, is_adopted
 from .result import CheckerOutcome, GateState
 from .source_adapter import assess_source_scan, build_source_manifest
 from .source_gate import verify_source_artifact
@@ -38,6 +41,11 @@ from .source_gate import verify_source_artifact
 SOURCE_CHECKER_IDS = ("arch", "mapper", "asset", "health", "quality", "security")
 
 SOURCE_GATE_CHECKER_ID = "source-gate"
+
+# WP-11 F1: every one of these trusted identity fields is mandatory in PR mode.
+_REQUIRED_PR_IDENTITY_FIELDS = (
+    "trusted_core_sha", "base_sha", "head_sha", "repository_id",
+    "pr_number", "workflow_run_id", "run_attempt")
 
 
 def is_pr_mode(config: Any) -> bool:
@@ -140,9 +148,24 @@ def finalize_source_scan(config: Any, run_id: str,
         return SourceGateOutcome(active=False, state=GateState.PASS)
 
     trusted_pr = trusted_pr or {}
-    head_sha = trusted_pr.get("head_sha") or None
-    pr_number = trusted_pr.get("pr_number") or None
     issues: List[str] = []
+
+    # WP-11 F1: in PR dual-root mode the FULL trusted PR identity is mandatory.
+    # Missing / invalid identity is BLOCKED; None is never a reason to skip a check.
+    if not trusted_pr.get("present"):
+        issues.append("PR_IDENTITY_MISSING")
+    elif not trusted_pr.get("ok"):
+        issues.append("PR_IDENTITY_INVALID")
+    for fld in _REQUIRED_PR_IDENTITY_FIELDS:
+        if not trusted_pr.get(fld):
+            issues.append(f"PR_IDENTITY_FIELD_MISSING:{fld}")
+    # Empty-string expectations (never None) so verify_source_artifact always
+    # enforces identity rather than skipping a missing field.
+    head_sha = trusted_pr.get("head_sha") or ""
+    pr_number = trusted_pr.get("pr_number") or ""
+    base_sha = trusted_pr.get("base_sha") or ""
+    repository_id = trusted_pr.get("repository_id") or ""
+    trusted_core_sha = trusted_pr.get("trusted_core_sha") or ""
 
     # F3 / WP-05: re-snapshot and require pre/post identity. Any mutation during
     # the scan window means we cannot prove what was scanned -> fail-closed.
@@ -158,19 +181,32 @@ def finalize_source_scan(config: Any, run_id: str,
     reg = full_registry()
     runtime = _runtime_base(config.project_root)
     om = {o.checker_id: o for o in outcomes}
-    executed = [o.checker_id for o in outcomes
-                if o.applicable and o.state != GateState.SKIPPED]
-    # WP-08: only APPLICABLE source checkers are required. Unadopted governance
-    # domains (quality/security when not adopted) are legitimately SKIPPED, not
-    # missing — requiring them would block every normal core-four run.
-    applicable_source = [cid for cid in SOURCE_CHECKER_IDS
-                         if om.get(cid) is not None and om[cid].applicable]
-    coverage: Dict[str, Any] = {}
-
-    for cid in applicable_source:
+    executed = {o.checker_id for o in outcomes
+                if o.applicable and o.state != GateState.SKIPPED}
+    technology = getattr(config, "technology", {}) or {}
+    adopted_domains = getattr(getattr(config, "governance", None),
+                              "adopted_domains", None)
+    # WP-11 F2: the EXPECTED source-checker set is derived from the trusted
+    # registry + real technology/adoption applicability — NOT from the produced
+    # outcomes. Deleting an outcome / artifact / registry entry can no longer
+    # shrink the required set and manufacture a PASS.
+    expected: List[str] = []
+    for cid in SOURCE_CHECKER_IDS:
         spec = reg.get(cid)
         if spec is None:
+            issues.append(f"REGISTRY_ENTRY_MISSING:{cid}")
             continue
+        if not spec.applicable(technology):
+            continue
+        if (spec.adopted_registry_relpath is not None
+                and not is_adopted(spec, config.project_root, adopted_domains)):
+            continue
+        expected.append(cid)
+    coverage: Dict[str, Any] = {}
+
+    for cid in expected:
+        spec = reg.get(cid)
+        assert spec is not None
         outcome = om.get(cid)
         artifact = _read_artifact(runtime, spec.artifact_relpath)
         art = artifact or {}
@@ -183,28 +219,35 @@ def finalize_source_scan(config: Any, run_id: str,
             expected_project_id=config.project_id,
             expected_pr_number=pr_number,
             trusted_core_root=config.project_root,
-            expected_base_sha=trusted_pr.get("base_sha") or None,
-            expected_repository_id=trusted_pr.get("repository_id") or None,
-            expected_trusted_core_sha=trusted_pr.get("trusted_core_sha") or None,
-            expected_runtime_root=_runtime_base(config.project_root))
+            expected_base_sha=base_sha,
+            expected_repository_id=repository_id,
+            expected_trusted_core_sha=trusted_core_sha,
+            expected_runtime_root=runtime)
         integrity = art.get("source_integrity") or {}
         scan_count = integrity.get("checker_scan_count")
         if scan_count is None:
             scan_count = art.get("scan_count", 0)
-        # Scan-coverage assessment (no zero-scan masquerading as success).
+        # Manifest-level trust assessment (empty source / containment / read
+        # errors). The coarse whole-manifest ZERO_SCAN is delegated to the
+        # scope-aware coverage contract below so an empty applicable scope can
+        # legitimately SKIP instead of being false-blocked.
         scan = assess_source_scan(pre_manifest, int(scan_count or 0))
-        # WP-03: trusted scan-coverage contract (subset / traversal / symlink /
-        # zero-scan / applicable-scope), distinct from the manifest file_count.
+        # WP-03 / WP-11 F3: trusted scan-coverage contract (mandatory paths /
+        # subset / scope / traversal / symlink / zero-scan), distinct from the
+        # manifest file_count.
         cov = verify_scan_coverage(cid, art, pre_manifest)
         coverage[cid] = {
             "artifact_present": artifact is not None,
             "source_gate_ok": sg["ok"],
             "source_gate_status": sg["status"],
-            "source_gate_reasons": [r["code"] for r in sg["reasons"]],
+            "source_gate_reasons": [r["code"] for r in sg["reasons"]
+                                    if r["code"] != "ZERO_SCAN"],
             "scan_ok": scan["ok"],
             "scan_status": scan["status"],
-            "scan_reasons": [r["code"] for r in scan["reasons"]],
+            "scan_reasons": [r["code"] for r in scan["reasons"]
+                             if r["code"] != "ZERO_SCAN"],
             "coverage_ok": cov["ok"],
+            "coverage_status": cov["status"],
             "coverage_reasons": [r["code"] for r in cov["reasons"]],
             "applicable_count": cov["applicable_count"],
             "covered_count": cov["covered_count"],
@@ -214,16 +257,22 @@ def finalize_source_scan(config: Any, run_id: str,
             "outcome_state": outcome.state if outcome else "MISSING",
         }
         for r in sg["reasons"]:
+            if r["code"] == "ZERO_SCAN":
+                continue  # scope-aware coverage contract is the zero-scan authority
             issues.append(f"{cid}:{r['code']}")
         for r in scan["reasons"]:
+            if r["code"] == "ZERO_SCAN":
+                continue  # scope-aware coverage contract is the zero-scan authority
             issues.append(f"{cid}:SCAN_{r['code']}")
         for r in cov["reasons"]:
             issues.append(f"{cid}:COV_{r['code']}")
-
-    # (5) all required (applicable) source checkers must have executed.
-    missing = [c for c in applicable_source if c not in executed]
-    if missing:
-        issues.append("REQUIRED_CHECKER_MISSING:" + ",".join(missing))
+        # F2: every expected checker must have a real executed outcome + artifact.
+        if outcome is None:
+            issues.append(f"REQUIRED_OUTCOME_MISSING:{cid}")
+        elif cid not in executed:
+            issues.append(f"REQUIRED_CHECKER_MISSING:{cid}")
+        if artifact is None:
+            issues.append(f"REQUIRED_ARTIFACT_MISSING:{cid}")
 
     state = GateState.BLOCKED if issues else GateState.PASS
     return SourceGateOutcome(
