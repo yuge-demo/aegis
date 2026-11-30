@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .artifact import _runtime_base
+from .coverage import verify_scan_coverage
 from .registry import full_registry
 from .result import CheckerOutcome, GateState
 from .source_adapter import assess_source_scan, build_source_manifest
@@ -155,6 +156,9 @@ def finalize_source_scan(config: Any, run_id: str,
             scan_count = art.get("scan_count", 0)
         # Scan-coverage assessment (no zero-scan masquerading as success).
         scan = assess_source_scan(pre_manifest, int(scan_count or 0))
+        # WP-03: trusted scan-coverage contract (subset / traversal / symlink /
+        # zero-scan / applicable-scope), distinct from the manifest file_count.
+        cov = verify_scan_coverage(cid, art, pre_manifest)
         coverage[cid] = {
             "artifact_present": artifact is not None,
             "source_gate_ok": sg["ok"],
@@ -163,6 +167,11 @@ def finalize_source_scan(config: Any, run_id: str,
             "scan_ok": scan["ok"],
             "scan_status": scan["status"],
             "scan_reasons": [r["code"] for r in scan["reasons"]],
+            "coverage_ok": cov["ok"],
+            "coverage_reasons": [r["code"] for r in cov["reasons"]],
+            "applicable_count": cov["applicable_count"],
+            "covered_count": cov["covered_count"],
+            "uncovered_count": cov["uncovered_count"],
             "checker_scan_count": scan_count,
             "manifest_file_count": pre_manifest.get("file_count", 0),
             "outcome_state": outcome.state if outcome else "MISSING",
@@ -171,6 +180,8 @@ def finalize_source_scan(config: Any, run_id: str,
             issues.append(f"{cid}:{r['code']}")
         for r in scan["reasons"]:
             issues.append(f"{cid}:SCAN_{r['code']}")
+        for r in cov["reasons"]:
+            issues.append(f"{cid}:COV_{r['code']}")
 
     # (5) all required source checkers must have executed.
     missing = [c for c in SOURCE_CHECKER_IDS if c not in executed]

@@ -802,6 +802,9 @@ def run_check(config_path: Optional[Path]) -> Dict[str, Any]:
         "modules_scanned": len({owner[str(p)] for p in files if str(p) in owner}),
         "unresolved_injections": unresolved,
     }
+    # WP-03: actual scanned paths (source_root-relative) for the coverage contract.
+    report["scanned_paths"] = sorted({_rel(p, cfg.scan_root) for p in files})
+    report["scanned_count"] = len(report["scanned_paths"])
     return report
 
 

@@ -934,6 +934,7 @@ def scan_project(config_path):
                 "unsupported_files": 0, "analyzer_counts": {},
                 "framework_adapter_counts": {}, "coverage_complete": True,
                 "missing_analyzer_languages": [], "unsupported_detail": []}
+    analyzed_paths = set()  # WP-03: source_root-relative paths actually analyzed
 
     if cfg is None:
         reasons = ["config could not be loaded"]
@@ -1062,6 +1063,7 @@ def scan_project(config_path):
                 stat["files_scanned"] += 1
                 stat["analyzed_files"] += 1
                 coverage["analyzed_files"] += 1
+                analyzed_paths.add(relf)
                 stat["by_language"][lang] = stat["by_language"].get(lang, 0) + 1
                 aid = analyzer.analyzer_id
                 stat["analyzer_counts"][aid] = stat["analyzer_counts"].get(aid, 0) + 1
@@ -1159,11 +1161,13 @@ def scan_project(config_path):
             status = STATUS_PASS
 
     return _report(status, project_root, module_stats, findings, reasons, errors,
-                   lang_counts, total_scanned, applicable_modules, coverage)
+                   lang_counts, total_scanned, applicable_modules, coverage,
+                   scanned_paths=sorted(analyzed_paths))
 
 
 def _report(status, project_root, module_stats, findings, reasons, errors,
-            lang_counts, total_scanned, applicable_modules, coverage=None):
+            lang_counts, total_scanned, applicable_modules, coverage=None,
+            scanned_paths=None):
     summary: dict = {l: dict(lang_counts[l]) for l in ("java", "vue", "typescript", "javascript")}
     summary["total_findings"] = len(findings)
     summary["total_review"] = sum(1 for f in findings if f["tier"] == "REVIEW")
@@ -1188,6 +1192,9 @@ def _report(status, project_root, module_stats, findings, reasons, errors,
         "summary": summary, "module_stats": module_stats, "findings": findings,
         "reasons": reasons, "errors": errors,
         "coverage": coverage or {},
+        # WP-03: actual analyzed paths (source_root-relative) for coverage proof.
+        "scanned_paths": sorted(scanned_paths) if scanned_paths is not None else [],
+        "scanned_count": len(scanned_paths) if scanned_paths is not None else 0,
     }
 
 

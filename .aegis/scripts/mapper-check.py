@@ -1312,7 +1312,9 @@ def scan_project(config_path: Path):
                    counts=_counts(findings, read_count, write_count,
                                                       new_violation_count, existing_exception_count,
                                                       expired_exception_count, compliant_count),
-                   topology=topology)
+                   topology=topology,
+                   scanned_paths={_rel(x, scan_root) for m, x in xml_files}
+                   | {_rel(c, scan_root) for c in unassigned})
 
 
 def _counts(findings, read_count, write_count, new_violation_count,
@@ -1340,7 +1342,7 @@ def _finding(**kw):
 
 
 def _report(status, reasons, project_root, scanned, parsed, failed, findings,
-            structure, cfg_result, counts=None, topology=None):
+            structure, cfg_result, counts=None, topology=None, scanned_paths=None):
     counts = counts or _counts([], 0, 0, 0, 0, 0, 0)
     summary = {
         "scanned_files": scanned, "parsed_files": parsed, "failed_files": failed,
@@ -1352,7 +1354,7 @@ def _report(status, reasons, project_root, scanned, parsed, failed, findings,
     if cfg_result.config is not None:
         cfg_summary = {"project_name": cfg_result.config.project_name,
                        "schema_version": cfg_result.config.schema_version}
-    return {
+    report = {
         "version": VERSION, "checker": "mapper-check", "mode": "observe",
         "execution_status": status, "reasons": reasons,
         "project_root": str(project_root),
@@ -1363,6 +1365,11 @@ def _report(status, reasons, project_root, scanned, parsed, failed, findings,
         "structure_findings": structure,
         "findings": findings,
     }
+    # WP-03: actual scanned paths (source_root-relative) for the coverage contract.
+    if scanned_paths is not None:
+        report["scanned_paths"] = sorted(scanned_paths)
+        report["scanned_count"] = len(report["scanned_paths"])
+    return report
 
 
 # ---------------------------------------------------------------------------

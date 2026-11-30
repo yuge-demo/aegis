@@ -1466,7 +1466,10 @@ def scan_project(config_path):
         coverage_complete=coverage_complete, module_coverage=module_coverage,
         scan_stats=scan_stats, unknown_references=refs["unknown_references"],
         exclusions=exclusions,
+        # WP-03: actual scanned paths (source_root-relative) for coverage proof.
+        scanned_paths=sorted(set(assets.keys()) | {t["relpath"] for t in tests}),
     )
+    kw["scanned_count"] = len(set(assets.keys()) | {t["relpath"] for t in tests})
     if zero_scan:
         reasons.insert(0, "zero scan: no test files discovered (fail-closed)")
         return _report(STATUS_BLOCKED, project_root, **kw)

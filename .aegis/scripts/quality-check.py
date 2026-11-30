@@ -203,6 +203,9 @@ def _evaluate(cfg, settings: dict, registry_path: Path) -> dict:
     # ---- file-based domains -------------------------------------------------
     files = discover_source_files(cfg)
     report["summary"]["scanned_files"] = len(files)
+    # WP-03: actual scanned paths (source_root-relative) for the coverage contract.
+    report["scanned_paths"] = [rel for rel, _ in files]
+    report["scanned_count"] = len(files)
     if not files:
         report["execution_status"] = STATUS_BLOCKED
         report["reasons"].append(

@@ -220,6 +220,10 @@ def scan_project(config_path: Path, registry_override=None) -> dict:
     scanned = {sf.rel for sf in source_files} | {sf.rel for sf in sql_files}
     scanned |= {sf.rel for sf in manifests}
     report["summary"]["scanned_files"] = len(scanned)
+    # WP-03: report the actual scanned paths (source_root-relative) so the trusted
+    # coverage contract can verify subset / traversal / symlink, not just a count.
+    report["scanned_paths"] = sorted(scanned)
+    report["scanned_count"] = len(scanned)
 
     # --- 1. secrets (built-in always; gitleaks additive) ---
     sec = settings["secret_scan"]
