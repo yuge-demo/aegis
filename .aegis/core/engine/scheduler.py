@@ -193,8 +193,10 @@ def run_checker(spec: CheckerSpec, scripts_dir: Path, project_root: Path,
                 project_id=project_id,
                 manifest=source_context.get("manifest") or {},
                 scan_count=int(counts.get("scanned_files") or 0),
-                scan_status=counts.get("execution_status") or "")
-            integrity["pr_number"] = source_context.get("pr_number") or ""
+                scan_status=counts.get("execution_status") or "",
+                repository_id=source_context.get("repository_id"),
+                base_sha=source_context.get("base_sha"),
+                pr_number=source_context.get("pr_number"))
             art["source_integrity"] = integrity
             try:
                 art = stamp_artifact(

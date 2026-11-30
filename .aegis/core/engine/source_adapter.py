@@ -144,10 +144,16 @@ def scan_integrity_block(*, trusted_core_sha: Optional[str],
                          source_root: Any, project_id: str,
                          manifest: Dict[str, Any],
                          scan_count: int,
-                         scan_status: str) -> Dict[str, Any]:
+                         scan_status: str,
+                         repository_id: Optional[str] = None,
+                         base_sha: Optional[str] = None,
+                         pr_number: Optional[str] = None) -> Dict[str, Any]:
     """Additive scan-integrity identity for an artifact report. Does NOT alter
     the frozen Artifact Contract required fields; the source Gate verifies these
-    separately. scan_status is the checker's own execution status."""
+    separately. scan_status is the checker's own execution status.
+
+    WP-04: repository_id / base_sha / pr_number bind the artifact to the trusted
+    PR identity (additive; default None preserves historical callers)."""
     return {
         "trusted_core_sha": trusted_core_sha,
         "source_commit_sha": source_commit_sha,
@@ -157,6 +163,9 @@ def scan_integrity_block(*, trusted_core_sha: Optional[str],
         "source_file_count": manifest.get("file_count"),
         "checker_scan_count": scan_count,
         "scan_status": scan_status,
+        "repository_id": repository_id,
+        "base_sha": base_sha,
+        "pr_number": pr_number,
     }
 
 

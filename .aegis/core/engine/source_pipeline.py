@@ -149,7 +149,11 @@ def finalize_source_scan(config: Any, run_id: str,
             expected_run_id=run_id,
             expected_project_id=config.project_id,
             expected_pr_number=pr_number,
-            trusted_core_root=config.project_root)
+            trusted_core_root=config.project_root,
+            expected_base_sha=trusted_pr.get("base_sha") or None,
+            expected_repository_id=trusted_pr.get("repository_id") or None,
+            expected_trusted_core_sha=trusted_pr.get("trusted_core_sha") or None,
+            expected_runtime_root=_runtime_base(config.project_root))
         integrity = art.get("source_integrity") or {}
         scan_count = integrity.get("checker_scan_count")
         if scan_count is None:

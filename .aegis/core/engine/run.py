@@ -64,6 +64,8 @@ def run_governance(config_path: Path, mode: str = "full",
             "trusted_core_sha": trusted_pr.get("trusted_core_sha") or "",
             "source_commit_sha": trusted_pr.get("head_sha") or "",
             "pr_number": trusted_pr.get("pr_number") or "",
+            "repository_id": trusted_pr.get("repository_id") or "",
+            "base_sha": trusted_pr.get("base_sha") or "",
         }
 
     technology = {

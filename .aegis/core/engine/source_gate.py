@@ -44,6 +44,10 @@ def verify_source_artifact(
     trusted_core_root: Any = None,
     required_checkers: Optional[List[str]] = None,
     executed_checkers: Optional[List[str]] = None,
+    expected_base_sha: Optional[str] = None,
+    expected_repository_id: Optional[str] = None,
+    expected_trusted_core_sha: Optional[str] = None,
+    expected_runtime_root: Any = None,
 ) -> Dict[str, Any]:
     """Verify a checker artifact against the untrusted source manifest + expected
     identity. Returns {ok, status, reasons}. ok=False -> status BLOCKED (hard
@@ -63,6 +67,35 @@ def verify_source_artifact(
             reasons.append({"code": "SOURCE_SHA_MISMATCH",
                             "detail": f"artifact source_commit_sha {got} != expected {want}"})
 
+    # WP-04 (1b): base SHA must match the trusted PR base.
+    if expected_base_sha is not None:
+        got_b = _norm_sha(integrity.get("base_sha"))
+        want_b = _norm_sha(expected_base_sha)
+        if not got_b:
+            reasons.append({"code": "BASE_SHA_MISSING",
+                            "detail": "artifact has no base_sha"})
+        elif got_b != want_b:
+            reasons.append({"code": "BASE_SHA_MISMATCH",
+                            "detail": f"artifact base_sha {got_b} != expected {want_b}"})
+
+    # WP-04 (1c): repository identity must match the trusted PR repository.
+    if expected_repository_id is not None:
+        got_r = str(integrity.get("repository_id") or "")
+        if got_r != str(expected_repository_id):
+            reasons.append({"code": "REPOSITORY_MISMATCH",
+                            "detail": f"artifact repository_id {got_r} != expected {expected_repository_id}"})
+
+    # WP-04 (1d): trusted core SHA must match the trusted runner core.
+    if expected_trusted_core_sha is not None:
+        got_c = _norm_sha(integrity.get("trusted_core_sha"))
+        want_c = _norm_sha(expected_trusted_core_sha)
+        if not got_c:
+            reasons.append({"code": "TRUSTED_CORE_SHA_MISSING",
+                            "detail": "artifact has no trusted_core_sha"})
+        elif got_c != want_c:
+            reasons.append({"code": "TRUSTED_CORE_SHA_MISMATCH",
+                            "detail": "artifact trusted_core_sha != expected trusted core"})
+
     # (6) artifact <-> manifest digest correspondence
     art_digest = integrity.get("source_manifest_digest")
     man_digest = manifest.get("manifest_digest")
@@ -81,11 +114,27 @@ def verify_source_artifact(
             reasons.append({"code": "SOURCE_ROOT_MISMATCH",
                             "detail": f"scanned source_root {src_root} != expected {want_root}"})
     if trusted_core_root is not None and src_root:
-        core = str(resolve_source_root(trusted_core_root))
-        scanned = str(resolve_source_root(src_root))
-        if scanned == core or core in scanned.split(os.sep):
+        core_p = resolve_source_root(trusted_core_root)
+        scanned_p = resolve_source_root(src_root)
+        # WP-04: the scan target must be distinct from the trusted core in BOTH
+        # directions — scanning the core itself, a core SUBDIRECTORY, or a tree
+        # that CONTAINS the core all substitute trusted code for the PR source.
+        # (The former `core in scanned.split(os.sep)` test never matched a
+        # subdirectory because a full path is never a single path component.)
+        if (scanned_p == core_p or core_p in scanned_p.parents
+                or scanned_p in core_p.parents):
             reasons.append({"code": "SCANNED_TRUSTED_CORE",
                             "detail": "scan target is the trusted core, not the PR source"})
+    # WP-04: source_root must not overlap the isolated runtime root — artifacts
+    # written into the scan target (or source drawn from the artifact store)
+    # would let untrusted evidence contaminate itself.
+    if expected_runtime_root is not None and src_root:
+        rt_p = resolve_source_root(expected_runtime_root)
+        scanned_p = resolve_source_root(src_root)
+        if (scanned_p == rt_p or rt_p in scanned_p.parents
+                or scanned_p in rt_p.parents):
+            reasons.append({"code": "SOURCE_RUNTIME_OVERLAP",
+                            "detail": "source_root overlaps the isolated runtime root"})
     # manifest file containment
     if src_root:
         root = resolve_source_root(src_root)
@@ -134,7 +183,8 @@ def verify_source_artifact(
         hard_codes = {"SOURCE_SHA_MISMATCH", "MANIFEST_DIGEST_MISMATCH", "SOURCE_ROOT_MISMATCH",
                       "SCANNED_TRUSTED_CORE", "SOURCE_ROOT_ESCAPE", "SOURCE_EMPTY", "ZERO_SCAN",
                       "ARTIFACT_RUN_MISMATCH", "ARTIFACT_PROJECT_MISMATCH", "ARTIFACT_PR_MISMATCH",
-                      "REQUIRED_CHECKER_MISSING"}
+                      "REQUIRED_CHECKER_MISSING", "BASE_SHA_MISMATCH", "REPOSITORY_MISMATCH",
+                      "TRUSTED_CORE_SHA_MISMATCH", "SOURCE_RUNTIME_OVERLAP"}
         hard = any(r["code"] in hard_codes for r in reasons)
         return {"ok": False, "status": "BLOCKED" if hard else "UNKNOWN", "reasons": reasons}
     return {"ok": True, "status": "COMPLETED", "reasons": []}
