@@ -1484,7 +1484,7 @@ def scan_project(config_path):
 
 
 def write_artifacts(report, project_root):
-    from core.engine.artifact import finalize_artifact
+    from core.engine.artifact import finalize_artifact, runtime_base, ArtifactWriteError
     root = Path(project_root)
     new = finalize_artifact(root, ARTIFACT_RELPATH, report, checker_id="asset",
                             scanned_files=(report.get("assets_scanned", 0)
@@ -1500,9 +1500,22 @@ def write_artifacts(report, project_root):
         "ddl_idempotency_issues": report.get("ddl_idempotency_issues", []),
         "ddl_ownership": report.get("ddl_ownership", {}),
     }
-    leg = root / LEGACY_ARTIFACT_RELPATH
-    with open(leg, "w", encoding="utf-8") as f:
-        json.dump(legacy, f, indent=2, ensure_ascii=False)
+    # WP-13 WP-01: the legacy artifact is RUNTIME evidence, not trusted-core
+    # content. Resolve its base through the single runtime authority so dual-root
+    # PR mode (AEGIS_RUNTIME_ROOT) never writes back into the read-only trusted
+    # core. It is written atomically and a failure is fail-closed (BLOCKED), not
+    # a crash — the caller maps ArtifactWriteError to an explicit non-PASS.
+    leg = runtime_base(root) / LEGACY_ARTIFACT_RELPATH
+    try:
+        leg.parent.mkdir(parents=True, exist_ok=True)
+        tmp = leg.with_name(leg.name + f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(legacy, indent=2, ensure_ascii=False) + "\n",
+                       encoding="utf-8")
+        os.replace(tmp, leg)
+    except OSError as exc:
+        raise ArtifactWriteError(
+            f"cannot write legacy asset artifact {LEGACY_ARTIFACT_RELPATH}: {exc}"
+        ) from exc
     return new, leg
 
 
@@ -1596,7 +1609,15 @@ def main(argv=None):
     config_path = (Path(args.config).resolve() if args.config
                    else Path(os.getcwd()) / DEFAULT_CONFIG_RELPATH)
     report = scan_project(config_path)
-    write_artifacts(report, report["project_root"])
+    from core.engine.artifact import ArtifactWriteError
+    try:
+        write_artifacts(report, report["project_root"])
+    except (ArtifactWriteError, OSError) as exc:
+        # WP-13 WP-01: a runtime artifact write failure must be an explicit
+        # fail-closed BLOCKED, never a bare crash (which the scheduler would
+        # otherwise surface as an opaque EXECUTION_FAILED).
+        report["execution_status"] = STATUS_BLOCKED
+        report.setdefault("reasons", []).append(f"ASSET_ARTIFACT_WRITE_FAILED:{exc}")
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:

@@ -45,6 +45,17 @@ def _runtime_base(project_root: Any) -> Path:
     return Path(project_root)
 
 
+def runtime_base(project_root: Any) -> Path:
+    """Public authority for WHERE runtime evidence is written/read.
+
+    WP-13 WP-01: every runtime artifact (including legacy compatibility
+    artifacts) MUST resolve its base through this single function so dual-root
+    PR mode never writes back into the trusted core. Absent AEGIS_RUNTIME_ROOT
+    it returns project_root, preserving historical single-root behavior.
+    """
+    return _runtime_base(project_root)
+
+
 class ArtifactWriteError(OSError):
     """An artifact could not be durably written (fail-closed → BLOCKED)."""
 

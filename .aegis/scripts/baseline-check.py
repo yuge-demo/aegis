@@ -52,8 +52,19 @@ def build_baseline_snapshot():
         "sections": {}
     }
 
+    # WP-13 WP-01: read legacy artifacts from the SAME runtime authority the
+    # checkers write through (AEGIS_RUNTIME_ROOT in dual-root PR mode; project
+    # root otherwise). Prevents the baseline from reading a stale/absent legacy
+    # artifact out of the trusted core while the checker wrote it to runtime.
+    try:
+        sys.path.insert(0, os.path.join(ROOT, ".aegis"))
+        from core.engine.artifact import runtime_base
+        scan_dir = Path(runtime_base(ROOT)) / ".aegis/assessments/architecture"
+    except ImportError:
+        scan_dir = Path(BASELINE_DIR)
+
     # Load architecture scan (Phase 2.1 output)
-    arch_json = f"{BASELINE_DIR}/phase2.1-scan.json"
+    arch_json = str(scan_dir / "phase2.1-scan.json")
     if os.path.exists(arch_json):
         with open(arch_json) as f:
             arch = json.load(f)
@@ -69,7 +80,7 @@ def build_baseline_snapshot():
         }
 
     # Load asset scan (Phase 3-A output)
-    asset_json = f"{BASELINE_DIR}/p3a-scan.json"
+    asset_json = str(scan_dir / "p3a-scan.json")
     if os.path.exists(asset_json):
         with open(asset_json) as f:
             asset = json.load(f)
