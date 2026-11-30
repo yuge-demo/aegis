@@ -1,5 +1,10 @@
 # AEGIS WP-05 FINAL P0-B — TRUSTED gate workflow (workflow_run, default-branch authority).
 #
+# AUTHORITY: this is the REUSABLE DEPLOYMENT TEMPLATE, not the deployed file. The
+# repository's deployed trusted gate is .github/workflows/aegis-trusted-gate.yml.
+# WP-05 keeps their security-critical invariants consistent (checked by
+# tests/test_wp13_production_readiness.py::TestWP05WorkflowConvergence).
+#
 # WORKFLOW SOURCE ISOLATION (the P0-B fix, devil's-advocate T7.1 / T6.4):
 #   This workflow is triggered by `workflow_run`, NOT `pull_request`. GitHub
 #   always executes the DEFAULT-branch version of a `workflow_run` workflow

@@ -2,6 +2,11 @@ name: AEGIS Trusted Gate
 
 # WP-07 — Trusted Workflow final closure.
 #
+# AUTHORITY: this is the REPOSITORY-DEPLOYED trusted gate. The reusable
+# deployment template lives at .aegis/runners/github-actions/aegis-trusted-approval.yml.
+# WP-05 keeps their security-critical invariants consistent (checked by
+# tests/test_wp13_production_readiness.py::TestWP05WorkflowConvergence).
+#
 # TRUST MODEL (card §8):
 #   * This workflow is triggered by `workflow_run`, which GitHub ONLY fires when
 #     this file exists on the DEFAULT branch. The job therefore runs with the
@@ -72,7 +77,14 @@ jobs:
           ATTEMPT="${{ github.event.workflow_run.run_attempt }}"
           REPO="${{ github.repository }}"
           REPO_ID="${{ github.event.repository.id }}"
-          # The workflow_run event carries the triggering PR(s); take the first.
+          WR_HEAD="${{ github.event.workflow_run.head_sha }}"
+          # Exactly ONE PR must be associated; ambiguous provenance is fail-closed
+          # (never silently take [0]).
+          PR_COUNT=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '.pull_requests | length')
+          if [ "${PR_COUNT}" != "1" ]; then
+            echo "Expected exactly one PR for workflow_run ${RUN_ID}, got ${PR_COUNT}; fail-closed." >&2
+            exit 1
+          fi
           PR_NUMBER=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" \
             --jq '.pull_requests[0].number // empty')
           if [ -z "${PR_NUMBER}" ]; then
@@ -82,10 +94,22 @@ jobs:
           # Authoritative base/head from the trusted PR API (not the artifact).
           BASE_SHA=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.base.sha')
           HEAD_SHA=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
-          PR_REPO_ID=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.base.repo.id')
+          BASE_REPO_ID=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.base.repo.id')
+          HEAD_REPO_ID=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.repo.id')
           # Cross-validate repository identity matches the trusted event repo.
-          if [ "${PR_REPO_ID}" != "${REPO_ID}" ]; then
-            echo "Repository ID mismatch: PR ${PR_REPO_ID} != event ${REPO_ID}" >&2
+          if [ "${BASE_REPO_ID}" != "${REPO_ID}" ]; then
+            echo "Repository ID mismatch: PR base ${BASE_REPO_ID} != event ${REPO_ID}" >&2
+            exit 1
+          fi
+          # Fork PRs are NOT silently misidentified: a different head repo is an
+          # explicit, disclosed fail-closed BLOCKED (fork support not implemented).
+          if [ "${HEAD_REPO_ID}" != "${BASE_REPO_ID}" ]; then
+            echo "FORK_PR_UNSUPPORTED: head repo ${HEAD_REPO_ID} != base ${BASE_REPO_ID}; fail-closed." >&2
+            exit 1
+          fi
+          # The API head must equal the workflow_run head (no stale/forged event).
+          if [ "${HEAD_SHA}" != "${WR_HEAD}" ]; then
+            echo "HEAD SHA mismatch: PR ${HEAD_SHA} != workflow_run ${WR_HEAD}; fail-closed." >&2
             exit 1
           fi
           TRUSTED_CORE_SHA=$(git rev-parse HEAD)
@@ -144,7 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "${AEGIS_RUNTIME_ROOT}"
-          python3 .aegis/scripts/aegis.py run --mode full --json
+          python3 .aegis/scripts/aegis.py run --mode full --json --config .aegis/aegis-project.yaml
 
       - name: Upload trusted evidence
         if: always()
