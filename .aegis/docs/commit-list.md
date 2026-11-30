@@ -49,3 +49,21 @@ FINAL WP-05 工作流安全修复代码 SHA `f2d7951`。
   `668b296` 谱系，与 GitHub main `39626a0` 的区别仅在于远端 main 的独立演进，
   不影响本功能分支的交付与验收。
 - Tag `aegis-v1.0.0`（`220e326`）未移动。
+
+## WP-13 — PRODUCTION READINESS CLOSURE（基线 `0ff9cd3`）
+
+| # | 提交 | 内容 | 验证 |
+|---|---|---|---|
+| 43 | `c26e8fe` | WP-01 代码：asset legacy 经 runtime_base 原子写；写失败 BLOCKED；baseline 消费者同源 | TestWP01 6/6 |
+| 44 | `6868b00` | WP-01 测试 | 6 真实子进程 |
+| 45 | `509d01e` | WP-02 代码：Scan Manifest v2 + 合法 SKIPPED 分类 + fail-closed block | TestWP02 9/9 |
+| 46 | `1f75fa2` | WP-02 测试 | 9 真实双根链路 |
+| 47 | `e6a49b7` | WP-03 代码：governance.mode + baseline-aware gate（observe opt-in / enforce） | TestWP03 9/9 |
+| 48 | `3485de1` | WP-03 测试（真实 propose/approve/apply + 策略矩阵） | 9 |
+| 49 | `e4c35bf` | WP-04 测试：完整主链路 E2E 最终断言 | 4 真实 CLI |
+| 50 | `ee242e3` | WP-05 代码：部署版/模板收敛 + 显式 --config + Fork/唯一 PR fail-closed | TestWP05 3/3 |
+| 51 | `6d2319f` | WP-05 测试：workflow 契约一致性 | 3 |
+| 52 | （docs 提交） | ADR-0013 / Artifact Contract / Baseline Lifecycle / Trusted Runner Manual / known-gaps / backlog / commit-list / trace / 最终报告 | 文档与实现一致 |
+
+> canonical 全量：**1810 OK (skipped=6)**，≈256.8s，exit 0（1779 历史 + 31 新增，零删减）。
+> 保护：main `668b296` 未动、Tag `220e326` 未动、未合并/未发布、未改业务项目、`.aegis/.aegis/` 未触碰。

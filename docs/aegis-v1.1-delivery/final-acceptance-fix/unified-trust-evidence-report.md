@@ -247,3 +247,56 @@
   历史 1767 全部保留（零删减），本轮新增 12；真实 Java + MyBatis 夹具（`build_java_project`）真实执行。
 - WP-12 12/12 OK（含真实 CLI 两组）；WP-02/03/05/11 受影响模块复跑全绿。
 - 未降低原有安全门禁；未修改其他已通过模块；未改 main / 未合并 / 未发布 / 未同步业务项目。
+
+## 8. WP-13 PRODUCTION READINESS CLOSURE（基线 0ff9cd3 → HEAD）
+
+修复真实 Java+MyBatis 双根 PR 主链路的两个代码 Bug，完成 Baseline-aware Gate 策略，统一
+Trusted Workflow 定义，并提高 E2E 验收强度。七个工作包全部落地（只处理本任务，不重构其他治理模块）。
+
+### 8.1 WP-01 Asset Checker 双根 Artifact 写入修复
+- 根因：`write_artifacts` 用裸 `project_root` 写 legacy `p3a-scan.json`；双根 PR 的 Trusted Core 只读 →
+  写入崩溃（scheduler 误报 EXECUTION_FAILED）。
+- 修复：新增 `core.engine.artifact.runtime_base()` 单一权威；legacy 原子写入 runtime；写失败抛
+  `ArtifactWriteError` 并由 `main()` 映射为显式 **BLOCKED**（exit 2），不再裸崩溃；`baseline-check.py`
+  消费者同源读取；单根历史模式完全兼容。
+- 证据：`TestWP01AssetDualRoot` **6/6**（runtime 接收、自动创建、只读核心、写失败 BLOCKED、单根兼容、
+  baseline 同源读取）。
+
+### 8.2 WP-02 Baseline 合法 SKIPPED
+- `_build_manifest` 区分 EXECUTED / LEGIT_NOT_APPLICABLE / LEGIT_EMPTY_SOURCE_SCOPE / ILLEGAL_SKIP；
+  合法性由**可信 registry/technology + 可信 Source Manifest + scheduler outcome** 联合判定，不信任
+  `outcome.reason` 字符串。Scan Manifest `schema_version: 2`（加性）新增 `skipped_checkers` +
+  `checker_states`；`required_checkers` 仅含真实执行项，合法 SKIPPED 不再需要虚构 Artifact。
+- fail-closed：必需 checker 缺失 / 已执行但 Artifact 缺失 / 伪造 SKIPPED / provenance 缺失 → block。
+- 证据：`TestWP02BaselineLegitimateSkipped` **9/9**（真实双根链路）。
+
+### 8.3 WP-03 Baseline-aware Gate 与治理模式
+- `governance.mode` 进入 schema / model / loader / `run_governance` / Gate 聚合；
+- **observe** 放宽为**显式 opt-in**（`governance.observe_non_blocking`，默认 false）——未 opt-in 的既有
+  项目保持原严格门禁，不静默降门禁；
+- **enforce**（及 legacy `review`）：可信正式 baseline + COMPLETE 可比扫描下，历史
+  UNCHANGED/EXISTING/RESOLVED → **REVIEW**（CLI exit 0），NEW/EXPANDED/REOPENED → **FAIL**，
+  NOT_COMPARABLE / 身份不确定 → **UNKNOWN**，无可信 baseline → **严格 FAIL**；硬完整性（Source Gate
+  未 PASS、baseline 不可信、raw BLOCKED）恒 BLOCKED；域/安全检查不被历史豁免。
+- 证据：`TestWP03BaselineAwareGate` **9/9**（真实 propose/approve/apply + 策略矩阵）。
+
+### 8.4 WP-04 真实主链路 E2E
+- 正常 PR：asset/arch/health PASS、mapper PASS-or-SKIPPED、source gate PASS、baseline
+  NOT_INITIALIZED、overall PASS、exit 0；违规 PR：mapper FAIL + finding 锚点 + source gate PASS +
+  overall FAIL + exit 2；无 Mapper XML：mapper 合法 SKIPPED、source gate 不 BLOCKED、无
+  `BASELINE_ARTIFACT_MISSING:mapper`、overall 不 BLOCKED、exit 0；asset 写失败：overall BLOCKED、exit 3。
+- 证据：`TestWP04MainChainE2E` **4/4**（真实 CLI）。
+
+### 8.5 WP-05 Trusted Workflow 收敛
+- `.github/workflows/aegis-trusted-gate.yml` = 仓库部署版；`.aegis/runners/github-actions/aegis-trusted-approval.yml`
+  = 可复用模板；关键安全不变量由一致性测试保证。部署版显式 `--config`、要求恰好一个非 Fork PR、
+  base repo id 匹配、head SHA 与 `workflow_run.head_sha` 交叉校验；Fork PR 显式
+  `FORK_PR_UNSUPPORTED` fail-closed 并披露；不执行 PR 源内脚本；保持 workflow_run 默认分支权威。
+- 证据：`TestWP05WorkflowConvergence` **3/3** + 既有 `test_wp07_workflow` / `test_wp05_workflow_security` 全绿。
+
+### 8.6 回归证据与诚实边界
+- **canonical 全量：1810 tests，OK，skipped=6，failed=0，errors=0，elapsed≈256.8s，exit 0。**
+  历史 1779 全部保留（零删减），本轮新增 31；真实 Java + MyBatis 夹具、真实 CLI、真实 baseline 生命周期。
+- 未接入：外部审批服务 / KMS / 人类身份（OB-18/19/20）；远程 GitHub Actions 未验证（OB-23）；
+  Fork PR 暂不支持（显式 BLOCKED，OB-26）；主范围仍为后缀/路径近似（OB-22）。
+- 未改 main / Tag；未合并 / 未发布；未同步业务项目。

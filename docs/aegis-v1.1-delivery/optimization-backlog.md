@@ -89,3 +89,9 @@
   module kind/框架适配器的精确 glob + 逐文件明细」仍为普通优化，沿用 OB-22（known-gaps M11）。
 - 本轮无新增 Backlog：空适用范围误判（伪造空范围/删 Outcome/Artifact/Manifest 绕过）属会造成虚假 PASS 的
   Gate 级缺口，已纳入本轮修复并关闭；OB-23/24/25 及其余沿用，不纳入本轮。
+
+## WP-13 生产就绪收口（基线 0ff9cd3）
+- WP-01/02/03/04/05 均**立即修复**（非 Backlog）：asset 双根写入、baseline 合法 SKIPPED、
+  baseline-aware gate、E2E 强化、workflow 收敛。详见 known-gaps §P 与 report §8。
+- 新增 Backlog：OB-26 Fork PR 支持、OB-27 observe 观测面细化、OB-28 主范围精确化（沿用 OB-22）。
+> 沿用 OB-15..OB-25；新增 OB-26/27/28 均为普通优化，不造成虚假 PASS/数据损坏/权限绕过/主链路不可用。

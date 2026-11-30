@@ -48,3 +48,16 @@
 - main `668b296` 未修改；Tag `aegis-v1.0.0` `220e326` 未移动；未合并/发布；
   未触碰业务项目；历史 Finding/Baseline/ADR/Trace/Artifact 未删除。
 - 远端 main（github `39626a0`）与本地 snapshot 差异为既有状态，本轮仅推送 feature 分支，未修改远端 main/tag。
+
+## WP-13 生产就绪收口（基线 `0ff9cd3`）仍存边界（诚实披露，非阻塞）
+- **M12 observe 放宽为显式 opt-in**：为避免静默降低既有门禁，`governance.mode: observe` 仅在
+  `governance.observe_non_blocking: true`（加性，默认 false）时把普通 core finding 降为 REVIEW；
+  未 opt-in 的既有项目保持原严格门禁。这是「默认值必须兼容既有项目、不允许静默放宽」的落地方式。
+- **M13 Fork PR 暂不支持**：部署版 trusted gate 对 head repo ≠ base repo 显式
+  `FORK_PR_UNSUPPORTED` fail-closed 并披露，不会静默误识别；支持 Fork 需后续设计（OB-26）。
+- **M14 远程 GitHub Actions 仍未验证**：workflow_run 需工作流文件存在于默认分支，需管理员合并；
+  本轮仅静态一致性检查，不声称远程运行结果（沿用 M6/OB-23）。
+- **M15 主范围为后缀/路径近似**：WP-12 primary scope 仍为后缀+resources 路径近似；逐文件精确
+  glob 沿用 OB-22，不造成虚假 PASS。
+- **M16 外部信任根未接入**：外部审批服务 / KMS / 人类身份仍缺（OB-18/19/20）；期间 HIGH/CRITICAL
+  保持 BLOCKED。

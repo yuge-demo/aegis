@@ -176,3 +176,21 @@
 - M11 **主范围为后缀/路径近似**：primary scope 以「后缀 + mapper resources 路径」表达并对齐生产发现集，
   已能正确裁决空范围与非空范围；按 module kind / 框架适配器的逐文件精确 glob 仍属普通优化（沿用 OB-22），
   不造成虚假 PASS（非空范围必须真实执行 + 可信 artifact + 合法 scanned_paths，空范围只由可信 manifest 重算）。
+
+## P. WP-13 PRODUCTION READINESS CLOSURE（基线 0ff9cd3）关闭的生产就绪缺口
+- **WP-01 asset legacy 双根写入**：legacy `p3a-scan.json` 与 canonical 工件统一经 `runtime_base()`；
+  双根 PR 不写 Trusted Core；写失败 fail-closed BLOCKED（不再裸崩溃）；单根兼容；消费者同源。
+- **WP-02 Baseline 合法 SKIPPED**：Scan Manifest v2（加性 skipped_checkers/checker_states）；
+  合法性由可信 registry/technology + 可信 Source Manifest + scheduler outcome 联合判定；
+  required_checkers 仅含真实执行项；缺必需/缺 artifact/伪造 skip/缺 provenance → BLOCKED。
+- **WP-03 governance.mode 进入 Gate**：observe 放宽为显式 opt-in（默认 false，避免静默降门禁）；
+  enforce 在可信正式 baseline + COMPLETE 下将历史 UNCHANGED/EXISTING/RESOLVED 放宽为 REVIEW，
+  NEW/EXPANDED/REOPENED→FAIL，NOT_COMPARABLE/身份不确定→UNKNOWN，无可信 baseline→严格 FAIL；
+  硬完整性恒 BLOCKED；域/安全检查不被历史豁免。
+- **WP-04 E2E 强化**：正常 PR 全 checker + source gate + overall + exit 0；违规 PR mapper FAIL +
+  overall FAIL + exit 2；无 Mapper XML 不误拦；asset 写失败 → 最终 BLOCKED + exit 3。
+- **WP-05 Workflow 收敛**：部署版与模板单一权威 + 一致性测试；显式 --config；唯一非 Fork PR；
+  Fork 显式 FORK_PR_UNSUPPORTED fail-closed；head SHA 交叉校验。
+- 验证：canonical **1810 OK (skipped=6)**，≈256.8s，exit 0（1779 + 31，零删减）。
+- M12 observe opt-in 兼容；M13 Fork 暂不支持（显式 BLOCKED）；M14 远程 Actions 未验证；
+  M15 主范围近似（沿用 OB-22）；M16 外部信任根未接入（OB-18/19/20）。

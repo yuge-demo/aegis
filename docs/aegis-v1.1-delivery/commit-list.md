@@ -143,3 +143,24 @@
 > 远程 GitHub Actions 仍未验证（沿用 M6/OB-23）；本轮未改服务端设置。
 > 权威远端 `github`=yuge-demo/aegis；`origin`=Gitee 镜像；feature 分支推送两远端一致。
 > 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪。
+
+## WP-13 PRODUCTION READINESS CLOSURE（基线 0ff9cd3 → HEAD）
+
+| # | 提交 SHA | 整改 | 验证 |
+|---|---|---|---|
+| 43 | `c26e8fe` | WP-01 asset legacy 经 runtime_base 原子写；写失败 BLOCKED；baseline 消费者同源 | TestWP01 6/6 |
+| 44 | `6868b00` | WP-01 测试（真实子进程双根） | 6 |
+| 45 | `509d01e` | WP-02 Scan Manifest v2 + 合法 SKIPPED 分类 + fail-closed | TestWP02 9/9 |
+| 46 | `1f75fa2` | WP-02 测试（真实双根链路） | 9 |
+| 47 | `e6a49b7` | WP-03 governance.mode + baseline-aware gate（observe opt-in / enforce） | TestWP03 9/9 |
+| 48 | `3485de1` | WP-03 测试（真实 propose/approve/apply + 策略矩阵） | 9 |
+| 49 | `e4c35bf` | WP-04 完整主链路 E2E 最终断言 | 4 真实 CLI |
+| 50 | `ee242e3` | WP-05 部署版/模板收敛 + 显式 --config + Fork/唯一 PR fail-closed | TestWP05 3/3 |
+| 51 | `6d2319f` | WP-05 workflow 契约一致性测试 | 3 |
+| 52 | （docs 提交，最终 HEAD） | ADR-0013 / Artifact Contract / Baseline Lifecycle / Trusted Runner Manual / known-gaps / backlog / commit-list / trace / report §8 | 文档与实现一致 |
+
+> 统一全量回归：**1810 OK (skipped=6)**，≈256.8s，exit 0（基线 1779，+31，无删减）。
+> 真实主链路：正常 PR PASS/LOW/exit0；违规 PR mapper FAIL/exit2；无 Mapper XML 合法 SKIPPED 不误拦；
+> asset 写失败 BLOCKED/exit3；真实 baseline propose/approve/apply + enforce 历史 UNCHANGED→REVIEW。
+> main `668b296` 未动；Tag `220e326` 未动；未合并/未创建 Release；未改业务项目；`.aegis/.aegis/` 未触碰。
+> 远程 GitHub Actions 仍未验证（沿用 M6/M14/OB-23）；Fork PR 暂不支持（显式 BLOCKED，OB-26）。

@@ -51,3 +51,18 @@ AI 自审批被拒、HUMAN 审批成功、错误项目审批被拒、Digest 不�
 历史版本保留、NEW/EXISTING/EXPANDED/RESOLVED、Finding 文件迁移、身份保持、Baseline 损坏、
 无可信 Scan Manifest、未初始化、完整 CLI 与 Gate 集成。
 真实主链路证据见 `docs/aegis-v1.1-presync-delivery-report.md` §3 Fixture 2。
+
+## H. WP-13 WP-02 更新（合法 SKIPPED 与 Scan Manifest v2）
+
+- `_build_manifest` 现区分四类核心 outcome：EXECUTED / LEGIT_NOT_APPLICABLE /
+  LEGIT_EMPTY_SOURCE_SCOPE / ILLEGAL_SKIP。合法性由**可信 registry + technology 门 + 可信
+  Source Manifest 重算的主范围 + scheduler outcome** 联合判定，**不信任 `outcome.reason` 字符串**。
+- Manifest `schema_version: 2`（加性）：`skipped_checkers` + `checker_states`
+  （checker_id / execution_status / applicability / skip_reason / artifact_required /
+  artifact_digest）；`required_checkers` **只列真实执行**的 checker，合法 SKIPPED 不再被要求
+  虚构 Artifact。
+- fail-closed：必需 checker 缺失（`BASELINE_REQUIRED_CHECKER_MISSING`）、已执行但 Artifact 缺失
+  （`BASELINE_ARTIFACT_MISSING`）、非空范围却自称 SKIPPED（`BASELINE_CHECKER_SELF_SKIPPED`）、
+  provenance 不可用（`BASELINE_SCAN_PROVENANCE_UNAVAILABLE`）均计入 untrusted → **block**。
+- `freshness` 保留显式空 `required_checkers`（全 SKIPPED 扫描不再回落要求四核心）。
+- 测试：`TestWP02BaselineLegitimateSkipped`（9 项真实双根链路）。

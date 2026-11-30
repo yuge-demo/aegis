@@ -26,3 +26,12 @@
 - ADR-0013 PRE-SYNC addendum 的独立验收闭环（ChatGPT 验收后转 Accepted-final）。
 
 > 以上均需独立 Task Context + 风险分级 + 授权，不得在本轮擅自展开。
+
+## WP-13 新增 Backlog（非阻塞，普通优化）
+- **OB-26 Fork PR 支持**：当前部署版对 fork PR 显式 `FORK_PR_UNSUPPORTED` fail-closed；
+  后续可设计 fork 安全模型（head repo 校验、双 checkout 隔离、权限最小化）再放开（known-gaps M13）。
+- **OB-27 observe 观测面细化**：observe 模式可输出 NEW/EXISTING/EXPANDED/RESOLVED 的逐项明细
+  与趋势，供接入期治理看板使用（不改变 gate 语义）。
+- **OB-28 主范围精确化**：沿用 OB-22，按 module kind/框架适配器给出逐文件 covered/uncovered。
+> 沿用 OB-15/16/17/18/19/20/21/22/23/24/25。本轮新增 OB-26/27/28 均不造成虚假 PASS/数据损坏/
+> 权限绕过/主链路不可用，故不纳入本轮修复。

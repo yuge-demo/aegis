@@ -64,3 +64,17 @@ Baseline/normalizer 读取路径**同源同一字符串**，不允许一个 Chec
 `tests/test_wp01_artifact_contract.py`（161 行）：Registry 与生产输出路径一致、
 四核心 Checker 实际生成 artifact、身份完整、新鲜度、digest、scheduler 读取、
 baseline 消费、缺失/错误路径 BLOCKED。真实脚本执行，无 Mock 虚假路径。
+
+## 7. WP-13 WP-01 更新（Runtime Path Registry 收口）
+
+- 新增公开权威 `core.engine.artifact.runtime_base(project_root)`：所有运行态工件（含 legacy
+  兼容工件）统一解析写入/读取根；`AEGIS_RUNTIME_ROOT` 存在时用之，否则回退 `project_root`
+  （单根历史模式不变）。
+- `asset-check.py` 的 legacy `p3a-scan.json` 改为 `runtime_base(root)/LEGACY...` 的原子写；
+  **双根 PR 模式不再写 Trusted Core**；写失败抛 `ArtifactWriteError`，`main()` 映射为显式
+  **BLOCKED**（exit 2），不再是裸崩溃。
+- `baseline-check.py` 的 legacy 消费者（p3a / phase2.1）改为同一 `runtime_base` 读取，确保读到
+  checker 实际写出的工件。
+- 审计：checker 中唯一真实旁路写入即 asset legacy；其他 `open(...,'w')` 为 selftest 脚手架或
+  调用方显式 `--report` 路径。
+- 测试：`tests/test_wp13_production_readiness.py::TestWP01AssetDualRoot`（6 项真实子进程）。

@@ -337,3 +337,83 @@ stop_conditions:
   nested_aegis_touched: false
   pushed_feature_branch_both_remotes: true
   submitted_to_chatgpt_independent_acceptance: PENDING_USER_ACTION
+
+---
+# AEGIS v1.1.0 — WP-13 PRODUCTION READINESS CLOSURE
+task_id: aegis-v1.1.0-wp13-production-readiness
+agent: Hermes Senior Engineer / System Architect (qwen4-max)
+risk_tier: HIGH
+branch: feature/aegis-v1.1-workflow-readiness
+repository: https://github.com/yuge-demo/aegis.git
+baseline_sha: 0ff9cd3b46038b63de53f8e0e129ad66d0465f92
+applied_rules:
+  - EQ-04 抽象正当性      # runtime_base / apply_baseline_policy / _classify_core_outcome 命名真实能力
+  - EQ-05 单一权威        # 工件写入根=runtime_base；baseline 合法性=可信 registry+technology+Source Manifest；gate 策略=apply_baseline_policy
+  - EQ-06 删除治理        # 无删除；Scan Manifest schema_version 2 与 governance.observe_non_blocking 均为加性
+  - EQ-08 错误语义        # 写失败/Baseline 不可信/缺必需/伪造 skip/无可信 baseline → fail-closed
+  - EQ-09 测试真实        # 真实子进程 checker + 真实双根 git 夹具 + 真实 CLI + 真实 baseline propose/approve/apply
+  - EQ-11 安全            # 不触碰凭据；双根不写 Trusted Core；Fork/多 PR fail-closed；不执行 PR 脚本
+  - EQ-15/16 债务/例外    # known-gaps M12-M16 + optimization-backlog OB-26/27/28
+design_decisions:
+  - id: WP13-D1
+    decision: 运行态工件统一经 runtime_base() 写入/读取；asset legacy p3a 原子写 runtime，写失败 BLOCKED 不崩溃；单根兼容
+    rationale: 双根 PR 的 Trusted Core 只读，裸 project_root 写入导致正常 PR 崩溃误报；统一权威消除旁路
+  - id: WP13-D2
+    decision: Scan Manifest v2 区分 EXECUTED/LEGIT_NOT_APPLICABLE/LEGIT_EMPTY_SOURCE_SCOPE/ILLEGAL_SKIP；required_checkers 仅真实执行项
+    rationale: 合法 SKIPPED 不应被要求虚构 Artifact；合法性由可信 registry/technology + 可信 Source Manifest 复算，不信任 reason 字符串
+  - id: WP13-D3
+    decision: governance.mode 进入 Gate；observe 放宽为显式 opt-in（默认 false）；enforce 在可信正式 baseline+COMPLETE 下历史→REVIEW、NEW/EXPANDED/REOPENED→FAIL、NOT_COMPARABLE→UNKNOWN、无 baseline→FAIL；硬完整性恒 BLOCKED
+    rationale: 已批准历史不反复阻塞；默认不静默降门禁；baseline 不成为无限豁免（安全/域不被历史豁免）
+  - id: WP13-D4
+    decision: .github 为部署版、.aegis/runners 为模板；显式 --config；唯一非 Fork PR；Fork 显式 FORK_PR_UNSUPPORTED；head SHA 交叉校验；一致性测试
+    rationale: 消除两套独立维护配置；Fork/歧义 PR 明确 BLOCKED 而非静默误识别
+changed_files:
+  - .aegis/core/engine/artifact.py
+  - .aegis/scripts/asset-check.py
+  - .aegis/scripts/baseline-check.py
+  - .aegis/core/engine/baseline_stage.py
+  - .aegis/core/engine/run.py
+  - .aegis/core/baseline/freshness.py
+  - .aegis/core/models.py
+  - .aegis/core/loader.py
+  - .aegis/schema/aegis-project.schema.yaml
+  - .github/workflows/aegis-trusted-gate.yml
+  - .aegis/runners/github-actions/aegis-trusted-approval.yml
+  - .aegis/tests/test_wp13_production_readiness.py
+commits:
+  wp01_code: c26e8fe12db1a44d77a2bbfcdb9ac31f126b789e
+  wp01_tests: 6868b0025327909e82f6d55ae38f6c6572db7b7d
+  wp02_code: 509d01efeb0e26c4696b67b05da8f5832d8a520f
+  wp02_tests: 1f75fa21e2648ba50203b12c1a7fb54730505845
+  wp03_code: e6a49b7c9f17a48a469bf64564b6a666c793f627
+  wp03_tests: 3485de1c91dd8cea3cfecf6d391b7a14f9f3cdc6
+  wp04_tests: e4c35bf92da38e1951e8c40696f81ba875fdcad2
+  wp05_code: ee242e3d8628ee47ad77f39b06f2fd9fe05d0800
+  wp05_tests: 6d2319f84576a484ca51b117892233f9a50755fc
+  docs: FINAL_HEAD
+verification_evidence:
+  canonical: {total: 1810, passed: 1804, failed: 0, errors: 0, skipped: 6, elapsed_s: 256.821, result: OK, exit_code: 0, baseline: 1779, added: 31, removed: 0}
+  new_tests: {wp13: 31, wp01: 6, wp02: 9, wp03: 9, wp04: 4, wp05: 3}
+  real_e2e: {normal_pr: "PASS/exit0", violation_pr: "FAIL/exit2", no_mapper_xml: "SKIPPED-not-blocked/exit0", asset_write_failure: "BLOCKED/exit3", baseline_propose_approve_apply: true}
+  environment: {python: 3.10.5, pyyaml: 6.0.1, platform: Darwin-arm64}
+exceptions:
+  - "M12：observe 放宽为显式 opt-in（默认 false），避免静默降门禁"
+  - "M13：Fork PR 暂不支持（显式 FORK_PR_UNSUPPORTED BLOCKED）"
+  - "M14：远程 GitHub Actions 未验证（需管理员合并默认分支）"
+  - "M15：主范围为后缀/路径近似（沿用 OB-22）"
+  - "M16：外部审批服务/KMS/人类身份未接入（OB-18/19/20）"
+external_not_integrated: [OB-18, OB-19, OB-20, OB-23, OB-26]
+remote_actions_verified: false        # workflow_run 需文件在默认分支；需管理员合并 main，本轮未执行
+final_status: COMPLETE_PENDING_INDEPENDENT_ACCEPTANCE
+stop_conditions:
+  stopped_development: true
+  auto_second_round: false
+  auto_merge: false
+  release_created: false
+  main_modified: false
+  historical_tag_moved: false
+  business_projects_modified: false
+  historical_records_deleted: false
+  nested_aegis_touched: false
+  pushed_feature_branch_both_remotes: true
+  submitted_to_chatgpt_independent_acceptance: PENDING_USER_ACTION

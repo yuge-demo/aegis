@@ -270,3 +270,30 @@ no deployable Trusted Runner package; nested `.aegis/.aegis/` ownership unconfir
   external identity/KMS not connected; E2E local-verified. See `docs/known-gaps.md`,
   `docs/optimization-backlog.md`. Round-2 explicitly NOT started (card §13).
 - Trace: `traces/2026-11-29-aegis-v11-presync-hermes.yaml`.
+
+## WP-13 PRODUCTION READINESS CLOSURE（addendum，基线 `0ff9cd3`）
+状态：**ACCEPTED-for-WP-13**（待 ChatGPT 独立验收）
+
+- **WP13-D1 Runtime Path Registry 收口**：`asset-check.py` legacy `p3a-scan.json` 与 canonical
+  工件统一经 `runtime_base()` 写入；双根 PR 模式**从不写 Trusted Core**；写失败 **fail-closed
+  BLOCKED**（不再裸崩溃）；单根历史模式完全兼容；`baseline-check.py` 消费者同源读取。
+- **WP13-D2 Baseline 合法 SKIPPED**：Scan Manifest `schema_version: 2`（加性）新增
+  `skipped_checkers` + `checker_states`（checker_id/execution_status/applicability/skip_reason/
+  artifact_required/artifact_digest）。合法性由**可信 registry/technology + 可信 Source Manifest
+  + scheduler outcome** 联合判定（不信任 outcome.reason 字符串）；`required_checkers` 仅含真实执行项；
+  必需 checker 缺失 / artifact 缺失 / 伪造 SKIPPED / provenance 缺失 → **BLOCKED**。
+- **WP13-D3 governance.mode 进入 Gate**：`apply_baseline_policy` 保证硬完整性恒 BLOCKED
+  （Source Gate 未 PASS、baseline 扫描不可信、raw BLOCKED）；域/安全检查不被历史豁免。
+  `observe` 放宽为**显式 opt-in**（`governance.observe_non_blocking`，默认 false）以避免静默降门禁；
+  `enforce`（及 legacy `review`）在**可信正式 baseline + COMPLETE 可比扫描**下将历史
+  UNCHANGED/EXISTING/RESOLVED 放宽为 **REVIEW**（CLI exit 0），NEW/EXPANDED/REOPENED → FAIL，
+  NOT_COMPARABLE/身份不确定 → UNKNOWN，无可信 baseline → 严格 FAIL。
+- **WP13-D4 Trusted Workflow 单一权威**：`.github/workflows/aegis-trusted-gate.yml` 为部署版，
+  `.aegis/runners/github-actions/aegis-trusted-approval.yml` 为可复用模板；关键安全不变量由测试
+  一致性保证。部署版显式 `--config`、要求**唯一非 Fork PR**、head SHA 与 `workflow_run` 交叉校验；
+  Fork PR 显式 `FORK_PR_UNSUPPORTED` fail-closed 并披露。
+- **验证**：canonical **1810 OK (skipped=6)**，≈256.8s，exit 0（1779 历史 + 31 新增，零删减）；
+  真实 CLI E2E（正常 / 违规 Mapper / 无 Mapper XML / asset 写入失败）；真实 baseline
+  propose/approve/apply 生命周期。
+- **未接入外部服务**：外部审批服务 / KMS / 人类身份（沿用 OB-18/19/20）；远程 GitHub Actions
+  仍未验证（需管理员合并默认分支，OB-23）；Fork PR 暂不支持（显式 BLOCKED，OB-26）。

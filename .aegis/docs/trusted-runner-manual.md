@@ -353,3 +353,18 @@ python3 -m unittest discover -s tests -t .             # 全量 canonical（须�
 项目 + 引擎子进程）、diagnose 不泄漏 secret/私钥、受保护账本权限+属主检查、
 本地 runner 端到端 attested env、CLI 真实子进程（gen-bundle/attest/
 init-ledger/diagnose/run-local）。
+
+## WP-13 WP-05 — Trusted Workflow 收敛与 Fork 处置
+
+- **单一权威**：`.github/workflows/aegis-trusted-gate.yml` = 仓库**部署版**；
+  `.aegis/runners/github-actions/aegis-trusted-approval.yml` = 可复用**部署模板**。
+  两者关键安全不变量（workflow_run 触发、Trusted Core checkout、显式 `--config`、
+  dual-root source/runtime 隔离、不执行 PR 源内脚本）由
+  `TestWP05WorkflowConvergence` 一致性测试保证。
+- **部署版加固**：显式 `--config .aegis/aegis-project.yaml`（不依赖仓库根默认配置）；
+  要求**恰好一个**关联 PR（多 PR/空 PR → fail-closed）；base repo id 必须等于可信事件 repo；
+  fork PR（head repo ≠ base repo）→ 显式 `FORK_PR_UNSUPPORTED` fail-closed 并披露；
+  API head SHA 必须等于 `workflow_run.head_sha`（陈旧/伪造事件 → fail-closed）。
+- 仍保持：`workflow_run` 默认分支权威；不执行 PR 提供的治理脚本；不改 main。
+- **未验证**：远程 GitHub Actions 仍未运行（workflow_run 需文件在默认分支，需管理员合并，
+  OB-23）；Fork PR 暂不支持（显式 BLOCKED，OB-26）。
