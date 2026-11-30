@@ -144,3 +144,17 @@
   极端并发以 fail-closed（BLOCKED）兜底，不冒充强一致（沿用 M3 口径）。
 - M9 E2E 正常 PR 夹具中 asset 对「新增无测试源码」报 FAIL 属真实测试覆盖治理发现（非管道故障）；
   正常 PR 的 Source Gate 仍 PASS、适用项真实执行。
+
+## N. WP-11 最终 Gate 完整性收口（基线 1fa8039 → 7da280e）关闭的 Gate 级缺口
+- **F1 关闭**：PR 双根模式完整身份强制——trusted_pr present+ok 且 7 字段（trusted_core_sha/base_sha/
+  head_sha/repository_id/pr_number/workflow_run_id/run_attempt）非空合法；缺失/格式错误/SHA 不匹配 → BLOCKED，
+  不再以 None 跳过验证。本地单根 INACTIVE 不受影响。
+- **F2 关闭**：预期源码 Checker 集合由可信 full_registry × 真实 technology/adoption 推导（非 outcomes 反推）；
+  删 Outcome / Artifact / registry entry → BLOCKED，不得获得 PASS；未采纳域合法 SKIPPED。
+- **F3 关闭**：scanned_paths 必填合法列表 + count==路径数 + 路径属 Manifest 且属真实 scope + 禁穿越/绝对/符号链接；
+  applicable>0 零扫描 fail-closed；空适用范围显式 SKIPPED；合法部分覆盖保留；scope 对齐生产 Checker 真实扫描集。
+- 验证：canonical **1767 OK (skipped=6)**，≈185.7s，exit 0（1757 历史零删减，+10）；WP-11 集成攻击 10/10
+  （4 真实 CLI 身份 + 6 真实 artifact 最终 aggregate_gate）。详见 `final-acceptance-fix/unified-trust-evidence-report.md` §6。
+- M10 **适用范围矩阵为 suffix 近似**：F3 的 checker scope 以文件后缀矩阵表达并对齐生产发现集，已能拦截
+  零扫描/穿越/越界/计数不符；按 module kind / 框架适配器的逐文件精确 glob 仍属普通优化（OB-22），
+  不造成虚假 PASS（applicable>0 必须有真实合法 scanned_paths）。

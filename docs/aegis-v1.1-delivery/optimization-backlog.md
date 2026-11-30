@@ -73,3 +73,11 @@
 - OB-25 source_integrity 与 Artifact Contract 形式化 Schema：当前为加性 dict 字段；后续可纳入统一
   Schema 校验器（保持加性、不破坏历史消费者）。
 > 沿用 OB-15/16/17/18/19/20/21。本轮新增 OB-22/23/24/25 均为普通优化，不造成虚假 PASS/数据损坏/权限绕过/主链路不可用，故不纳入本轮修复。
+
+## WP-11 最终 Gate 完整性收口（基线 1fa8039 → 7da280e）
+- F1/F2/F3 三个 Gate 级完整性缺口已**立即修复**（非 Backlog）：完整 PR 身份强制、预期 Checker 完整性、
+  扫描覆盖证据强制化。详见 known-gaps §N 与 unified-trust-evidence-report §6。
+- OB-22 部分推进：checker scope 已对齐生产真实扫描集 + scanned_paths 强制 + 逐 checker applicable/covered/
+  uncovered_count 输出；剩余「按 module kind/框架适配器的精确 glob + 逐文件明细」仍为普通优化，沿用 OB-22。
+- 本轮无新增 Backlog：F1/F2/F3 均属会造成虚假 PASS 的 Gate 级缺口，已纳入本轮修复并关闭；
+  其余（远程 Actions OB-23、Manifest 性能 OB-24、形式化 Schema OB-25）沿用，不纳入本轮。

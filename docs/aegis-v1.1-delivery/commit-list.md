@@ -109,3 +109,19 @@
 > 外部能力诚实区分：人类身份/外部审批服务/KMS/runner secret 平台保护未接入（OB-18/19/20/21），期间 HIGH/CRITICAL 保持 BLOCKED。
 > 权威远端 `github`=yuge-demo/aegis；`origin`=Gitee 镜像；feature 分支推送两远端一致。
 > 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪。
+
+## WP-11 FINAL GATE INTEGRITY CLOSURE（F1/F2/F3，基线 1fa8039 → HEAD）
+
+| # | 提交 SHA | 整改 | 验证 |
+|---|---|---|---|
+| 38 | `7da280eedbba5db3108ccf3589e30e54ab753855` | F1 完整 PR 身份强制 + F2 预期 Checker 完整性 + F3 扫描覆盖证据强制化（coverage/source_pipeline + WP-02/03 夹具强化 + WP-11 攻击测试） | test_wp11_gate_integrity 10 OK；canonical **1767 OK (skipped=6)** |
+| 39 | （docs 提交，最终 HEAD） | unified-trust-evidence-report §6 / known-gaps §N / optimization-backlog / commit-list / development-trace 增补 | 文档与实现一致 |
+
+> 统一全量回归：**1767 OK (skipped=6)**，≈185.7s，exit 0（基线 1757，+10，无删减）。
+> WP-11 集成攻击 10/10：4 真实 CLI 身份（删 trusted_core_sha/repository_id/head_sha → BLOCKED；正常 PR PASS）
+> + 6 真实 artifact 最终 aggregate_gate（删 Outcome/Artifact、scanned_paths 缺失/越界/计数不符 → BLOCKED；空范围 SKIPPED）。
+> 报告 `final-acceptance-fix/unified-trust-evidence-report.md` §6。
+> main 未动；aegis-v1.0.0 Tag 未动；未合并/未创建 Release；未改 budget-server/zichan-0324；未删历史 Finding/Baseline/ADR/Trace。
+> 远程 GitHub Actions 仍未验证（workflow_run 需文件在默认分支，需管理员合并 main——本轮未执行，沿用 M6/OB-23）。
+> 权威远端 `github`=yuge-demo/aegis；`origin`=Gitee 镜像；feature 分支推送两远端一致。
+> 提交纪律：按名单 git add，`.aegis/.aegis/` 保持未跟踪。

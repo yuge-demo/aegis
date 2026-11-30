@@ -220,3 +220,61 @@ stop_conditions:
   nested_aegis_touched: false
   pushed_feature_branch_both_remotes: true
   submitted_to_chatgpt_independent_acceptance: PENDING_USER_ACTION
+
+---
+# AEGIS v1.1.0 — WP-11 FINAL GATE INTEGRITY CLOSURE (F1/F2/F3)
+task_id: aegis-v1.1.0-wp11-final-gate-integrity
+agent: Hermes Senior Engineer / System Architect (qwen4-max)
+risk_tier: MEDIUM            # 既有治理组件加性收口；可逆、本地、无生产数据/凭据；未触发 HIGH/CRITICAL 硬触发器
+branch: feature/aegis-v1.1-workflow-readiness
+repository: https://github.com/yuge-demo/aegis.git
+baseline_sha: 1fa8039ae33a0d7be3d9b9d1a800f1f556f7fb03
+applied_rules:
+  - EQ-04 抽象正当性      # coverage/source_pipeline 命名真实能力；接线既有组件，非新治理域
+  - EQ-05 单一权威        # 预期 Checker 集合权威=可信 full_registry；零扫描裁决权威=scope-aware coverage
+  - EQ-06 删除治理        # 本轮无删除；加性 Schema，历史消费者不破坏
+  - EQ-08 错误语义        # 身份缺失/越界/计数不符/零扫描 → BLOCKED；空范围显式 SKIPPED；fail-closed
+  - EQ-09 测试真实        # 真实 CLI 双根 git + 真实 artifact 管线 + 真实最终 aggregate_gate，无手工 PASS
+  - EQ-11 安全            # env-only 身份；禁穿越/绝对/符号链接；不触碰凭据
+  - EQ-15/16 债务/例外    # known-gaps §N + optimization-backlog 登记
+design_decisions:
+  - id: WP11-F1
+    decision: PR 双根模式 finalize 强制 trusted_pr present+ok 且 7 身份字段非空合法；缺失即 BLOCKED，不以 None 跳过
+    rationale: 关闭「身份缺失被当跳过」的虚假 PASS；本地单根 INACTIVE 不受影响
+  - id: WP11-F2
+    decision: 预期源码 Checker 集合由可信 full_registry × 真实 technology/adoption 推导，与 outcomes/artifact 双向比对
+    rationale: 删 Outcome/Artifact/registry entry 不得 PASS；未采纳域合法 SKIPPED
+  - id: WP11-F3
+    decision: scanned_paths 必填合法列表 + count==路径数 + 属 Manifest 且属真实 scope；空范围显式 SKIPPED；部分覆盖保留
+    rationale: file_count 不冒充已扫描；零扫描裁决统一收归 scope-aware coverage（过滤整表粗判 ZERO_SCAN）
+changed_files:
+  - .aegis/core/engine/coverage.py
+  - .aegis/core/engine/source_pipeline.py
+  - .aegis/tests/test_wp02_source_integration.py
+  - .aegis/tests/test_wp03_coverage.py
+  - .aegis/tests/test_wp11_gate_integrity.py
+commits:
+  wp11: 7da280eedbba5db3108ccf3589e30e54ab753855
+  docs: FINAL_HEAD
+verification_evidence:
+  canonical: {total: 1767, passed: 1761, failed: 0, errors: 0, skipped: 6, elapsed_s: 185.698, result: OK, exit_code: 0, baseline: 1757, added: 10, removed: 0}
+  new_tests: {wp11: 10}
+  affected_modules_rerun: {modules: 9, total: 125, result: OK}
+  attack_tests: {real_cli_identity: 4, real_artifact_final_gate: 6, all_verify_final_gate: true}
+  environment: {python: 3.10.5, pyyaml: 6.0.1, platform: Darwin-arm64}
+exceptions: []
+external_not_integrated: [OB-18, OB-19, OB-20, OB-21]
+remote_actions_verified: false        # 沿用 M6/OB-23；workflow_run 需文件在默认分支，需管理员合并 main，本轮未执行
+final_status: COMPLETE_PENDING_INDEPENDENT_ACCEPTANCE
+stop_conditions:
+  stopped_development: true
+  auto_second_round: false
+  auto_merge: false
+  release_created: false
+  main_modified: false
+  historical_tag_moved: false
+  business_projects_modified: false
+  historical_records_deleted: false
+  nested_aegis_touched: false
+  pushed_feature_branch_both_remotes: true
+  submitted_to_chatgpt_independent_acceptance: PENDING_USER_ACTION

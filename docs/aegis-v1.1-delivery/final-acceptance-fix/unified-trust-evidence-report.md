@@ -132,3 +132,49 @@
 10. 文档与 Trace 与最终 SHA 一致 ✅
 
 完成后：停止开发、不启动第二轮、不同步业务项目、交 ChatGPT 独立验收。
+
+---
+
+## 6. WP-11 最终 Gate 完整性收口（基线 1fa8039 → 7da280e）
+
+针对独立验收提出的三个 Gate 级完整性缺口，本轮在既有组件上加性收口（不新建治理域）：
+
+- **F1 完整 PR 身份强制**：PR 双根模式下 `finalize_source_scan` 要求 `trusted_pr` present+ok，
+  且 7 个身份字段（trusted_core_sha / base_sha / head_sha / repository_id / pr_number /
+  workflow_run_id / run_attempt）全部非空合法；缺失/格式错误/SHA 不匹配 → `PR_IDENTITY_MISSING` /
+  `PR_IDENTITY_FIELD_MISSING:<field>` / `PR_IDENTITY_INVALID` → BLOCKED。**不再以 None 作为跳过验证的理由。**
+  本地单根模式保持 INACTIVE，普通本地开发不受影响。
+- **F2 Source Checker 缺失检测**：预期源码 Checker 集合改由可信 `full_registry()` × 真实
+  technology/adoption applicability 推导（不再由已产出 outcomes 反推）；缺失 Outcome / Artifact /
+  registry entry → `REQUIRED_OUTCOME_MISSING` / `REQUIRED_ARTIFACT_MISSING` / `UNKNOWN_SOURCE_CHECKER`
+  → BLOCKED。删 Outcome 或 registry entry 不得获得 PASS。未采纳域仍合法 SKIPPED。
+- **F3 扫描覆盖证据强制化**：`scanned_paths` 必填且为合法列表；`scanned_count` 必须等于路径数；
+  路径须同时属 Manifest 与该 Checker 真实适用范围；禁路径穿越/绝对路径/未声明符号链接；
+  `applicable_count>0` 而零扫描/无路径 → fail-closed。**空适用范围为合法显式 SKIPPED**（非零扫描伪装）；
+  合法部分覆盖保留（applicable/scanned/uncovered 可见，不阻断）。适用范围矩阵对齐生产 Checker 真实扫描集。
+  零扫描裁决权统一收归 scope-aware coverage 契约（过滤 source_adapter / source_gate 的整表粗判 ZERO_SCAN）。
+
+### WP-11 集成攻击测试（`tests/test_wp11_gate_integrity.py`，10 项，均验证最终 Gate）
+| # | 场景 | 手法 | 最终 Gate |
+|---|---|---|---|
+| 1 | 删 trusted_core_sha | 真实 CLI 去 env | BLOCKED |
+| 2 | 删 repository_id | 真实 CLI 去 env | BLOCKED |
+| 3 | 删 head_sha | 真实 CLI 去 env | BLOCKED |
+| 4 | 删 Source Checker Outcome | 真实 artifact + aggregate_gate | BLOCKED |
+| 5 | 删 Source Checker Artifact | 真实 artifact + aggregate_gate | BLOCKED |
+| 6 | scanned_paths 缺失 | 篡改真实 artifact 重 stamp | BLOCKED |
+| 7 | scanned_paths 指向不适用文件 | 同上 | BLOCKED |
+| 8 | scanned_count 与路径数不符 | 同上 | BLOCKED |
+| 9 | 空适用范围合法 SKIPPED | 无 checker 适用文件 | PASS（SKIPPED） |
+| 10 | 正常 PR 不受影响 | 真实 CLI 全身份 | source gate PASS |
+
+> 身份类（1/2/3/10）走真实 CLI `aegis.py run --mode full --json` 双根 git 夹具；结构类（4–9）以生产
+> scan_integrity_block / stamp_artifact / write_artifact_atomic 构造真实 artifact，断言真实最终聚合
+> `aggregate_gate`（run_governance 同一函数）。Outcome/Artifact 删除无法在不改可信代码前提下经 CLI 注入，
+> 故采用真实 artifact 管线 + 真实最终 Gate 函数。
+
+### WP-11 回归证据
+- **canonical 全量：1767 tests，OK，skipped=6，failed=0，errors=0，elapsed≈185.7s，exit 0。**
+  历史 1757 全部保留（零删减），本轮新增 10；WP-02/03 夹具强化为完整 PR 身份 + 真实 technology/adoption。
+- 受影响 9 模块复跑 125 OK；WP-11 10/10 OK。
+- 未修改其他已通过模块；未改 main / 未合并 / 未发布 / 未同步业务项目。
