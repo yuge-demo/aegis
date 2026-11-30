@@ -28,6 +28,76 @@ from .scheduler import schedule_checkers
 from .baseline_stage import run_baseline_compare
 from .change_evidence import build_trusted_change_evidence
 from .source_pipeline import begin_source_scan, finalize_source_scan
+from ..finding.model import CHECKER_IDS
+from ..baseline.proposal import BASELINE_FORMAL
+from ..baseline.model import SCAN_COMPLETE
+
+_VALID_GOVERNANCE_MODES = ("observe", "review", "enforce")
+
+
+def apply_baseline_policy(*, raw_overall: str, outcomes: List[Any],
+                          bl_stage: Any, governance: Any,
+                          source_gate: Any) -> tuple:
+    """WP-13 WP-03: baseline-aware final gate.
+
+    Returns ``(final_state, reasons)``. Integrity failures are ALWAYS BLOCKED and
+    are never relaxed by mode or by a baseline:
+      * Source Gate active but not PASS;
+      * the baseline scan is untrusted (bl_stage.block);
+      * the raw aggregate is already BLOCKED.
+
+    A non-core (domain) checker that is FAIL/BLOCKED/UNKNOWN is never
+    baseline-exempt (security hard rules are not auto-waived by history).
+
+    OBSERVE relaxes ordinary core findings to REVIEW only when the project
+    EXPLICITLY opts in (``governance.observe_non_blocking``); absent that, the
+    current strict gate is preserved (no silent relaxation).
+
+    ENFORCE (and the legacy ``review`` mode) relaxes historical issues to REVIEW
+    only when a TRUSTED formal baseline exists and the scan is COMPLETE and every
+    current finding is comparably historical (UNCHANGED/EXISTING). NEW / EXPANDED
+    / REOPENED stay FAIL; NOT_COMPARABLE / unresolved identity -> UNKNOWN; no
+    trusted formal baseline -> strict FAIL (no historical exemption).
+    """
+    if (source_gate is not None and getattr(source_gate, "active", False)
+            and getattr(source_gate, "state", None) != GateState.PASS):
+        return GateState.BLOCKED, ["GATE_SOURCE_GATE_FAILED"]
+    if getattr(bl_stage, "block", False):
+        return GateState.BLOCKED, ["GATE_BASELINE_UNTRUSTED"]
+    if raw_overall == GateState.BLOCKED:
+        return GateState.BLOCKED, []
+    mode = (getattr(governance, "mode", "observe") or "observe").lower()
+    if mode not in _VALID_GOVERNANCE_MODES:
+        return GateState.BLOCKED, [f"GATE_MODE_INVALID:{mode}"]
+
+    core = set(CHECKER_IDS)
+    if any(o.state in (GateState.FAIL, GateState.BLOCKED, GateState.UNKNOWN)
+           for o in outcomes if o.checker_id not in core):
+        return raw_overall, ["GATE_DOMAIN_NOT_EXEMPT"]
+
+    if raw_overall not in (GateState.FAIL, GateState.REVIEW):
+        return raw_overall, []
+
+    if mode == "observe":
+        if not bool(getattr(governance, "observe_non_blocking", False)):
+            return raw_overall, ["GATE_OBSERVE_STRICT"]
+        return GateState.REVIEW, ["GATE_OBSERVE_NON_BLOCKING"]
+
+    view = getattr(bl_stage, "comparison", None) or {}
+    counts = view.get("view_counts") or {}
+    formal = getattr(bl_stage, "state", "") == BASELINE_FORMAL
+    if not formal or view.get("scan_state") != SCAN_COMPLETE:
+        return GateState.FAIL, ["GATE_NO_TRUSTED_BASELINE"]
+    if (counts.get("NOT_COMPARABLE", 0) or counts.get("UNKNOWN", 0)
+            or view.get("unresolved_scope")):
+        return GateState.UNKNOWN, ["GATE_BASELINE_NOT_COMPARABLE"]
+    if counts.get("NEW", 0) or counts.get("EXPANDED", 0) or counts.get("REOPENED", 0):
+        return GateState.FAIL, ["GATE_NEW_OR_EXPANDED"]
+    # Hard rules are never auto-waived by history.
+    if any((f.get("severity") or "").upper() == "CRITICAL"
+           for f in getattr(bl_stage, "findings", ()) or ()):
+        return GateState.FAIL, ["GATE_HARD_RULE_NOT_EXEMPT"]
+    return GateState.REVIEW, ["GATE_HISTORICAL_RELAXED"]
 
 
 def run_governance(config_path: Path, mode: str = "full",
@@ -92,12 +162,14 @@ def run_governance(config_path: Path, mode: str = "full",
     # Injected as a REQUIRED synthetic outcome so it actually changes the final Gate.
     if source_gate.active:
         outcomes.append(source_gate.to_outcome(run_id, config.project_id))
-    overall = aggregate_gate(outcomes)
-    if bl_stage.block and overall != GateState.BLOCKED:
-        overall = GateState.BLOCKED
+    raw_overall = aggregate_gate(outcomes)
+    overall, gate_reasons = apply_baseline_policy(
+        raw_overall=raw_overall, outcomes=outcomes, bl_stage=bl_stage,
+        governance=config.governance, source_gate=source_gate)
 
     issues: List[str] = []
     issues.extend(bl_stage.issues)
+    issues.extend(gate_reasons)
     issues.extend(f"SOURCE_GATE:{i}" for i in source_gate.issues)
     policy_blocked = False
     expected_change_digest = ""
@@ -166,6 +238,15 @@ def run_governance(config_path: Path, mode: str = "full",
     evidence["trace_id"] = trace_id
     evidence["baseline"] = bl_stage.to_evidence()
     evidence["source_gate"] = source_gate.to_evidence()
+    # WP-13 WP-03: disclose the governance mode and the baseline-aware policy
+    # decision so a REVIEW is never mistaken for "everything PASSED".
+    evidence["governance"] = {
+        "mode": config.governance.mode,
+        "observe_non_blocking": bool(config.governance.observe_non_blocking),
+        "raw_overall": raw_overall,
+        "final_overall": overall,
+        "policy": list(gate_reasons),
+    }
     # WP-01: bind the trusted change-evidence identity into the evidence bundle so
     # the run proves WHICH trusted change set it graded (base/head SHA, PR, repo).
     evidence["change_evidence"] = {

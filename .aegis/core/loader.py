@@ -499,6 +499,7 @@ def load_config(config_path: Any, *, check_environment: bool = False) -> ConfigR
 
     governance = Governance(
         mode=gov.get("mode", "observe"),
+        observe_non_blocking=bool(gov.get("observe_non_blocking", False)),
         applicable_profiles=tuple(gov.get("applicable_profiles", [])),
         adopted_domains=tuple(gov.get("adopted_domains", [])),
         baseline_path=Path(baseline_path),

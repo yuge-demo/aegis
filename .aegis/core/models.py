@@ -150,6 +150,10 @@ class Governance:
     """Governance wiring. Paths are absolute and resolved against project root."""
 
     mode: str = "observe"
+    # WP-13 WP-03: observe relaxation is EXPLICIT opt-in. Absent (default false)
+    # observe keeps the current strict gate (findings still FAIL) so adding
+    # governance.mode never silently lowers an existing project's gate.
+    observe_non_blocking: bool = False
     applicable_profiles: Tuple[str, ...] = ()
     adopted_domains: Tuple[str, ...] = ()
     baseline_path: Optional[Path] = None

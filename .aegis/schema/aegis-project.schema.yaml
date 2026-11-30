@@ -191,6 +191,12 @@ fields:
         required: false
         enum: [observe, review, enforce]
         default: observe
+      observe_non_blocking:
+        # WP-13 WP-03: explicit opt-in for OBSERVE relaxation. Default false so
+        # existing projects keep the current strict gate (findings still FAIL).
+        type: boolean
+        required: false
+        default: false
       applicable_profiles:
         # Multiple technology profiles may apply (e.g. java-spring + vue-typescript).
         type: list
