@@ -78,15 +78,17 @@ def run_governance(config_path: Path, mode: str = "full",
                                  run_id=run_id, project_id=config.project_id,
                                  adopted_domains=list(config.governance.adopted_domains),
                                  source_context=source_context)
-    # WP-02 §F: real scan -> Artifact verification (scheduler) -> Scan Manifest ->
-    # Baseline Compare -> Finding aggregation -> Gate. Read-only w.r.t. the formal
-    # baseline; fail-closed when scan evidence is untrusted.
-    bl_stage = run_baseline_compare(config, project_root, outcomes, run_id,
-                                    mode=mode, only=only)
     # WP-02: Source Gate — post-scan consistency + artifact identity + coverage.
-    # Injected as a REQUIRED synthetic outcome so it actually changes the final Gate.
+    # Computed before the baseline so a failed Source Gate binds the baseline too.
     source_gate = finalize_source_scan(config, run_id, outcomes, pre_manifest,
                                        trusted_pr=trusted_pr)
+    # WP-02 §F / WP-06: real scan -> Artifact verification (scheduler) -> Scan
+    # Manifest -> Baseline Compare (bound to the Source Gate) -> Finding
+    # aggregation -> Gate. Read-only w.r.t. the formal baseline; fail-closed when
+    # scan evidence is untrusted.
+    bl_stage = run_baseline_compare(config, project_root, outcomes, run_id,
+                                    mode=mode, only=only, source_gate=source_gate)
+    # Injected as a REQUIRED synthetic outcome so it actually changes the final Gate.
     if source_gate.active:
         outcomes.append(source_gate.to_outcome(run_id, config.project_id))
     overall = aggregate_gate(outcomes)

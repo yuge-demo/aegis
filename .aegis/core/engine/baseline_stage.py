@@ -194,8 +194,14 @@ def _finding_dicts(findings: list) -> tuple:
 
 def run_baseline_compare(config: Any, project_root: Any, outcomes: list,
                          run_id: str, *, mode: str = "full",
-                         only: Optional[list] = None) -> BaselineStageResult:
-    """Read-only Baseline Compare stage. See module docstring for fail-closed rules."""
+                         only: Optional[list] = None,
+                         source_gate: Any = None) -> BaselineStageResult:
+    """Read-only Baseline Compare stage. See module docstring for fail-closed rules.
+
+    WP-06: ``source_gate`` (the Source Gate outcome) binds the baseline to the
+    verified source snapshot. When the Source Gate is active and did not PASS, the
+    scan evidence is untrusted: the baseline blocks and withholds every trusted
+    lifecycle conclusion (no RESOLVED claim on an unverified source)."""
     root = Path(project_root)
     core_outcomes = [o for o in outcomes if o.checker_id in CHECKER_IDS]
     if not core_outcomes:
@@ -242,6 +248,12 @@ def run_baseline_compare(config: Any, project_root: Any, outcomes: list,
         state = P.BASELINE_FORMAL
 
     untrusted_scan = (fr.status != SCAN_COMPLETE) or bool(missues)
+    # WP-06: a failed Source Gate means the scanned source itself is unverified —
+    # the baseline must not yield a trusted PASS / RESOLVED claim on it.
+    if (source_gate is not None and getattr(source_gate, "active", False)
+            and getattr(source_gate, "state", None) != GateState.PASS):
+        untrusted_scan = True
+        issues.append("BASELINE_SOURCE_GATE_FAILED")
     legacy_review = None
     if state == P.BASELINE_LEGACY_REQUIRES_MIGRATION:
         # AD-7 / §11: never auto-upgrade; surface UNKNOWN identities for review.
