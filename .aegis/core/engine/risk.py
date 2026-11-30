@@ -369,7 +369,8 @@ def _snapshot_manifest(root: Path, files: List[str],
 
 def resolve_change_evidence(project_root: Any,
                             supplied_files: Optional[Iterable[str]] = None,
-                            supplied_diff: str = "") -> Dict[str, Any]:
+                            supplied_diff: str = "",
+                            *, trusted_pr: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Ground change evidence in the trusted Git state (R1-A, hardened by F3).
 
     Externally supplied changed-files/diff are a FLOOR unioned with the real Git
@@ -381,11 +382,29 @@ def resolve_change_evidence(project_root: Any,
     the result ``uncertain`` so HIGH/CRITICAL cannot trust a stale snapshot. Git
     command failure / no baseline => uncertain (never a trustworthy LOW).
 
-    Returns {files, diff, manifest, uncertain, provenance}.
+    WP-01: when a trusted PR context (``trusted_pr`` from the Trusted Change
+    Evidence Provider) is present, its verified base..head change set is the
+    AUTHORITY unioned on top of the working tree + supplied floor; the PR identity
+    (base/head SHA, pr_number, repository_id) enters the evidence and digest. An
+    invalid/unverifiable trusted PR context forces ``uncertain`` (fail-closed).
+    Absent (None) the historical working-tree behavior is unchanged.
+
+    Returns {files, diff, manifest, uncertain, provenance, ...pr identity}.
     """
     root = Path(project_root)
     supplied = ([str(f).replace("\\", "/") for f in supplied_files]
                 if supplied_files is not None else None)
+
+    # WP-01: trusted PR authority (None => local mode, historical behavior).
+    pr_present = bool(trusted_pr and trusted_pr.get("present"))
+    pr_ok = bool(trusted_pr and trusted_pr.get("ok"))
+    pr_files = ([str(f).replace("\\", "/") for f in ((trusted_pr or {}).get("files") or [])]
+                if pr_present else [])
+    pr_diff = ((trusted_pr or {}).get("diff") or "") if pr_present else ""
+    pr_identity = {k: (trusted_pr or {}).get(k, "") for k in
+                   ("base_sha", "head_sha", "pr_number", "repository_id",
+                    "repository", "workflow_run_id", "run_attempt", "trusted_core_sha")} \
+        if pr_present else {}
 
     def git(*args: str):
         try:
@@ -397,18 +416,26 @@ def resolve_change_evidence(project_root: Any,
 
     rc, _ = git("rev-parse", "--is-inside-work-tree")
     if rc != 0:
-        return {"files": sorted(f for f in (supplied or []) if not _is_engine_output(f)),
-                "diff": supplied_diff or "", "manifest": [],
-                "uncertain": True, "provenance": "no-trusted-baseline"}
+        eff = sorted(f for f in (set(supplied or []) | set(pr_files))
+                     if not _is_engine_output(f))
+        prov = "no-trusted-baseline"
+        if pr_present:
+            prov = "trusted-pr+no-baseline" if pr_ok else "trusted-pr-invalid+no-baseline"
+        return {"files": eff, "diff": (supplied_diff or "") + "\n" + pr_diff,
+                "manifest": [], "uncertain": True, "provenance": prov, **pr_identity}
 
     status_map: Dict[str, str] = {}
     trusted: set = set()
     rc2, status_out = git("status", "--porcelain", "-uall")
     if rc2 != 0:
         # Git status failed: the change set cannot be trusted -> uncertain.
-        return {"files": sorted(f for f in (supplied or []) if not _is_engine_output(f)),
-                "diff": supplied_diff or "", "manifest": [],
-                "uncertain": True, "provenance": "git-status-failed"}
+        eff = sorted(f for f in (set(supplied or []) | set(pr_files))
+                     if not _is_engine_output(f))
+        prov = "git-status-failed"
+        if pr_present:
+            prov = "trusted-pr+git-status-failed" if pr_ok else "trusted-pr-invalid+git-status-failed"
+        return {"files": eff, "diff": (supplied_diff or "") + "\n" + pr_diff,
+                "manifest": [], "uncertain": True, "provenance": prov, **pr_identity}
     for line in status_out.splitlines():
         if len(line) > 3:
             xy = line[:2]
@@ -424,9 +451,9 @@ def resolve_change_evidence(project_root: Any,
         _, d2 = git("diff", "--cached")
         diff_head = d1 + "\n" + d2
 
-    eff_files = sorted(f for f in (set(supplied or []) | trusted)
+    eff_files = sorted(f for f in (set(supplied or []) | trusted | set(pr_files))
                        if not _is_engine_output(f))
-    eff_diff = (supplied_diff or "") + "\n" + diff_head
+    eff_diff = pr_diff + "\n" + (supplied_diff or "") + "\n" + diff_head
     manifest, unstable, unreadable = _snapshot_manifest(root, eff_files, status_map)
     # TOCTOU guard: re-sample Git status; any drift during collection => uncertain.
     rc2b, status_out_b = git("status", "--porcelain", "-uall")
@@ -434,8 +461,14 @@ def resolve_change_evidence(project_root: Any,
         unstable = True
     uncertain = unstable or unreadable
     provenance = "git+supplied" if not uncertain else "git+supplied(unstable)"
+    if pr_present:
+        # WP-01: an invalid/unverifiable trusted PR context can never be trusted.
+        if not pr_ok:
+            uncertain = True
+        base_prov = "trusted-pr+git+supplied" if pr_ok else "trusted-pr-invalid+git+supplied"
+        provenance = base_prov if not uncertain else base_prov + "(unstable)"
     return {"files": eff_files, "diff": eff_diff, "manifest": manifest,
-            "uncertain": uncertain, "provenance": provenance}
+            "uncertain": uncertain, "provenance": provenance, **pr_identity}
 
 
 def change_evidence_digest(ev: Dict[str, Any]) -> str:
@@ -449,4 +482,10 @@ def change_evidence_digest(ev: Dict[str, Any]) -> str:
     payload = {"files": sorted(str(f) for f in (ev.get("files") or [])),
                "diff": ev.get("diff") or "",
                "manifest": ev.get("manifest") or []}
+    # WP-01: bind the trusted PR identity into the digest when present (additive;
+    # local runs without a PR context keep the historical payload/digest unchanged).
+    pr_keys = {k: ev[k] for k in ("base_sha", "head_sha", "pr_number", "repository_id")
+               if ev.get(k)}
+    if pr_keys:
+        payload["pr"] = pr_keys
     return "chg1:" + hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()

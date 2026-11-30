@@ -26,6 +26,7 @@ from .risk import (assess_risk, identify_change_risk, resolve_change_evidence,
                    change_evidence_digest, load_risk_policy, RiskPolicyError, RiskTier)
 from .scheduler import schedule_checkers
 from .baseline_stage import run_baseline_compare
+from .change_evidence import build_trusted_change_evidence
 
 
 def run_governance(config_path: Path, mode: str = "full",
@@ -68,6 +69,11 @@ def run_governance(config_path: Path, mode: str = "full",
     issues.extend(bl_stage.issues)
     policy_blocked = False
     expected_change_digest = ""
+    # WP-01: Trusted Change Evidence Provider — authoritative PR base..head change
+    # set from the trusted runner (None in local single-root mode). Computed once
+    # so both risk grading and the evidence bundle bind the same trusted identity.
+    trusted_pr = build_trusted_change_evidence(project_root)
+    change_ev: Dict[str, Any] = {}
     try:
         policy = load_risk_policy()
         manual = list(triggered_hard_triggers or [])
@@ -76,7 +82,9 @@ def run_governance(config_path: Path, mode: str = "full",
         # changed-files/diff are only a floor unioned with real Git changes, so an
         # empty/forged claim can never hide a HIGH/CRITICAL change. Unverifiable
         # scope (no Git baseline) is uncertain -> safer tier.
-        ev = resolve_change_evidence(project_root, changed_files, diff_text)
+        ev = resolve_change_evidence(project_root, changed_files, diff_text,
+                                     trusted_pr=trusted_pr)
+        change_ev = ev
         expected_change_digest = change_evidence_digest(ev)
         ident = identify_change_risk(ev["files"], ev["diff"], config.modules)
         triggers = sorted(set(manual) | set(ident["triggers"]))
@@ -129,6 +137,24 @@ def run_governance(config_path: Path, mode: str = "full",
     trace_id = make_trace_id(config.project_id, mode, evidence["config_digest"])
     evidence["trace_id"] = trace_id
     evidence["baseline"] = bl_stage.to_evidence()
+    # WP-01: bind the trusted change-evidence identity into the evidence bundle so
+    # the run proves WHICH trusted change set it graded (base/head SHA, PR, repo).
+    evidence["change_evidence"] = {
+        "provenance": change_ev.get("provenance", trusted_pr.get("provenance", "")),
+        "uncertain": bool(change_ev.get("uncertain", False)),
+        "base_sha": change_ev.get("base_sha", ""),
+        "head_sha": change_ev.get("head_sha", ""),
+        "pr_number": change_ev.get("pr_number", ""),
+        "repository_id": change_ev.get("repository_id", ""),
+        "repository": change_ev.get("repository", ""),
+        "workflow_run_id": change_ev.get("workflow_run_id", ""),
+        "run_attempt": change_ev.get("run_attempt", ""),
+        "trusted_core_sha": change_ev.get("trusted_core_sha", ""),
+        "trusted_pr_present": bool(trusted_pr.get("present")),
+        "trusted_pr_ok": bool(trusted_pr.get("ok")),
+        "trusted_pr_issues": list(trusted_pr.get("issues") or []),
+        "change_digest": expected_change_digest,
+    }
 
     return GovernanceResult(
         project_id=config.project_id, mode=mode, overall=overall,
