@@ -182,6 +182,9 @@ def run_governance(config_path: Path, mode: str = "full",
         "trusted_pr_ok": bool(trusted_pr.get("ok")),
         "trusted_pr_issues": list(trusted_pr.get("issues") or []),
         "change_digest": expected_change_digest,
+        # WP-01/08: the authoritative trusted change set summary (base..head union
+        # floor) so the run proves WHICH files it graded, not just the identity.
+        "files": list(change_ev.get("files") or []),
     }
 
     return GovernanceResult(

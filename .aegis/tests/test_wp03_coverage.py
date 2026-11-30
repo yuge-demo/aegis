@@ -95,12 +95,14 @@ class TestCoverageContract(unittest.TestCase):
         self.assertTrue(r["ok"], r["reasons"])
         self.assertEqual(r["applicable_count"], 0)
 
-    def test_partial_coverage_surfaced(self):
+    def test_partial_coverage_surfaced_not_blocked(self):
         m = _manifest(["A.java", "B.java", "C.java"])
         art = {"scanned_paths": ["A.java"], "scanned_count": 1}
         r = verify_scan_coverage("arch", art, m)
+        # partial coverage is normal (checkers cover different subsets): recorded
+        # for visibility but NOT a blocking reason.
         self.assertEqual(r["uncovered_count"], 2)
-        self.assertTrue(any(x["code"] == "SCAN_SCOPE_PARTIAL" for x in r["reasons"]))
+        self.assertTrue(r["ok"], r["reasons"])
 
 
 if __name__ == "__main__":

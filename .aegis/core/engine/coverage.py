@@ -114,13 +114,13 @@ def verify_scan_coverage(checker_id: str,
     if applicable and scanned_count <= 0:
         add("ZERO_SCAN", f"applicable={len(applicable)} scanned={scanned_count}")
 
-    # required applicable scope silently skipped (only when paths are reported,
-    # so we can prove coverage; count-only checkers are held by ZERO_SCAN above).
+    # Required applicable scope silently skipped: a checker that reports paths but
+    # covers NONE of a non-empty applicable scope is the hard ZERO_SCAN failure
+    # above. PARTIAL coverage is normal and expected — different checkers cover
+    # different legitimate subsets (arch scans Java + its mapper XML, not every
+    # XML in the tree), so the uncovered remainder is recorded for visibility but
+    # is NOT a blocking reason (card §4: do not require identical scan sets).
     uncovered = sorted(set(applicable) - set(covered))
-    if isinstance(scanned_paths, list) and uncovered and scanned_count > 0:
-        # partial coverage is recorded; a fully-empty coverage of a non-empty
-        # scope is the hard failure (ZERO_SCAN). Partial gaps are surfaced.
-        add("SCAN_SCOPE_PARTIAL", f"uncovered={len(uncovered)}")
 
     ok = not reasons
     status = "PASS" if ok else "BLOCKED"

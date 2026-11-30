@@ -1313,8 +1313,8 @@ def scan_project(config_path: Path):
                                                       new_violation_count, existing_exception_count,
                                                       expired_exception_count, compliant_count),
                    topology=topology,
-                   scanned_paths={_rel(x, scan_root) for m, x in xml_files}
-                   | {_rel(c, scan_root) for c in unassigned})
+                   scanned_paths={_rel(x, cfg.scan_root) for m, x in xml_files}
+                   | {_rel(c, cfg.scan_root) for c in unassigned})
 
 
 def _counts(findings, read_count, write_count, new_violation_count,

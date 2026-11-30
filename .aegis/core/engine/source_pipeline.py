@@ -160,9 +160,14 @@ def finalize_source_scan(config: Any, run_id: str,
     om = {o.checker_id: o for o in outcomes}
     executed = [o.checker_id for o in outcomes
                 if o.applicable and o.state != GateState.SKIPPED]
+    # WP-08: only APPLICABLE source checkers are required. Unadopted governance
+    # domains (quality/security when not adopted) are legitimately SKIPPED, not
+    # missing — requiring them would block every normal core-four run.
+    applicable_source = [cid for cid in SOURCE_CHECKER_IDS
+                         if om.get(cid) is not None and om[cid].applicable]
     coverage: Dict[str, Any] = {}
 
-    for cid in SOURCE_CHECKER_IDS:
+    for cid in applicable_source:
         spec = reg.get(cid)
         if spec is None:
             continue
@@ -215,8 +220,8 @@ def finalize_source_scan(config: Any, run_id: str,
         for r in cov["reasons"]:
             issues.append(f"{cid}:COV_{r['code']}")
 
-    # (5) all required source checkers must have executed.
-    missing = [c for c in SOURCE_CHECKER_IDS if c not in executed]
+    # (5) all required (applicable) source checkers must have executed.
+    missing = [c for c in applicable_source if c not in executed]
     if missing:
         issues.append("REQUIRED_CHECKER_MISSING:" + ",".join(missing))
 

@@ -99,8 +99,12 @@ def _git_provenance(project_root: Path) -> Tuple[str, str]:
 
 
 def _read_artifact(project_root: Path, relpath: str) -> Optional[dict]:
+    # WP-08: artifacts live under the isolated runtime base (AEGIS_RUNTIME_ROOT),
+    # which differs from project_root in dual-root PR mode. Read from there so the
+    # baseline finds the verified artifacts the scheduler actually wrote.
+    from .artifact import _runtime_base
     try:
-        p = project_root / relpath
+        p = _runtime_base(project_root) / relpath
         if not p.is_file():
             return None
         data = json.loads(p.read_text(encoding="utf-8-sig"))
@@ -222,7 +226,8 @@ def run_baseline_compare(config: Any, project_root: Any, outcomes: list,
     issues: List[str] = []
     mp, build_issues = _build_manifest(config, root, core_outcomes, run_id, mode)
     issues.extend(build_issues)
-    bundle, missues = load_scan_bundle(mp, artifact_dir=root)
+    from .artifact import _runtime_base
+    bundle, missues = load_scan_bundle(mp, artifact_dir=_runtime_base(root))
     if bundle is None:
         issues.append("BASELINE_MANIFEST_UNREADABLE")
         issues.extend(f"BASELINE_MANIFEST:{i.code}" for i in missues)
