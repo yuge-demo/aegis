@@ -189,13 +189,13 @@ def discover_maven(project_root: Path) -> Dict[str, Any]:
 
 # ---- Module identification guards (config is authoritative) ----
 
-def build_classifier(java_modules: List[Module]) -> Classifier:
+def build_classifier(modules: List[Module]) -> Classifier:
     """Longest effective package prefix wins, segment-boundary aware (P2-A fix
     over v1.0.0 raw startswith; B2 extends to multiple prefixes per module via
     Module.effective_package_prefixes — singular package_prefix stays compatible).
     com.example.service never matches com.example.services (boundary + '.')."""
     prefixes = sorted(
-        [(p, m.module_id) for m in java_modules for p in m.effective_package_prefixes],
+        [(p, m.module_id) for m in modules for p in m.effective_package_prefixes],
         key=lambda t: len(t[0]), reverse=True)
 
     def classify(pkg_or_fqn: str) -> Optional[str]:
@@ -682,7 +682,7 @@ def build_table_owner(cfg: ProjectConfig) -> Tuple[Dict[str, str], List[Dict[str
 
 def _base_report(status: str, reasons: List[Dict[str, str]]) -> Dict[str, Any]:
     return {
-        "version": "1.1.0-p2a",
+        "version": "2.0.0",
         "execution_status": status,
         "reasons": reasons,
         "findings": [],
@@ -766,7 +766,10 @@ def run_check(config_path: Optional[Path]) -> Dict[str, Any]:
                 {"code": "MODULE_EMPTY", "severity": "WARN",
                  "detail": f"java module {m.module_id} has no java files under its source roots"})
 
-    records, unresolved = build_dependency_records(parsed, owner, cfg, classify)
+    # ADR-0001 D2 also applies to referenced libraries. They can own a
+    # dependency target, but cannot establish Java source coverage.
+    classify_target = build_classifier([m for m in cfg.modules if m.kind in ("java", "library")])
+    records, unresolved = build_dependency_records(parsed, owner, cfg, classify_target)
     findings = [adjudicate_record(r, cfg, exceptions) for r in records]
 
     table_owner, table_structure = build_table_owner(cfg)

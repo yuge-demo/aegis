@@ -36,6 +36,13 @@ settings:
     min_block_lines: 6
     min_block_tokens: 30
     severity: advisory
+  # EQ-17 Reuse Before Create: same private-method signature (name + arity)
+  # reinvented in more than one class — a review prompt for reuse, not a
+  # mechanical merge order (independent domain rules stay separate).
+  private_helper_dup:
+    enabled: true
+    min_arity: 1
+    severity: advisory
   # Branching-keyword density per function (NOT LOC, NOT cyclomatic complexity).
   # Never a mechanical file-splitting mandate — a cohesion review signal.
   complexity:

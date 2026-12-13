@@ -76,14 +76,18 @@ class Project:
     """Temporary fixture project builder (no real project tree)."""
 
     def __init__(self, pid="fixture"):
-        self.tmp = Path(tempfile.mkdtemp(prefix="p2d_" + pid + "_"))
+        # Boundary tests create files beside the project. Each fixture owns its
+        # parent too, even when multiple interpreters use the same system temp.
+        self._sandbox = Path(tempfile.mkdtemp(prefix="p2d_" + pid + "_"))
+        self.tmp = self._sandbox / "project"
+        self.tmp.mkdir()
         self.pid = pid
         self.modules = []
-        _PROJECT_TMP_DIRS.append(str(self.tmp))   # §6 unified atexit cleanup
+        _PROJECT_TMP_DIRS.append(str(self._sandbox))
 
     def cleanup(self):
         """Remove this fixture's own temp dir (for unittest addCleanup)."""
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        shutil.rmtree(self._sandbox, ignore_errors=True)
 
     def put(self, rel, content):
         f = self.tmp / rel
@@ -554,6 +558,10 @@ class TestP2D1Integrity(unittest.TestCase):
         p.add_module("system", "ruoyi-system", kind="java",
                      test_roots=("src/test/java",), owned_tables=owned)
         return p
+
+    def test_parallel_projects_do_not_share_external_candidates(self):
+        first, second = self.make("dotdot"), self.make("dotdot")
+        self.assertNotEqual(first.tmp.parent, second.tmp.parent)
 
     def _java(self, p, ref, name="DemoTest"):
         p.put("ruoyi-system/src/test/java/%s.java" % name,

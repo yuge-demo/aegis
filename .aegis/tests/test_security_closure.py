@@ -445,6 +445,7 @@ class TestSchedulerClosure(unittest.TestCase):
             "import json,os,sys\n"
             f"sys.path.insert(0, {str(AEGIS)!r})\n"
             "from core.engine.artifact import stamp_artifact\n"
+            "os.chdir(os.environ['AEGIS_RUNTIME_ROOT'])\n"
             "os.makedirs('.aegis/assessments/fake',exist_ok=True)\n"
             f"d = {{'execution_status':'{status}','summary':{{'scanned_files':{scanned_expr}}},'findings':[]}}\n"
             "d = stamp_artifact(d, run_id=os.environ['AEGIS_RUN_ID'], project_id='proj',\n"
@@ -453,8 +454,8 @@ class TestSchedulerClosure(unittest.TestCase):
             f"open('{REL}','w').write(json.dumps(d))\n"
             "sys.exit(0)\n")
 
-    def test_quarantine_failure_blocks_required(self):
-        # an existing artifact to isolate, but the quarantine parent is a FILE.
+    def test_run_directory_failure_blocks_required(self):
+        # The run directory is a file. Never fall back to the existing shared report.
         p = self.project / REL
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(self._old()), encoding="utf-8")
@@ -464,10 +465,11 @@ class TestSchedulerClosure(unittest.TestCase):
         self._checker("import sys\nsys.exit(0)\n")
         out = self._run()
         self.assertEqual(out.state, GateState.BLOCKED)
-        self.assertIn("QUARANTINE_FAILED", out.reason)
+        self.assertEqual(out.reason, "RUN_DIRECTORY_UNAVAILABLE")
+        self.assertIsNone(out.command)
         self.assertTrue(p.exists())  # old artifact NOT deleted
 
-    def test_quarantine_failure_optional_unknown(self):
+    def test_run_directory_failure_optional_unknown(self):
         p = self.project / REL
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(self._old()), encoding="utf-8")
@@ -477,7 +479,8 @@ class TestSchedulerClosure(unittest.TestCase):
         self._checker("import sys\nsys.exit(0)\n")
         out = self._run(required=False)
         self.assertEqual(out.state, GateState.UNKNOWN)
-        self.assertIn("QUARANTINE_FAILED", out.reason)
+        self.assertEqual(out.reason, "RUN_DIRECTORY_UNAVAILABLE")
+        self.assertIsNone(out.command)
 
     def _old(self):
         return {"execution_status": "COMPLETED", "summary": {"scanned_files": 3}}
@@ -508,6 +511,7 @@ class TestSchedulerClosure(unittest.TestCase):
             "import json,os,sys\n"
             f"sys.path.insert(0, {str(AEGIS)!r})\n"
             "from core.engine.artifact import stamp_artifact\n"
+            "os.chdir(os.environ['AEGIS_RUNTIME_ROOT'])\n"
             "os.makedirs('.aegis/assessments/fake',exist_ok=True)\n"
             "d = {'execution_status':'COMPLETED','summary':{},'findings':[]}\n"
             "d = stamp_artifact(d, run_id=os.environ['AEGIS_RUN_ID'], project_id='proj',\n"
@@ -534,6 +538,7 @@ class TestSchedulerClosure(unittest.TestCase):
             "import json,os,sys\n"
             f"sys.path.insert(0, {str(AEGIS)!r})\n"
             "from core.engine.artifact import stamp_artifact\n"
+            "os.chdir(os.environ['AEGIS_RUNTIME_ROOT'])\n"
             "os.makedirs('.aegis/assessments/fake',exist_ok=True)\n"
             "d = {'execution_status':'COMPLETED','summary':{'scanned_files':3},'findings':[]}\n"
             "d = stamp_artifact(d, run_id='FOREIGN-RUN', project_id='proj',\n"

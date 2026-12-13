@@ -21,7 +21,7 @@ Three gates control every non-trivial development task. Low-risk changes (format
 | 1.1 | Acceptance criteria captured and non-goals explicit | EQ-01 | Written acceptance conditions |
 | 1.2 | Risk tier classified | RISK-TIER | Risk classification statement |
 | 1.3 | Existing reusable capabilities identified | UER-06 | Named capabilities or explicit "no reuse applicable" |
-| 1.4 | Module placement and dependency direction justified | EQ-02, EQ-03, ARCH-002/003 | Module/dependency statement |
+| 1.4 | Justify module placement and dependency direction. When an EQ-07 length threshold applies, decide whether the current owner can retain the behavior | EQ-02, EQ-03, ARCH-002/003 | Module/dependency statement and, when triggered, the current responsibility and proposed behavior owner |
 | 1.5 | If deleting/relocating any file: reverse-dependency grep executed | EQ-06 | grep output or "no deletions in scope" |
 | 1.6 | If modifying DDL/views/fixtures: consumer impact assessed | EQ-10 | Consumer list or "no engineering asset changes" |
 | 1.7 | Business rule ownership clear (reuse vs new) | EQ-05 | Ownership statement |
@@ -53,12 +53,12 @@ All applicable checks have evidence. Non-applicable checks are explicitly marked
 | 2.2 | No duplicate business validation/authorization/status transition across layers | EQ-05 | Code review |
 | 2.3 | New abstractions name the real capability they provide | EQ-04 | Capability statement per abstraction |
 | 2.4 | File/function complexity signals assessed; >800 LOC / >100 LOC functions have cohesion explanation | EQ-07 | Cohesion rationale or extraction plan |
-| 2.5 | No file received unrelated new responsibility without documented justification | EQ-02 | Review of changed files |
+| 2.5 | Verify responsibility placement against the design. An independent responsibility added to a long file or function requires a bounded exception under EQ-15 | EQ-02, EQ-15 | Task-scoped diff and any applicable exception record |
 
 ### In-progress triggers
 
 Re-evaluate Gate 2 when any of these occur (from AGENTS.md "In-progress review triggers"):
-- Adding business responsibility to a >800 LOC file
+- Changing behavior in a file or function already above an applicable EQ-07 length review threshold, crossing that threshold during implementation, or changing the agreed behavior owner
 - Introducing a cross-module dependency
 - Introducing a new abstraction
 - Modifying core business rules, public APIs, or schemas
@@ -118,7 +118,7 @@ Agent semantic review is the primary enforcement method for all gates. Automated
 ## Lightweight Path (Low Risk)
 
 For low-risk changes (typographical fixes, isolated test additions, configuration values, documentation-only):
-- Gate 1: Checks 1.1, 1.2, 1.5 (if deleting) only. Other checks may be skipped.
-- Gate 2: Skip unless in-progress triggers fire.
+- Gate 1: Checks 1.1, 1.2, and 1.5 (if deleting). For behavior changes that trigger EQ-07 length review, also record the EQ-02 ownership decision under check 1.4.
+- Gate 2: Run the relevant checks when in-progress triggers fire. Run check 2.5 when Gate 1 recorded an EQ-02 ownership decision for length review.
 - Gate 3: Checks 3.1, 3.2 only.
 - The lightweight path must still satisfy EQ-06 (deletion governance) and EQ-11 (security) regardless of risk tier.

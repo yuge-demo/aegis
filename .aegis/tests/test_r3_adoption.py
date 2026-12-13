@@ -162,7 +162,7 @@ class TestSevenDomains(unittest.TestCase):
             scripts = self.tmp_scripts
         else:
             raise ValueError(scenario)
-        return run_checker(spec, scripts, self.project, {}, run_id="r3run",
+        return run_checker(spec, scripts, self.project, {},
                            project_id="r3proj", adopted_domains=adopted_domains)
 
     def test_all_domains_all_scenarios(self):

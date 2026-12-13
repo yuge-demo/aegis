@@ -39,7 +39,7 @@ for _p in (str(_AEGIS_DIR), str(_TESTS_DIR)):
 
 from java_fixture import build_java_project, _write  # noqa: E402
 from core.engine import source_pipeline as sp  # noqa: E402
-from core.engine.artifact import stamp_artifact, _runtime_base  # noqa: E402
+from core.engine.artifact import stamp_artifact, runtime_base, run_artifact_relpath  # noqa: E402
 from core.engine.registry import full_registry  # noqa: E402
 from core.engine.result import GateState, aggregate_gate  # noqa: E402
 from test_wp02_source_integration import (  # noqa: E402
@@ -179,7 +179,7 @@ class TestWP11StructuralFinalGate(unittest.TestCase):
     def _tamper_arch(self, mutate):
         spec = _REG.get("arch")
         assert spec is not None and spec.artifact_relpath
-        p = _runtime_base(self.core) / spec.artifact_relpath
+        p = runtime_base(self.core) / run_artifact_relpath(self.run_id, spec.artifact_relpath)
         data = json.loads(p.read_text(encoding="utf-8"))
         mutate(data)
         data = stamp_artifact(data, run_id=self.run_id, project_id="proj-x",
@@ -196,7 +196,7 @@ class TestWP11StructuralFinalGate(unittest.TestCase):
     def test_05_delete_artifact_blocks_final_gate(self):
         spec = _REG.get("arch")
         assert spec is not None and spec.artifact_relpath
-        p = _runtime_base(self.core) / spec.artifact_relpath
+        p = runtime_base(self.core) / run_artifact_relpath(self.run_id, spec.artifact_relpath)
         p.unlink()
         sg, gate = self._final(_outcomes())
         self.assertEqual(sg.state, GateState.BLOCKED)

@@ -1202,6 +1202,63 @@ class UnknownCountTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # P2-B.2 — real Gate linkage for the new grammar / include behaviour
 # ---------------------------------------------------------------------------
+class TestDynamicSqlAck(unittest.TestCase):
+    """2026-12-03 dynamic_sql_acks：按 file:sql_id 精确豁免「动态 SQL 认不出表」。
+
+    语义：命中的发现保留（classification=ACK_DYNAMIC、可见性不变），
+    但不计入 unknown_count（F-38 单一计数源只数 UNKNOWN）→ exit 3 不触发。
+    未命中的动态语句行为不变（UNKNOWN + unknown_count>0）。"""
+
+    def _run_with_acks(self, acks):
+        p = project_b()
+        p.put("platform/core/src/main/resources/mapper/CoreMapper.xml",
+              mapper_xml("com.demo.core.CoreMapper",
+                         [("update", "createTable", "CREATE TABLE ${tableName} (id bigint)"),
+                          ("select", "otherDyn", "SELECT x FROM ${ghost}")]))
+        cfg = p.write_config()
+        # 在 governance 段注入 dynamic_sql_acks
+        text = cfg.read_text(encoding="utf-8")
+        assert "governance:" in text
+        lines = text.splitlines(keepends=True)
+        inject = ("governance:\n  mode: observe\n"
+                  "  checker_settings:\n"
+                  "    mapper:\n"
+                  "      dynamic_sql_acks:\n")
+        for a in acks:
+            inject += f"        - \"{a}\"\n"
+        text = text.replace("governance:\n  mode: observe\n", inject)
+        cfg.write_text(text, encoding="utf-8")
+        r = subprocess.run([sys.executable, str(SCRIPT), "--config", str(cfg), "--json"],
+                           capture_output=True, text=True)
+        rep = json.loads(r.stdout)
+        return r.returncode, rep
+
+    def test_acked_dynamic_not_counted_but_visible(self):
+        rc, rep = self._run_with_acks(
+            ["platform/core/src/main/resources/mapper/CoreMapper.xml:createTable"])
+        self.assertEqual(rep["execution_status"], "COMPLETED")
+        acked = [f for f in rep["findings"]
+                 if f.get("sql_id") == "createTable" and f["classification"] == "ACK_DYNAMIC"]
+        self.assertTrue(acked, "acked statement must remain visible as ACK_DYNAMIC")
+        # 未 ack 的动态语句仍是 UNKNOWN 并计数（fail-closed 不失守）
+        unknown = [f for f in rep["findings"]
+                   if f.get("sql_id") == "otherDyn" and f["classification"] == "UNKNOWN"]
+        self.assertTrue(unknown)
+        self.assertEqual(rep["summary"]["unknown_count"],
+                         sum(1 for f in rep["findings"] if f["classification"] == "UNKNOWN"))
+        # unknown>0（otherDyn 未豁免）→ exit 3；单独验证计数一致性即可，不要求 exit 0
+        self.assertEqual(rc, 3)
+
+    def test_full_ack_clears_unknown(self):
+        rc, rep = self._run_with_acks(
+            ["platform/core/src/main/resources/mapper/CoreMapper.xml:createTable",
+             "platform/core/src/main/resources/mapper/CoreMapper.xml:otherDyn"])
+        self.assertEqual(rep["summary"]["unknown_count"], 0, rep["summary"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rep["summary"]["total_findings"],
+                         sum(1 for f in rep["findings"] if f["classification"] == "ACK_DYNAMIC"))
+
+
 class GateLinkageP2B2Tests(unittest.TestCase):
     def _gate(self, p):
         rc, out, err, art = p.run()

@@ -112,8 +112,8 @@ class Project:
     def artifact_path(self):
         return self.root / ARTIFACT_REL
 
-    def artifact(self):
-        return json.loads(self.artifact_path().read_text(encoding="utf-8"))
+    def artifact(self, relpath=ARTIFACT_REL):
+        return json.loads((self.root / relpath).read_text(encoding="utf-8"))
 
 
 class FixtureTestCase(unittest.TestCase):
@@ -586,7 +586,7 @@ class TestEngineSchedulerIntegration(FixtureTestCase):
         self.assertEqual(out.exit_code, 0)
         self.assertEqual(out.state, "SKIPPED")
         self.assertEqual(out.reason, "NOT_ADOPTED")
-        self.assertEqual(p.artifact()["execution_status"], "SKIPPED")
+        self.assertEqual(p.artifact(out.artifact)["execution_status"], "SKIPPED")
 
     def test_scheduler_review_on_warning_findings(self):
         p = self.make()
@@ -598,7 +598,7 @@ class TestEngineSchedulerIntegration(FixtureTestCase):
         self.assertEqual(out.state, "REVIEW")
         self.assertEqual(out.reason, "ADVISORY_FINDINGS")
         self.assertEqual(out.findings_count, 1)
-        self.assertEqual(p.artifact()["execution_status"], "COMPLETED_WITH_FINDINGS")
+        self.assertEqual(p.artifact(out.artifact)["execution_status"], "COMPLETED_WITH_FINDINGS")
 
     def test_scheduler_fail_on_blocking_findings(self):
         p = self.make()
@@ -607,7 +607,7 @@ class TestEngineSchedulerIntegration(FixtureTestCase):
         self.assertEqual(out.exit_code, 2)
         self.assertEqual(out.state, "FAIL")
         self.assertEqual(out.findings_count, 1)
-        self.assertEqual(p.artifact()["execution_status"], "FAILED")
+        self.assertEqual(p.artifact(out.artifact)["execution_status"], "FAILED")
 
     def test_scheduler_blocked_on_malformed_registry(self):
         p = self.make()
@@ -616,7 +616,7 @@ class TestEngineSchedulerIntegration(FixtureTestCase):
         self.assertEqual(out.exit_code, 4)
         self.assertEqual(out.state, "BLOCKED")
         self.assertEqual(out.reason, "CHECKER_BLOCKED")
-        self.assertEqual(p.artifact()["execution_status"], "BLOCKED")
+        self.assertEqual(p.artifact(out.artifact)["execution_status"], "BLOCKED")
 
 
 if __name__ == "__main__":

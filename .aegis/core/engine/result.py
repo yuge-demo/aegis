@@ -21,6 +21,11 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 
+DEBT_METRICS = ("debts_total", "resolved_count", "overdue_review_count", "reintroduced_status_count",
+           "reintroduction_detected_count", "expired_exception_count")
+TEST_SCOPE_GAP_STATES = ("UNKNOWN", "INCOMPLETE")
+
+
 class GateState:
     PASS = "PASS"
     REVIEW = "REVIEW"
@@ -135,11 +140,21 @@ class GovernanceResult:
     issues: Tuple[str, ...] = ()
     run_id: Optional[str] = None
 
+    @property
+    def exit_code(self) -> int:
+        if self.approval_required and not self.approval_satisfied:
+            return 4
+        return {
+            GateState.PASS: 0, GateState.REVIEW: 0, GateState.SKIPPED: 0,
+            GateState.FAIL: 2, GateState.BLOCKED: 3, GateState.UNKNOWN: 3,
+        }.get(self.overall, 3)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "project_id": self.project_id,
             "mode": self.mode,
             "overall": self.overall,
+            "exit_code": self.exit_code,
             "risk_tier": self.risk_tier,
             "approval_required": self.approval_required,
             "approval_satisfied": self.approval_satisfied,

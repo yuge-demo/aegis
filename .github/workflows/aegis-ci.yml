@@ -17,10 +17,58 @@ concurrency:
   group: aegis-ci-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  static-checks:
+    name: Static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check Python syntax and common errors
+        run: |
+          python -m pip install "ruff==0.17.4"
+          python -m ruff check --isolated --no-cache --target-version py310 \
+            --select E9,F63,F7,F82 .aegis/core .aegis/scripts .aegis/tests
+
+      - name: Lint GitHub Actions workflows
+        run: |
+          docker run --rm --network none --volume "$GITHUB_WORKSPACE:/repo:ro" \
+            --workdir /repo \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Scan tracked files with redaction
+        run: |
+          snapshot="$RUNNER_TEMP/aegis-scan"
+          mkdir -p "$snapshot"
+          git archive "$GITHUB_SHA" | tar -x -C "$snapshot"
+          docker run --rm --network none --volume "$snapshot:/scan:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            dir --no-banner --redact=100 /scan
+
   unit-tests:
     name: Unit tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +77,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -36,7 +86,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install test dependency
-        run: python -m pip install --upgrade pip "PyYAML==${{ matrix.pyyaml-version }}"
+        env:
+          PYYAML_VERSION: ${{ matrix.pyyaml-version }}
+        run: python -m pip install "PyYAML==$PYYAML_VERSION"
 
       - name: Compile AEGIS Python modules
         working-directory: .aegis
@@ -44,4 +96,84 @@ jobs:
 
       - name: Run canonical test suite
         working-directory: .aegis
-        run: python -m unittest discover -s tests -t . -v
+        run: |
+          report="$RUNNER_TEMP/aegis-unittest.log"
+          python -m unittest discover -s tests -t . -v 2>&1 | tee "$report"
+          tests=$(sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p' "$report" | tail -n 1)
+          skipped=$(sed -nE 's/^OK \(skipped=([0-9]+)\)$/\1/p' "$report" | tail -n 1)
+          if [ "${tests:-0}" -le "${skipped:-0}" ]; then
+            echo "::error::No tests executed"
+            exit 1
+          fi
+
+      - name: Upload unittest log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: unittest-python-${{ matrix.python-version }}-pyyaml-${{ matrix.pyyaml-version }}
+          path: ${{ runner.temp }}/aegis-unittest.log
+
+      - name: Audit runtime dependency
+        if: ${{ !cancelled() && matrix.python-version == '3.11' }}
+        env:
+          PYYAML_VERSION: ${{ matrix.pyyaml-version }}
+        run: |
+          python -m pip install "pip-audit==2.10.0"
+          requirements="$RUNNER_TEMP/aegis-runtime-requirements.txt"
+          printf 'PyYAML==%s\n' "$PYYAML_VERSION" > "$requirements"
+          python -m pip_audit --strict --disable-pip --no-deps --requirement "$requirements"
+
+  ci-gate:
+    name: AEGIS CI gate
+    needs: [static-checks, secret-scan, unit-tests]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful checks
+        env:
+          STATIC_CHECKS: ${{ needs.static-checks.result }}
+          SECRET_SCAN: ${{ needs.secret-scan.result }}
+          TEST_MATRIX: ${{ needs.unit-tests.result }}
+        run: |
+          printf 'Static checks: %s\nSecret scan: %s\nTest matrix and dependency audit: %s\n' \
+            "$STATIC_CHECKS" "$SECRET_SCAN" "$TEST_MATRIX"
+          test "$STATIC_CHECKS" = success
+          test "$SECRET_SCAN" = success
+          test "$TEST_MATRIX" = success
+
+  source-package:
+    name: Build and verify source package
+    needs: ci-gate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build package and smoke-test installation
+        run: |
+          python -m pip install "PyYAML==6.0.4"
+          package_dir="$RUNNER_TEMP/aegis-package"
+          smoke_dir="$RUNNER_TEMP/aegis-smoke"
+          archive="aegis-${GITHUB_SHA}.tar.gz"
+          mkdir -p "$package_dir" "$smoke_dir"
+          git archive --format=tar.gz --prefix=aegis/ --output="$package_dir/$archive" "$GITHUB_SHA"
+          (cd "$package_dir" && sha256sum "$archive" > "$archive.sha256")
+          tar -xzf "$package_dir/$archive" -C "$smoke_dir"
+          installer="$smoke_dir/aegis/.aegis/scripts/aegis-install.py"
+          python "$installer" init --target "$smoke_dir/project" --project-id aegis-package-smoke
+          python "$installer" validate --config "$smoke_dir/project/.aegis/aegis-project.yaml" --check-environment
+
+      - name: Upload verified package
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-source-${{ github.sha }}
+          path: ${{ runner.temp }}/aegis-package/
+          if-no-files-found: error

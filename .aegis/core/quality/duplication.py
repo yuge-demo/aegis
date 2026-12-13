@@ -140,3 +140,90 @@ def find_duplicate_blocks(
                                g["locations"][0]["start_line"]))
     stats["total_groups"] = len(groups)
     return groups[:max_groups], stats
+
+
+# ---------------------------------------------------------------------------
+# Cross-class duplicate private helpers (EQ-17 Reuse Before Create signal).
+# Complements find_duplicate_blocks: text-level copy-paste (identical blocks)
+# is invisible here, and small reinvented helpers (same signature, different
+# body) are invisible to the block heuristic. The two signals are disjoint
+# by construction.
+# ---------------------------------------------------------------------------
+
+_PRIVATE_METHOD_RE = re.compile(
+    r"^[ \t]*private\s+(?:static\s+|final\s+|synchronized\s+)*"
+    r"[\w.<>\[\], ]+?\s+(\w+)\s*\(([^)]*)\)",
+    re.MULTILINE,
+)
+
+HELPER_HEURISTIC_LABEL = (
+    "cross-class private-helper signature (bounded heuristic; single-line "
+    "signatures, file-stem-as-class, comma-split arity)"
+)
+
+
+def find_duplicate_private_helpers(
+    files: List[Tuple[str, Path]],
+    min_arity: int = 1,
+    max_files: int = 2000,
+    max_file_bytes: int = 1_000_000,
+    max_groups: int = 200,
+) -> Tuple[List[dict], dict]:
+    """Detect private helpers with the same (name, arity) across classes.
+
+    Bounded, labeled heuristic:
+    - only `private` method signatures starting a line are matched (Java-like
+      languages; multi-line return types and Python-style underscore-private
+      are out of scope — documented bound);
+    - the owning class is the file stem (one-public-class-per-file convention);
+    - arity counts comma-separated parameter segments; commas inside generic
+      type arguments inflate the count identically on every side, so matching
+      stays consistent;
+    - zero-parameter methods are ignored (getter/setter noise);
+    - same-file repeats are NOT a finding (cross-class signal only).
+
+    Returns (groups, stats). Group: helper key, classes, class_count,
+    locations (file + line), heuristic label.
+    """
+    index: Dict[str, List[Tuple[str, int]]] = {}
+    stats = {"files_scanned": 0, "files_skipped": 0, "total_groups": 0}
+    for rel, path in sorted(files, key=lambda item: item[0])[:max_files]:
+        try:
+            if path.stat().st_size > max_file_bytes:
+                stats["files_skipped"] += 1
+                continue
+            text = path.read_text(encoding="utf-8")
+        except (OSError, ValueError, UnicodeDecodeError):
+            stats["files_skipped"] += 1
+            continue
+        stats["files_scanned"] += 1
+        for match in _PRIVATE_METHOD_RE.finditer(text):
+            params = match.group(2).strip()
+            if not params:
+                continue
+            arity = params.count(",") + 1
+            if arity < min_arity:
+                continue
+            helper = f"{match.group(1)}#{arity}"
+            line = text.count("\n", 0, match.start()) + 1
+            index.setdefault(helper, []).append((rel, line))
+
+    groups: List[dict] = []
+    for helper in sorted(index):
+        occurrences = index[helper]
+        rels = {rel for rel, _ in occurrences}
+        if len(rels) < 2:
+            continue  # cross-class signal only
+        classes = sorted({str(Path(rel).stem) for rel in rels})
+        groups.append({
+            "helper": helper,
+            "classes": classes,
+            "class_count": len(classes),
+            "locations": [
+                {"file": rel, "start_line": line, "end_line": line}
+                for rel, line in occurrences
+            ],
+            "heuristic": HELPER_HEURISTIC_LABEL,
+        })
+    stats["total_groups"] = len(groups)
+    return groups[:max_groups], stats

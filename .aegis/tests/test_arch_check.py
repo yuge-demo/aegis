@@ -350,6 +350,50 @@ class TestMavenDiscovery(FixtureCase):
         self.assertIn("UNDECLARED_MAVEN_MODULE", codes)
 
 
+class TestLibraryTargets(FixtureCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg = build_fixture_readonly(self.root)
+        self.modules = """  - module_id: left
+    module_path: "left"
+    kind: java
+    source_roots: ["src/main/java"]
+    package_prefix: com.example.left
+    allowed_dependencies: [right]
+  - module_id: right
+    module_path: "right"
+    kind: library
+    source_roots: ["src/main/java"]
+    package_prefixes: [com.example.right]
+    public_services: [IRightService]
+"""
+
+    def test_library_beats_broad_java_prefix_for_import_and_injection(self):
+        modules = self.modules.replace("package_prefix: com.example.left",
+                                       "package_prefix: com.example")
+        _config(self.root, "fixture-ro", modules)
+        report = arch.run_check(self.cfg)
+        self.assertEqual(report["execution_status"], "COMPLETED")
+        self.assertEqual(report["summary"]["files_scanned"], 1)
+        self.assertEqual(report["import_graph"], {"left": ["right"]})
+        self.assertEqual(report["injection_graph"], {"left": ["right"]})
+        self.assertEqual(len(_find(report, target_module="right", reason="PUBLIC_SERVICE")), 2)
+
+    def test_library_still_requires_allowed_direction(self):
+        _config(self.root, "fixture-ro", self.modules.replace("[right]", "[]"))
+        report = arch.run_check(self.cfg)
+        self.assertEqual(len(_find(report, target_module="right",
+                                   classification="NEW_VIOLATION",
+                                   reason="DISALLOWED_DIRECTION")), 2)
+
+    def test_library_cannot_satisfy_source_mapping(self):
+        modules = self.modules.replace("com.example.left", "com.example.other")
+        _config(self.root, "fixture-ro", modules.replace("com.example.right", "com.example"))
+        report = arch.run_check(self.cfg)
+        self.assertEqual(report["execution_status"], "UNKNOWN")
+        self.assertEqual(report["reasons"][0]["code"], "PACKAGE_MAPPING_EMPTY")
+
+
 # ---- fixture B: adjudication accuracy ----
 
 class TestFixtureBAdjudication(FixtureCase):

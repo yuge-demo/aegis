@@ -36,46 +36,51 @@ rejection, utf-8-sig BOM tolerance).
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
-import tempfile
-import time
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import loader as loader_mod
+from ..storage import atomic_write_text as _atomic_write_text
 from ..models import _freeze_container_fields, thaw
 from ..finding.identity import canonical_json
 from ..finding.model import (
     CanonicalFinding, IDENTITY_VERSION, QUALITY_EXACT, QUALITY_DERIVED,
-    QUALITY_AMBIGUOUS, QUALITY_UNKNOWN, CHECKER_IDS,
+    QUALITY_UNKNOWN,
 )
 from . import schema as bschema
 from .model import (
     BASELINE_FORMAT, BASELINE_SCHEMA_VERSION, AEGIS_VERSION,
     BaselineMetadata, ScanProvenance, SnapshotFinding, FindingHistoryEntry,
-    BaselineHistory, BaselineSnapshot, BaselineIssue, BaselineLoadResult,
-    LOAD_OK, LOAD_MISSING, LOAD_LEGACY, _plain,
+    BaselineHistory, BaselineSnapshot, BaselineIssue, LOAD_OK, LOAD_MISSING, _plain,
 )
 from .io import (
-    compute_content_digest, finalize_snapshot, snapshot_to_yaml, load_baseline,
+    compute_content_digest, load_baseline,
 )
 from .provenance import seal_new_baseline
 from ..engine.approval import (
     ApprovalRecord, ApprovalRequirement, validate_approval,
-    AI_PRINCIPAL, HUMAN_PRINCIPAL,
+    AI_PRINCIPAL,
 )
 from ..engine.approval_trust import (
     TrustRoot, ApprovalLedger, ApprovalPolicy, LedgerError,
 )
-from ..engine.runtime_paths import runtime_dir, BACKUPS_ROOT, RUNS_ROOT
+from ..engine.runtime_paths import valid_component
+from .publication import (
+    ApplyResult, publication_lock, publication_target, publish_baseline, version_dir,
+)
+
+_LOG = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
 # Proposal format identity + lifecycle states (additive; TRANSITION_* untouched).
 # --------------------------------------------------------------------------- #
 PROPOSAL_FORMAT = "aegis-baseline-proposal"
-PROPOSAL_SCHEMA_VERSION = 1
+PROPOSAL_SCHEMA_VERSION = 2
 
 STATE_PROPOSED = "PROPOSED"
 STATE_REVIEWED = "REVIEWED"
@@ -214,6 +219,8 @@ class BaselineProposal:
     applied_baseline_digest: Optional[str] = None
     updated_at: Optional[str] = None
     proposal_digest: Optional[str] = None
+    parent_revision: int = 0
+    parent_digest: Optional[str] = None
 
     def __post_init__(self) -> None:
         _freeze_container_fields(self)
@@ -223,6 +230,8 @@ class BaselineProposal:
         return {
             "project_id": self.project_id,
             "baseline_id": self.baseline_id,
+            "parent_revision": self.parent_revision,
+            "parent_digest": self.parent_digest,
             "source_run_id": self.source_run_id,
             "scan_id": self.scan_id,
             "scan_timestamp": self.scan_timestamp,
@@ -258,26 +267,6 @@ class ProposalLoadResult:
         return {"status": self.status, "ok": self.ok,
                 "proposal": self.proposal.to_dict() if self.proposal else None,
                 "issues": [i.to_dict() for i in self.issues]}
-
-
-@dataclass(frozen=True)
-class ApplyResult:
-    ok: bool
-    issues: tuple = ()
-    baseline_revision: Optional[int] = None
-    baseline_digest: Optional[str] = None
-    parent_digest: Optional[str] = None
-    backup_path: Optional[str] = None
-    evidence_path: Optional[str] = None
-    baseline_path: Optional[str] = None
-
-    def to_dict(self) -> dict:
-        return {"ok": self.ok, "issues": list(self.issues),
-                "baseline_revision": self.baseline_revision,
-                "baseline_digest": self.baseline_digest,
-                "parent_digest": self.parent_digest,
-                "backup_path": self.backup_path, "evidence_path": self.evidence_path,
-                "baseline_path": self.baseline_path}
 
 
 # --------------------------------------------------------------------------- #
@@ -413,10 +402,19 @@ def build_proposal(*, project_id: str, baseline_id: str, source_run_id: str,
         source_commit=source_commit, working_tree_fingerprint=working_tree_fingerprint,
         findings=findings, statistics=stats, created_at=_now_iso(),
         state=STATE_PROPOSED,
+        parent_revision=existing.metadata.baseline_revision if existing else 0,
+        parent_digest=existing.content_digest if existing else None,
     )
     notes = review_categorize(proposal, existing)
     proposal = dataclasses.replace(proposal, review_notes=notes)
     return finalize_proposal(proposal)
+
+
+def _valid_parent(proposal: BaselineProposal) -> bool:
+    revision, digest = proposal.parent_revision, proposal.parent_digest
+    return type(revision) is int and (
+        (revision == 0 and digest is None)
+        or (revision > 0 and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest) is not None))
 
 
 def compute_proposal_digest(proposal: BaselineProposal) -> str:
@@ -470,6 +468,7 @@ def proposal_from_dict(raw: dict) -> BaselineProposal:
     adjustments = tuple(_adjustment_from_dict(a) for a in (raw.get("review_adjustments") or []))
     return BaselineProposal(
         project_id=raw.get("project_id", ""), baseline_id=raw.get("baseline_id", ""),
+        parent_revision=raw.get("parent_revision"), parent_digest=raw.get("parent_digest"),
         source_run_id=raw.get("source_run_id", ""), scan_id=raw.get("scan_id"),
         scan_timestamp=raw.get("scan_timestamp"), scan_scope=raw.get("scan_scope"),
         profiles=tuple(raw.get("profiles") or ()),
@@ -526,9 +525,16 @@ def load_proposal(path: Any, *, expected_project_id: Optional[str] = None,
     if raw.get("format") != PROPOSAL_FORMAT:
         return ProposalLoadResult(PROPOSAL_LOAD_INVALID_STRUCTURE, None,
                                   (_issue("PROPOSAL_FORMAT_INVALID", "format", "not a baseline proposal"),))
+    if (raw.get("schema_version") != PROPOSAL_SCHEMA_VERSION
+            or "parent_revision" not in raw or "parent_digest" not in raw):
+        return ProposalLoadResult(PROPOSAL_LOAD_INVALID_STRUCTURE, None, (_issue(
+            "PROPOSAL_REGENERATION_REQUIRED", "schema_version",
+            "regenerate and obtain approval for a proposal bound to the current parent"),))
     try:
         proposal = proposal_from_dict(raw)
-    except (TypeError, ValueError, KeyError) as exc:
+        if not _valid_parent(proposal):
+            raise ValueError("invalid baseline proposal parent")
+    except (AttributeError, TypeError, ValueError, KeyError) as exc:
         return ProposalLoadResult(PROPOSAL_LOAD_INVALID_STRUCTURE, None,
                                   (_issue("PROPOSAL_STRUCTURE_INVALID", "$", str(exc)),))
     if expected_project_id and proposal.project_id != expected_project_id:
@@ -542,26 +548,6 @@ def load_proposal(path: Any, *, expected_project_id: Optional[str] = None,
                                   (_issue("PROPOSAL_DIGEST_MISMATCH", "proposal_digest",
                                           "proposal content digest does not match its seal"),))
     return ProposalLoadResult(PROPOSAL_LOAD_OK, proposal, ())
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomic write: temp file in the same dir + fsync + os.replace. A failure
-    leaves any existing file at ``path`` untouched (card D: no corruption)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-prop-", suffix=".yaml")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, str(path))
-    except BaseException:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 def save_proposal(proposal: BaselineProposal, path: Any) -> BaselineProposal:
@@ -649,6 +635,8 @@ def approve_proposal(proposal: BaselineProposal, *, approval: ApprovalRecord,
     An AI acting principal is rejected outright — APPROVE is a human act."""
     if proposal.state not in (STATE_PROPOSED, STATE_REVIEWED):
         return proposal, (f"BASELINE_PROPOSAL_STATE_INVALID:{proposal.state}",)
+    if not _valid_parent(proposal) or proposal.proposal_digest != compute_proposal_digest(proposal):
+        return proposal, ("PROPOSAL_DIGEST_MISMATCH",)
     if acting_principal == AI_PRINCIPAL:
         return proposal, ("BASELINE_AI_APPROVE_FORBIDDEN",)
     if approval is None:
@@ -702,78 +690,31 @@ def _history_entry_from_snapshot(sf: SnapshotFinding, *, resolved_at: str,
     )
 
 
-def _version_dir(project_root: Any, project_id: str, baseline_id: str) -> Path:
-    return runtime_dir(project_root, f"{BACKUPS_ROOT}/baseline/{project_id}/{baseline_id}")
-
-
 def list_baseline_versions(project_root: Any, project_id: str, baseline_id: str) -> List[Path]:
-    d = _version_dir(project_root, project_id, baseline_id)
+    d = version_dir(Path(project_root), project_id, baseline_id)
     if not d.is_dir():
         return []
     return sorted(d.glob("rev-*.yaml"))
 
 
-def apply_proposal(proposal: BaselineProposal, *, baseline_path: Any,
-                   project_root: Any, acting_principal: str = AI_PRINCIPAL,
-                   trust_root: Optional[TrustRoot] = None,
-                   ledger: Optional[ApprovalLedger] = None,
-                   policy: Optional[ApprovalPolicy] = None,
-                   project_name: str = "",
-                   now: Optional[float] = None) -> ApplyResult:
-    """Write the formal baseline from a validly-approved proposal. Atomic; prior
-    versions preserved; approval + source-artifact evidence recorded; duplicate
-    apply prevented; any failure leaves the existing baseline intact."""
-    bp = Path(os.path.abspath(str(baseline_path)))
-    root = Path(os.path.abspath(str(project_root)))
-    if proposal.applied_baseline_digest:
-        return ApplyResult(False, ("BASELINE_ALREADY_APPLIED",))
-    if proposal.state != STATE_APPROVED:
-        return ApplyResult(False, (f"BASELINE_NOT_APPROVED:{proposal.state}",))
-    if not proposal.approval:
-        return ApplyResult(False, ("BASELINE_APPROVAL_EVIDENCE_MISSING",))
-    record = ApprovalRecord.from_dict(proposal.approval)
-    req = baseline_requirement(proposal)
-    res = validate_approval(record, req, acting_principal, now=now,
-                            trust_root=trust_root, ledger=ledger,
-                            expected_change_digest=proposal.proposal_digest or "",
-                            policy=policy)
-    if not res["satisfied"]:
-        return ApplyResult(False, tuple(res["issues"]))
-    if ledger is not None and ledger.available and ledger.is_consumed(record.approval_id, record.nonce):
-        return ApplyResult(False, ("BASELINE_ALREADY_APPLIED", "APPROVAL_ALREADY_CONSUMED"))
-
-    # Existing baseline: only MISSING (new) or OK (update) may be applied over.
-    # Legacy / corrupt baselines are never auto-overwritten (AD-7 / card D).
-    existing = load_baseline(bp, expected_project_id=proposal.project_id, project_root=str(root))
-    if existing.status not in (LOAD_MISSING, LOAD_OK):
-        return ApplyResult(False, (f"BASELINE_EXISTING_{existing.status}",))
-
-    now_iso = _now_iso()
-    old = existing.snapshot
-    if old is not None:
-        revision = old.metadata.baseline_revision + 1
-        parent_digest = old.content_digest
-        old_by_id = {f.finding_id: f for f in old.findings if f.finding_id}
-        new_ids = {f.finding_id for f in proposal.findings if f.finding_id}
-        history_entries = list(old.finding_history)
+def _proposed_snapshot(proposal: BaselineProposal, old: Optional[BaselineSnapshot],
+                       record: ApprovalRecord, project_name: str, now_iso: str) -> tuple:
+    revision = proposal.parent_revision + 1
+    parent_digest = proposal.parent_digest
+    old_by_id = {f.finding_id: f for f in old.findings if f.finding_id} if old else {}
+    history_entries = list(old.finding_history) if old else []
+    new_ids = {f.finding_id for f in proposal.findings if f.finding_id}
+    if old:
         for sf in old.findings:
             if sf.finding_id and sf.finding_id not in new_ids:
                 history_entries.append(_history_entry_from_snapshot(
                     sf, resolved_at=now_iso, resolved_revision=revision))
-        snap_findings = []
-        for pf in proposal.findings:
-            prior = old_by_id.get(pf.finding_id) if pf.finding_id else None
-            first_seen = prior.first_seen if prior else proposal.scan_timestamp
-            snap_findings.append(_snapshot_finding_from_proposal(
-                pf, first_seen=first_seen or proposal.scan_timestamp,
-                last_seen=proposal.scan_timestamp))
-    else:
-        revision = 1
-        parent_digest = None
-        history_entries = []
-        snap_findings = [_snapshot_finding_from_proposal(
-            pf, first_seen=proposal.scan_timestamp, last_seen=proposal.scan_timestamp)
-            for pf in proposal.findings]
+    snap_findings = []
+    for pf in proposal.findings:
+        prior = old_by_id.get(pf.finding_id)
+        first_seen = prior.first_seen if prior else proposal.scan_timestamp
+        snap_findings.append(_snapshot_finding_from_proposal(
+            pf, first_seen=first_seen or proposal.scan_timestamp, last_seen=proposal.scan_timestamp))
 
     metadata = BaselineMetadata(
         format=BASELINE_FORMAT, schema_version=BASELINE_SCHEMA_VERSION,
@@ -800,64 +741,78 @@ def apply_proposal(proposal: BaselineProposal, *, baseline_path: Any,
         metadata=metadata, scan_provenance=provenance,
         findings=tuple(snap_findings), finding_history=tuple(history_entries),
         history=history)
-    sealed, seal_issues = seal_new_baseline(
+    return seal_new_baseline(
         snapshot, config_digest=proposal.config_digest,
         ruleset_digest=proposal.ruleset_digest,
         artifact_digests=dict(proposal.artifact_digests or {}))
-    if seal_issues or sealed is None:
-        return ApplyResult(False, tuple(seal_issues) or ("BASELINE_SEAL_FAILED",))
 
-    # Single-use consumption BEFORE the write: a failed/interrupted write burns the
-    # credential (fail-closed) but never corrupts the existing baseline.
-    if ledger is not None and ledger.available:
-        try:
-            ledger.consume(record.approval_id, record.nonce, BASELINE_APPROVAL_ACTION,
-                           proposal.proposal_digest or "", record.approver,
-                           now if now is not None else time.time())
-        except LedgerError as exc:
-            return ApplyResult(False, (f"APPROVAL_LEDGER_WRITE_FAILED:{exc.code}",))
 
-    # Preserve the prior version (rollback chain) BEFORE the atomic replace.
-    backup_path = None
-    if bp.is_file():
-        vdir = _version_dir(root, proposal.project_id, proposal.baseline_id)
-        vdir.mkdir(parents=True, exist_ok=True)
-        old_rev = old.metadata.baseline_revision if old else 0
-        backup_path = vdir / f"rev-{old_rev}.yaml"
-        if not backup_path.exists():
-            _atomic_write_text(backup_path, bp.read_text(encoding="utf-8-sig"))
-
+def apply_proposal(proposal: BaselineProposal, *, baseline_path: Any,
+                   project_root: Any, acting_principal: str = AI_PRINCIPAL,
+                   trust_root: Optional[TrustRoot] = None,
+                   ledger: Optional[ApprovalLedger] = None,
+                   policy: Optional[ApprovalPolicy] = None,
+                   project_name: str = "", now: Optional[float] = None,
+                   recover: bool = False) -> ApplyResult:
+    """Apply against exactly the signed parent, or finish that same recorded operation."""
+    bp = Path(os.path.abspath(str(baseline_path)))
+    root = Path(os.path.abspath(str(project_root)))
+    if proposal.applied_baseline_digest:
+        return ApplyResult(False, ("BASELINE_ALREADY_APPLIED",))
+    if proposal.state != STATE_APPROVED:
+        return ApplyResult(False, (f"BASELINE_NOT_APPROVED:{proposal.state}",))
+    if not proposal.approval:
+        return ApplyResult(False, ("BASELINE_APPROVAL_EVIDENCE_MISSING",))
+    if not valid_component(proposal.baseline_id) or not valid_component(proposal.project_id):
+        return ApplyResult(False, ("BASELINE_ID_INVALID",))
+    if not _valid_parent(proposal) or proposal.proposal_digest != compute_proposal_digest(proposal):
+        return ApplyResult(False, ("PROPOSAL_DIGEST_MISMATCH",))
+    if ledger is None or not ledger.available:
+        return ApplyResult(False, ("APPROVAL_LEDGER_UNAVAILABLE",))
     try:
-        _atomic_write_text(bp, snapshot_to_yaml(sealed))
-    except OSError as exc:
-        return ApplyResult(False, (f"BASELINE_WRITE_FAILED:{exc}",),
-                           baseline_path=str(bp))
+        record = ApprovalRecord.from_dict(proposal.approval)
+        with publication_lock(root, bp):
+            verdict = validate_approval(
+                record, baseline_requirement(proposal), acting_principal, now=now,
+                trust_root=trust_root, ledger=ledger, expected_change_digest=proposal.proposal_digest,
+                policy=policy)
+            intent = None
+            if recover and verdict["issues"] == ["APPROVAL_ALREADY_CONSUMED"]:
+                # A spent token alone is never sufficient. The protected transaction
+                # must bind this exact target, signed credential and sealed output.
+                intent = ledger.publication_intent(publication_target(bp), record.approval_id,
+                                                   compute_content_digest(record.to_dict()))
+            if recover and not intent:
+                return ApplyResult(False, (*verdict["issues"], "BASELINE_RECOVERY_UNAVAILABLE"))
+            if not recover and not verdict["satisfied"]:
+                return ApplyResult(False, tuple(verdict["issues"]))
 
-    # Record approval + source-artifact evidence (runtime state, preserved).
-    evidence_path = None
-    try:
-        edir = runtime_dir(root, f"{RUNS_ROOT}/baseline-apply")
-        edir.mkdir(parents=True, exist_ok=True)
-        evidence_path = edir / f"{proposal.baseline_id}-rev{revision}.yaml"
-        ev = {
-            "baseline_id": proposal.baseline_id, "baseline_revision": revision,
-            "project_id": proposal.project_id, "proposal_digest": proposal.proposal_digest,
-            "baseline_digest": sealed.content_digest, "parent_digest": parent_digest,
-            "applied_at": now_iso, "approval": record.to_dict(),
-            "source_artifact_digests": dict(proposal.artifact_digests or {}),
-            "source_run_id": proposal.source_run_id, "scan_id": proposal.scan_id,
-        }
-        _atomic_write_text(evidence_path, loader_mod.yaml.safe_dump(
-            ev, sort_keys=False, allow_unicode=True))
-    except OSError:
-        evidence_path = None  # evidence write is best-effort; baseline is already sealed
+            existing = load_baseline(bp, expected_project_id=proposal.project_id, project_root=str(root))
+            if existing.status not in (LOAD_MISSING, LOAD_OK):
+                return ApplyResult(False, (f"BASELINE_EXISTING_{existing.status}",))
+            old = existing.snapshot
+            if intent and old and old.content_digest == intent.baseline_digest:
+                # Death after replacement or before marking the proposal. No new write.
+                snapshot = old
+            else:
+                parent = (old.metadata.baseline_revision, old.content_digest) if old else (0, None)
+                if (parent != (proposal.parent_revision, proposal.parent_digest)
+                        or (old and old.metadata.baseline_id != proposal.baseline_id)):
+                    return ApplyResult(False, ("BASELINE_PARENT_CONFLICT",))
+                snapshot, issues = _proposed_snapshot(
+                    proposal, old, record, project_name, intent.created_at if intent else _now_iso())
+                if issues or snapshot is None:
+                    return ApplyResult(False, tuple(issues) or ("BASELINE_SEAL_FAILED",))
 
-    return ApplyResult(
-        True, (), baseline_revision=revision, baseline_digest=sealed.content_digest,
-        parent_digest=parent_digest,
-        backup_path=str(backup_path) if backup_path else None,
-        evidence_path=str(evidence_path) if evidence_path else None,
-        baseline_path=str(bp))
+            return publish_baseline(root, bp, snapshot, current=old, record=record,
+                                    source_run_id=proposal.source_run_id, ledger=ledger,
+                                    action=BASELINE_APPROVAL_ACTION, now=now, recovery=intent)
+    except LedgerError as exc:
+        _LOG.error("Baseline approval ledger refused publication (%s)", exc.code)
+        return ApplyResult(False, (f"APPROVAL_LEDGER_WRITE_FAILED:{exc.code}",))
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as exc:
+        _LOG.error("Baseline publication stopped (%s)", type(exc).__name__)
+        return ApplyResult(False, (f"BASELINE_PUBLICATION_FAILED:{type(exc).__name__}",))
 
 
 def mark_applied(proposal: BaselineProposal, result: ApplyResult) -> BaselineProposal:
@@ -874,7 +829,8 @@ def mark_applied(proposal: BaselineProposal, result: ApplyResult) -> BaselinePro
 # Rollback — restore a preserved prior version as a NEW revision (anchor 2).
 # --------------------------------------------------------------------------- #
 def proposal_from_snapshot(snapshot: BaselineSnapshot, *, baseline_id: str,
-                           source_run_id: str) -> BaselineProposal:
+                           source_run_id: str,
+                           existing: Optional[BaselineSnapshot] = None) -> BaselineProposal:
     """Re-propose an existing formal snapshot (used for rollback). Identity and
     semantic evidence are preserved verbatim from the approved historical record."""
     findings = tuple(ProposalFinding(
@@ -902,7 +858,7 @@ def proposal_from_snapshot(snapshot: BaselineSnapshot, *, baseline_id: str,
         ruleset_digest=snapshot.metadata.ruleset_digest,
         source_commit=prov.source_commit,
         working_tree_fingerprint=prov.working_tree_fingerprint,
-        findings=findings)
+        findings=findings, existing=existing)
 
 
 def rollback_baseline(project_root: Any, baseline_path: Any, *, project_id: str,
@@ -913,15 +869,26 @@ def rollback_baseline(project_root: Any, baseline_path: Any, *, project_id: str,
                       project_name: str = "", now: Optional[float] = None) -> ApplyResult:
     """Restore a preserved prior version as a new revision, approval-gated. The
     current version is itself preserved before the restore (no history deleted)."""
-    vdir = _version_dir(project_root, project_id, baseline_id)
+    if not valid_component(project_id) or not valid_component(baseline_id):
+        return ApplyResult(False, ("BASELINE_ID_INVALID",))
+    if type(target_revision) is not int or target_revision < 1:
+        return ApplyResult(False, ("BASELINE_VERSION_INVALID",))
+    vdir = version_dir(Path(project_root), project_id, baseline_id)
     target = vdir / f"rev-{target_revision}.yaml"
     if not target.is_file():
         return ApplyResult(False, (f"BASELINE_VERSION_NOT_FOUND:{target_revision}",))
     loaded = load_baseline(target, expected_project_id=project_id, project_root=str(project_root))
     if not loaded.ok or loaded.snapshot is None:
         return ApplyResult(False, (f"BASELINE_VERSION_{loaded.status}",))
+    current = load_baseline(baseline_path, expected_project_id=project_id, project_root=str(project_root))
+    if not current.ok:
+        return ApplyResult(False, (f"BASELINE_EXISTING_{current.status}",))
+    if (loaded.snapshot.metadata.baseline_revision != target_revision
+            or loaded.snapshot.metadata.baseline_id != baseline_id
+            or target_revision >= current.snapshot.metadata.baseline_revision):
+        return ApplyResult(False, ("BASELINE_VERSION_MISMATCH",))
     proposal = proposal_from_snapshot(loaded.snapshot, baseline_id=baseline_id,
-                                      source_run_id=f"rollback-{target_revision}")
+                                      source_run_id=f"rollback-{target_revision}", existing=current.snapshot)
     approved, issues = approve_proposal(
         proposal, approval=approval, acting_principal=acting_principal,
         trust_root=trust_root, ledger=ledger, policy=policy, now=now)

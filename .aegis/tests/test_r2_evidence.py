@@ -183,6 +183,7 @@ class TestSchedulerEvidence(unittest.TestCase):
             "import json,os,sys\n"
             f"sys.path.insert(0, {str(AEGIS)!r})\n"
             "from core.engine.artifact import stamp_artifact\n"
+            "os.chdir(os.environ['AEGIS_RUNTIME_ROOT'])\n"
             "os.makedirs('.aegis/assessments/fake',exist_ok=True)\n"
             f"d = {payload_expr}\n"
             "d = stamp_artifact(d, run_id=d.get('run_id') or os.environ.get('AEGIS_RUN_ID',''),\n"
@@ -204,7 +205,7 @@ class TestSchedulerEvidence(unittest.TestCase):
         self._checker("import sys\nsys.exit(0)\n")
         out = self._run()
         self.assertEqual(out.state, GateState.BLOCKED)
-        self.assertIn("ARTIFACT_MISSING", out.reason)  # quarantined, not reused
+        self.assertIn("ARTIFACT_MISSING", out.reason)  # outside this run, not reused
 
     def test_checker_fail_with_old_artifact_never_pass(self):
         p = self.project / REL

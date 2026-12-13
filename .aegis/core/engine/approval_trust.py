@@ -35,6 +35,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -243,6 +244,16 @@ class LedgerError(Exception):
         self.code = code
 
 
+@dataclass(frozen=True)
+class PublicationIntent:
+    """The one recoverable publication for a target. No signature or source data."""
+    target: str
+    credential_digest: str
+    baseline_digest: str
+    created_at: str
+    completed: bool = False
+
+
 class ApprovalLedger:
     """Protected SQLite consumption / revocation ledger (F2 atomic cross-process).
 
@@ -280,7 +291,11 @@ class ApprovalLedger:
                 "CREATE TABLE IF NOT EXISTS revoked(approval_id TEXT PRIMARY KEY);"
                 "CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 "approval_id TEXT, nonce TEXT, action TEXT, change_digest TEXT,"
-                "approver TEXT, consumed_at REAL, event TEXT);")
+                "approver TEXT, consumed_at REAL, event TEXT);"
+                "CREATE TABLE IF NOT EXISTS baseline_publications("
+                "target TEXT PRIMARY KEY, approval_id TEXT UNIQUE NOT NULL,"
+                "credential_digest TEXT NOT NULL, baseline_digest TEXT NOT NULL,"
+                "created_at TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0);")
             # Probe writeability: a read-only / locked store must fail closed.
             self._db.execute("BEGIN IMMEDIATE")
             self._db.execute("ROLLBACK")
@@ -301,16 +316,20 @@ class ApprovalLedger:
         if self._db is not None:
             try:
                 self._db.close()
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning("Ledger close failed (%s), discarding connection",
+                                                    type(exc).__name__)
             self._db = None
 
     def _rollback(self) -> None:
         if self._db is not None:
             try:
                 self._db.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).error("Ledger rollback failed (%s), closing connection",
+                                                  type(exc).__name__)
+                self.available = False
+                self._close()
 
     def is_revoked(self, approval_id: str) -> bool:
         if not approval_id:
@@ -357,7 +376,8 @@ class ApprovalLedger:
             raise LedgerError(f"cannot write ledger: {exc}", LEDGER_WRITE_FAILED) from exc
 
     def consume(self, approval_id: str, nonce: str, action: str,
-                change_digest: str, approver: str, now: float) -> None:
+                change_digest: str, approver: str, now: float, *,
+                publication: Optional[PublicationIntent] = None) -> None:
         """Atomically check-and-consume; exactly one concurrent caller succeeds.
 
         Raises LedgerError on replay (duplicate approval_id / nonce), revocation,
@@ -367,7 +387,7 @@ class ApprovalLedger:
             raise LedgerError("protected approval ledger unavailable", LEDGER_UNAVAILABLE)
         try:
             self._db.execute("BEGIN IMMEDIATE")
-            if self.is_revoked(approval_id):
+            if self._db.execute("SELECT 1 FROM revoked WHERE approval_id=?", (approval_id,)).fetchone():
                 self._rollback()
                 raise LedgerError("approval revoked", LEDGER_REVOKED)
             if approval_id and self._db.execute(
@@ -388,15 +408,62 @@ class ApprovalLedger:
                 "INSERT INTO audit(approval_id,nonce,action,change_digest,approver,"
                 "consumed_at,event) VALUES(?,?,?,?,?,?,?)",
                 (approval_id, nonce, action, change_digest, approver, now, "consume"))
+            if publication is not None:
+                # Only the latest authorized operation for this physical target can
+                # resume. The original consumed, nonce and audit rows are permanent.
+                self._db.execute(
+                    "INSERT INTO baseline_publications(target, approval_id, credential_digest,"
+                    "baseline_digest, created_at) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(target) DO UPDATE SET approval_id=excluded.approval_id,"
+                    "credential_digest=excluded.credential_digest, baseline_digest=excluded.baseline_digest,"
+                    "created_at=excluded.created_at, completed=0",
+                    (publication.target, approval_id, publication.credential_digest,
+                     publication.baseline_digest, publication.created_at))
             self._db.execute("COMMIT")
         except sqlite3.IntegrityError as exc:
             self._rollback()
-            code = (LEDGER_NONCE_REUSED if "nonces" in str(exc)
-                    else LEDGER_ALREADY_CONSUMED)
-            raise LedgerError(f"approval already consumed: {exc}", code) from exc
+            if "nonces.nonce" in str(exc):
+                code = LEDGER_NONCE_REUSED
+            elif "consumed.approval_id" in str(exc):
+                code = LEDGER_ALREADY_CONSUMED
+            else:
+                code = LEDGER_WRITE_FAILED
+            raise LedgerError(f"ledger constraint failure: {exc}", code) from exc
         except sqlite3.DatabaseError as exc:
             self._rollback()
             raise LedgerError(f"cannot write ledger: {exc}", LEDGER_WRITE_FAILED) from exc
+
+    def publication_intent(self, target: str, approval_id: str,
+                           credential_digest: str) -> Optional[PublicationIntent]:
+        """Require the exact consumed credential, never just a matching nonce."""
+        if not self.available or self._db is None:
+            raise LedgerError("protected approval ledger unavailable", LEDGER_UNAVAILABLE)
+        try:
+            row = self._db.execute(
+                "SELECT p.baseline_digest, p.created_at, p.completed FROM baseline_publications p "
+                "JOIN consumed c ON p.approval_id=c.approval_id "
+                "WHERE p.target=? AND p.approval_id=? AND p.credential_digest=? "
+                "AND NOT EXISTS (SELECT 1 FROM revoked WHERE approval_id=p.approval_id)",
+                (target, approval_id, credential_digest)).fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise LedgerError("cannot verify publication", LEDGER_UNAVAILABLE) from exc
+        if row is None:
+            return None
+        return PublicationIntent(target, credential_digest, row[0], row[1], bool(row[2]))
+
+    def complete_publication(self, target: str, approval_id: str) -> None:
+        """Close the recovery window once the exact authorized snapshot is on disk."""
+        if not self.available or self._db is None:
+            raise LedgerError("protected approval ledger unavailable", LEDGER_UNAVAILABLE)
+        try:
+            with self._db:
+                updated = self._db.execute(
+                    "UPDATE baseline_publications SET completed=1 WHERE target=? AND approval_id=?",
+                    (target, approval_id))
+                if updated.rowcount != 1:
+                    raise LedgerError("publication was superseded")
+        except sqlite3.DatabaseError as exc:
+            raise LedgerError("cannot confirm publication", LEDGER_WRITE_FAILED) from exc
 
 
 def load_ledger(env: Optional[Mapping[str, str]] = None,

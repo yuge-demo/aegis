@@ -72,9 +72,14 @@ notes: >
 3. **Bounded labeled heuristics** for duplication (normalized line-window hashing) and
    complexity (branching-keyword density per function). Both explicitly labeled heuristic;
    no full static-analyzer reimplementation; no mechanical file-splitting recommendations.
-4. **Baseline ratchet**: first run establishes; regression keeps the old baseline and flags;
-   no-regression updates it. Settings fingerprint change -> advisory note + re-establish.
-   Re-baselining = deleting the baseline file (no extra CLI surface beyond the contract).
+4. **Quality trend snapshots**. In 2.0, the engine, workspace and dual-root scans
+   compare against the project snapshot without modifying it. Their reports use
+   `would_establish`, `would_update` or `would_reestablish` for a pending change.
+   A standalone `quality-check.py scan` with no injected roots or run ID still
+   establishes or updates the snapshot and re-establishes it after a settings
+   change. Run that maintenance operation serially after review. A regression
+   keeps the old snapshot and an unreadable snapshot still yields UNKNOWN.
+   This snapshot is independent of signed formal baselines.
 5. **Observe defaults**: every shipped severity defaults to `advisory`; projects opt into
    `blocking` explicitly (code-health-assessment workflow discipline).
 

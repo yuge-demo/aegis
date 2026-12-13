@@ -171,7 +171,7 @@ def init_protected_ledger(path: Any, project_root: Optional[Any] = None, *,
         raise TrustRunnerError(LEDGER_IN_PROJECT,
                                f"ledger path {p} is inside the project workspace")
     parent = p.parent
-    parent.mkdir(parents=True, exist_ok=True)
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_dir(parent, uid, LEDGER_PERMISSION, LEDGER_OWNER)
     if p.exists():
         st = p.stat()
@@ -212,7 +212,7 @@ def write_protected_bundle(bundle: Mapping[str, Any], path: Any,
         raise TrustRunnerError(BUNDLE_IN_PROJECT,
                                f"bundle path {p} is inside the project workspace")
     parent = p.parent
-    parent.mkdir(parents=True, exist_ok=True)
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_dir(parent, uid, BUNDLE_PERMISSION, BUNDLE_OWNER)
     if p.exists():
         st = p.stat()
@@ -298,10 +298,10 @@ def prepare_local_run(approvers: Mapping[str, Any], *, project_root: Any,
         wd = Path(tempfile.mkdtemp(prefix="aegis-trust-dev-"))
     else:
         wd = Path(workdir)
-        wd.mkdir(parents=True, exist_ok=True)
     if _inside(wd, root):
         raise TrustRunnerError(WORKDIR_IN_PROJECT,
                                f"workdir {wd} is inside the project workspace")
+    wd.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_dir(wd, uid, LEDGER_PERMISSION, LEDGER_OWNER)
     run_id = trusted_run_id or ("local-" + uuid.uuid4().hex)
     dev_secret = secret if secret else _secrets.token_hex(32)

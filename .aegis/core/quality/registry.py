@@ -45,6 +45,11 @@ DEFAULTS = {
         "min_block_tokens": 30,
         "severity": "advisory",
     },
+    "private_helper_dup": {
+        "enabled": True,
+        "min_arity": 1,
+        "severity": "advisory",
+    },
     "complexity": {
         "enabled": True,
         "max_branch_density": 0.30,

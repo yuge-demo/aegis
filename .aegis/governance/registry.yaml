@@ -35,6 +35,7 @@ layers:
       - assessments/technical-debt.md
       - governance/profiles/java-spring/profile.yaml
       - governance/profiles/vue-typescript/profile.yaml
+      - governance/profiles/python/profile.yaml
 
 rules:
   # ==================== EQ Series (16 rules) ====================
@@ -55,8 +56,8 @@ rules:
     lifecycle_stages: [discovery, design, implementation, in-progress-review]
     enforcement: [agent-semantic]
     definition_ref: standards/engineering-quality-standard.md#eq-02
-    evidence_requirement: "Primary responsibility stated; independent change reasons identified if split recommended"
-    exception_policy: "Multiple responsibilities allowed when they change for the same reason"
+    evidence_requirement: "State the primary responsibility. When an EQ-07 length threshold triggers review, record the behavior owner before implementation and verify placement against the final diff."
+    exception_policy: "Same-responsibility changes may stay with the current owner. Independent responsibilities added to a long file or function require an EQ-15 exception if separation is deferred."
 
   - rule_id: EQ-03
     name: Dependency Direction and Boundaries
@@ -213,6 +214,26 @@ rules:
       control, owner, revisit condition. Recording is SHOULD; format of
       recorded entries is MUST. Overdue items flagged by T2 CI.
     exception_policy: "Debt recording is voluntary; unrecorded debt is invisible debt (operational risk)"
+
+  - rule_id: EQ-17
+    name: Reuse Before Create (No Cross-Class Duplicate Helpers)
+    normative_level: MUST
+    severity: medium
+    lifecycle_stages: [design, implementation, in-progress-review]
+    enforcement: [agent-semantic, automated-check]
+    definition_ref: standards/code-design.md#reuse-before-create
+    evidence_requirement: |
+      New private helper methods or utility classes require a prior same-signature
+      search across modules (reuse / sink / create decision stated in delivery);
+      the quality checker's DUPLICATE_HELPER signal (same private-method name
+      and arity in more than one class) is reviewed in the delivery report.
+    exception_policy: |
+      Shipped default is advisory (observe posture): a project promotes the
+      signal to blocking via registries/quality.yaml only after observing its
+      baseline and false-positive rate. Similar-looking but independent domain
+      rules are NOT duplicates (see code-design DRY bounds); vendored or
+      framework-copied code is excluded by module source_roots. Rule state:
+      defined (observe period required before enforced, per rule_states).
 
   # ==================== ARCH Series (3 rules) ====================
   - rule_id: ARCH-001

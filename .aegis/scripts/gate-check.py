@@ -12,7 +12,10 @@ Gate: PASS / REVIEW / BLOCK / UNKNOWN / SKIPPED
 """
 
 import os, sys, json, time, subprocess
-from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core.engine.classification import classify_gate  # noqa: E402
 
 ROOT = os.getcwd()
 AEGIS_SCRIPTS = f"{ROOT}/.aegis/scripts"
@@ -100,78 +103,6 @@ def run_gitleaks_check():
 
 
 # ---- Gate Decision ----
-
-def classify_gate(check_name, check_result, mode):
-    """
-    Map checker results to gate classification.
-    
-    BLOCK triggers:
-      - Arch: NEW_VIOLATION with WRITE (ARCH-003 data ownership)
-      - Asset: Deletion of referenced SQL file in staged changes
-      - Build: Frontend build failure
-      - Gitleaks: Secret detected
-    
-    REVIEW triggers:
-      - Arch: NEW_VIOLATION (READ only)
-      - Baseline: NEW_BROKEN_REFERENCE, EXISTING_EXPANDED
-      - Mapper: ARCH-003 WRITE to other module
-      - Health: New REVIEW-tier files
-      - UNKNOWN status from any checker (except SKIPPED)
-    """
-    status = check_result.get("status", "UNKNOWN")
-    output = check_result.get("output", "")
-
-    if status == "BLOCKED":
-        return "BLOCKED"
-    if status == "UNKNOWN":
-        return "UNKNOWN"
-    if status == "SKIPPED":
-        return "SKIPPED"
-    if status == "FAIL":
-        return "FAIL"
-
-    # For PASS results, examine output for substatus
-    if check_name == "arch":
-        if "NEW_VIOLATION" in output and "WRITE" in output:
-            return "BLOCK"
-        if "NEW_VIOLATION" in output:
-            return "REVIEW"
-
-    if check_name == "baseline":
-        if "NEW_BROKEN_REFERENCE" in output or "EXISTING_EXPANDED" in output:
-            return "REVIEW"
-
-    if check_name == "asset":
-        if "NEW missing" in output or "MISSING" in output:
-            return "REVIEW"
-
-    if check_name == "mapper":
-        # Mapper check finds cross-module table reads/writes.
-        # Historical violations are EXISTING — the baseline diff (above) detects TRULY new violations.
-        # Here we only flag as REVIEW for awareness; BLOCK is reserved for baseline-confirmed new violations.
-        if "ARCH_003_VIOLATION" in output or "CROSS_MODULE" in output:
-            return "REVIEW"
-
-    if check_name == "health":
-        try:
-            report = json.loads(check_result.get("output", "{}"))
-            exec_status = report.get("execution_status", "UNKNOWN")
-            if exec_status == "BLOCKED":
-                return "BLOCKED"
-            if exec_status == "COMPLETED_WITH_FINDINGS":
-                return "REVIEW"
-            if exec_status == "UNKNOWN":
-                return "UNKNOWN"
-            return "PASS"
-        except (json.JSONDecodeError, KeyError, TypeError):
-            return "BLOCKED"  # Cannot parse health report = blocked
-
-    if check_name == "gitleaks":
-        if status == "BLOCK":
-            return "BLOCK"
-
-    return "PASS"
-
 
 def compute_overall(results):
     """Aggregate all gate results into OVERALL."""
@@ -313,7 +244,7 @@ def test_fault_injection():
     results["S5_secret_leak"] = "PASS" if s5_gate == "BLOCK" else f"FAIL(got {s5_gate})"
 
     # S6: Complexity growth — health check finds new REVIEW-tier file
-    s6_check = {"status": "PASS", "output": "REVIEW-tier: AssetNewServiceImpl score=12.5"}
+    s6_check = {"status": "PASS", "output": json.dumps({"execution_status": "COMPLETED_WITH_FINDINGS"})}
     s6_gate = classify_gate("health", s6_check, "ci")
     results["S6_complexity_growth"] = "PASS" if s6_gate == "REVIEW" else f"FAIL(got {s6_gate})"
 
@@ -357,7 +288,8 @@ if __name__ == "__main__":
     elif cmd == "ci":
         run_ci()
     elif cmd == "test":
-        test_fault_injection()
+        results = test_fault_injection()
+        sys.exit(0 if all(value == "PASS" for value in results.values()) else 1)
     else:
         print("Usage: python3 gate-check.py [pre-commit|ci|test]")
         print("  pre-commit  — Fast checks (gitleaks + build + baseline diff)")

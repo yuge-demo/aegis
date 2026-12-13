@@ -2,7 +2,7 @@
 
 Every checker artifact carries this-run identity (run_id / project_id /
 checker_id), timing, an execution_status and a content digest, and is written
-atomically. The scheduler quarantines the previous artifact before each run and
+atomically. The scheduler reserves an empty directory for each run and
 verifies freshness + identity + integrity afterwards, so a stale, missing,
 corrupt, tampered or foreign artifact can never produce a trustworthy PASS.
 
@@ -21,15 +21,15 @@ from __future__ import annotations
 
 import json
 import os
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..finding.normalizer import _artifact_digest
+from ..storage import atomic_write_text
 from .artifact_paths import validate_relpath
-from .runtime_paths import quarantine_dir
+from .runtime_paths import RUNS_ROOT, quarantine_dir, run_directory
 
 
 def _runtime_base(project_root: Any) -> Path:
@@ -61,11 +61,11 @@ class ArtifactWriteError(OSError):
 
 
 class QuarantineError(OSError):
-    """A previous artifact could not be isolated (fail-closed → BLOCKED).
+    """A standalone caller could not isolate a previous artifact."""
 
-    Quarantine failure must never be swallowed: the scheduler treats it as
-    untrustworthy evidence and blocks, rather than proceeding to PASS.
-    """
+
+class _ArtifactPathEscape(ValueError):
+    """The resolved artifact is outside its designated root."""
 
 
 # R2-B: the only execution_status values a checker artifact may legally carry.
@@ -77,6 +77,25 @@ LEGAL_EXECUTION_STATUSES = frozenset({
 
 def new_run_id() -> str:
     return uuid.uuid4().hex
+
+
+def run_artifact_relpath(run_id: str, canonical: str) -> str:
+    """Runtime-relative reference for an engine outcome. Validate again at the I/O boundary."""
+    return f"{RUNS_ROOT}/{run_id}/{canonical}"
+
+
+def _artifact_target(project_root: Path, relpath: str, run_id: Optional[str]) -> Path:
+    """Resolve a standalone path or a run-qualified reference without a fallback."""
+    base = runtime_base(project_root)
+    if isinstance(relpath, str) and relpath.startswith(RUNS_ROOT + "/"):
+        owner, _, relpath = relpath[len(RUNS_ROOT) + 1:].partition("/")
+        if run_id is not None and owner != run_id:
+            raise ValueError("artifact belongs to another run directory")
+        base = run_directory(base, owner)
+    path = base / validate_relpath(relpath)
+    if not path.resolve().is_relative_to(base.resolve()):
+        raise _ArtifactPathEscape("artifact escapes runtime directory")
+    return path
 
 
 def _now_iso() -> str:
@@ -127,16 +146,11 @@ def write_artifact_atomic(project_root: Path, relpath: str,
                           report: Dict[str, Any]) -> Path:
     """Atomically write an artifact (tmp + replace). Raises ArtifactWriteError."""
     try:
-        relpath = validate_relpath(relpath)
-    except ValueError as exc:
+        target = _artifact_target(project_root, relpath, report.get("run_id") or "")
+    except (OSError, ValueError, RuntimeError) as exc:
         raise ArtifactWriteError(f"invalid artifact path: {exc}") from exc
-    target = _runtime_base(project_root) / relpath
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
-                       encoding="utf-8")
-        os.replace(tmp, target)
+        atomic_write_text(target, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     except OSError as exc:
         raise ArtifactWriteError(f"cannot write artifact {relpath}: {exc}") from exc
     return target
@@ -169,8 +183,8 @@ def quarantine_artifact(project_root: Path, relpath: Optional[str],
 
     Returns the quarantine path, or None when there was nothing to isolate.
     After this, any artifact at the fixed path must have been written this run.
-    A failure to isolate raises QuarantineError (R2-B) so the scheduler blocks
-    instead of silently continuing toward PASS with untrustworthy evidence.
+    A failure to isolate raises QuarantineError (R2-B). Scheduled scans
+    reserve a new directory and never move standalone reports.
     """
     if not relpath:
         return None
@@ -182,15 +196,25 @@ def quarantine_artifact(project_root: Path, relpath: Optional[str],
     src = base / relpath
     if not src.is_file():
         return None
-    dest_dir = quarantine_dir(base, run_id)
-    dest = dest_dir / Path(relpath).name
     try:
+        dest_dir = quarantine_dir(base, run_id)
+        dest = dest_dir / Path(relpath).name
         dest_dir.mkdir(parents=True, exist_ok=True)
         os.replace(src, dest)
-    except OSError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         raise QuarantineError(
             f"cannot quarantine artifact {relpath}: {exc}") from exc
     return dest
+
+
+def read_artifact(project_root: Path, relpath: str) -> Optional[dict]:
+    """Read a current or legacy report for display. This alone grants no trust."""
+    try:
+        path = _artifact_target(project_root, relpath, None)
+        report = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RuntimeError):
+        return None  # Parse-or-null contract. Verification turns absence into a failure.
+    return report if isinstance(report, dict) else None
 
 
 def verify_artifact(project_root: Path, relpath: Optional[str], *,
@@ -198,18 +222,17 @@ def verify_artifact(project_root: Path, relpath: Optional[str], *,
                     run_start_ts: float) -> Tuple[Optional[dict], List[str]]:
     """Verify an artifact is fresh, well-formed, identity-matched and intact.
 
-    Returns (report, issues). Identity/digest checks apply when the artifact
-    carries those fields; freshness (mtime >= run start) always applies because
-    the previous artifact was quarantined before the run. Any issue means the
-    evidence is untrustworthy and must not yield PASS.
+    Returns (report, issues). Identity, digest and freshness are mandatory.
+    Any issue means the evidence is untrustworthy and must not yield PASS.
     """
     if not relpath:
         return None, []
     try:
-        relpath = validate_relpath(relpath)
-    except ValueError:
+        p = _artifact_target(project_root, relpath, run_id)
+    except _ArtifactPathEscape:
+        return None, ["ARTIFACT_PATH_ESCAPE"]
+    except (OSError, ValueError, RuntimeError):
         return None, ["ARTIFACT_PATH_INVALID"]
-    p = _runtime_base(project_root) / relpath
     if not p.is_file():
         return None, ["ARTIFACT_MISSING"]
     issues: List[str] = []
@@ -219,11 +242,8 @@ def verify_artifact(project_root: Path, relpath: Optional[str], *,
     except OSError:
         issues.append("ARTIFACT_MISSING")
         return None, issues
-    try:
-        report = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None, issues + ["ARTIFACT_CORRUPT"]
-    if not isinstance(report, dict):
+    report = read_artifact(project_root, relpath)
+    if report is None:
         return None, issues + ["ARTIFACT_CORRUPT"]
     # R2-A: identity fields are MANDATORY. A missing run_id/project_id/checker_id
     # can never silently pass (no `val is not None` skip); each must be present
@@ -242,8 +262,10 @@ def verify_artifact(project_root: Path, relpath: Optional[str], *,
     exec_status = report.get("execution_status")
     if exec_status is None or exec_status == "":
         issues.append("ARTIFACT_FIELD_MISSING:execution_status")
-    elif exec_status not in LEGAL_EXECUTION_STATUSES:
+    elif not isinstance(exec_status, str) or exec_status not in LEGAL_EXECUTION_STATUSES:
         issues.append("ARTIFACT_STATUS_INVALID")
+    if "summary" in report and not isinstance(report["summary"], dict):
+        issues.append("ARTIFACT_SUMMARY_INVALID")
     # R2-A: the content digest is MANDATORY. Deleting artifact_digest must not
     # bypass the integrity check — a missing digest is itself a failure.
     digest = report.get("artifact_digest")

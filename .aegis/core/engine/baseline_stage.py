@@ -1,54 +1,31 @@
-"""Baseline COMPARE stage for the unified ``aegis run`` orchestrator (WP-02 §F).
-
-Card-mandated order: real scan -> Artifact verification -> Scan Manifest ->
-Baseline Compare -> Finding aggregation -> Gate. The scheduler already performs
-the real scan + per-artifact verification; this stage assembles a trusted Scan
-Manifest from those verified artifacts, loads the formal baseline, and runs the
-READ-ONLY Compare Engine (core.baseline.lifecycle.compare). It never writes the
-formal baseline (anchor 5) and never fabricates scan provenance.
-
-Fail-closed semantics (card F):
-  * untrusted / incomplete scan evidence  -> BLOCKED (a baseline may never PASS
-    on untrusted scan evidence);
-  * no baseline                           -> NOT_INITIALIZED + NOT_COMPARABLE
-    (historical issues are never presumed exempt);
-  * legacy / corrupt / mismatched baseline-> distinct governance state, never
-    auto-upgraded (AD-7);
-  * a brand-new project with a trusted scan and no baseline is NOT hard-blocked
-    by the absence alone (the explicit init flow owns first approval), but the
-    comparison is NOT_COMPARABLE so nothing is claimed RESOLVED.
-
-The stage is a NO-OP (DISABLED) when no core-four checker ran (empty registry or
-``only`` restricted to non-core domains), so domain-only / unit orchestrator runs
-are unaffected. All logic lives here; run.py only inserts the call.
-"""
+"""Read-only baseline comparison and proposal generation from verified core scans."""
 from __future__ import annotations
 
-import json
-import subprocess
+import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional
 
 from .. import loader as loader_mod
+from ..errors import ConfigValidationError
 from ..models import thaw
 from ..finding.model import CHECKER_IDS, CanonicalFinding
-from ..finding.normalizer import normalize_artifact, _artifact_digest
+from ..finding.normalizer import normalize_artifact
 from ..baseline import proposal as P
-from ..baseline.io import load_baseline, compute_content_digest
+from ..baseline.io import load_baseline
 from ..baseline.provenance import compute_config_digest, compute_ruleset_digest
-from ..baseline.freshness import (load_scan_bundle, validate_scan_bundle,
-                                  COMPLETE_SUCCESS_STATUSES)
 from ..baseline.lifecycle import compare
-from ..baseline.model import (
-    LOAD_OK, LOAD_MISSING, LOAD_LEGACY,
-    SCAN_COMPLETE, SCAN_INCOMPLETE, SCAN_NOT_COMPARABLE,
-)
-from .artifact_paths import ARTIFACT_RELPATHS
+from ..baseline.model import LOAD_OK, LOAD_MISSING, LOAD_LEGACY, SCAN_INCOMPLETE, SCAN_NOT_COMPARABLE
+from .artifact import read_artifact as _read_artifact  # noqa: F401 - legacy report readers
+from .execution import execute_checks
+from .registry import full_registry
 from .result import GateState
-from .runtime_paths import runtime_dir, RUNS_ROOT
+from .runtime_paths import formal_baseline_path, valid_component
+from .scan import collect_core_scan
+from .source_pipeline import SOURCE_CHECKER_IDS, is_pr_mode
 
-_MANIFEST_FORMAT = "aegis-scan-manifest"
+_LOG = logging.getLogger(__name__)
+_AEGIS_DIR = Path(__file__).resolve().parents[2]
 
 
 @dataclass(frozen=True)
@@ -76,190 +53,7 @@ class BaselineStageResult:
         }
 
 
-def _disabled(reason: str) -> BaselineStageResult:
-    return BaselineStageResult(state=P.BASELINE_DISABLED, block=False,
-                               issues=(), baseline_status="", freshness_status="")
-
-
-def _git_provenance(project_root: Path) -> Tuple[str, str]:
-    """Real source_commit + a deterministic working-tree fingerprint. Never
-    fabricated: no Git / no HEAD => empty => provenance INCOMPLETE (fail-closed)."""
-    try:
-        head = subprocess.run(["git", "-C", str(project_root), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, timeout=15)
-        commit = head.stdout.strip() if head.returncode == 0 else ""
-        if not commit:
-            return "", ""
-        st = subprocess.run(["git", "-C", str(project_root), "status", "--porcelain"],
-                            capture_output=True, text=True, timeout=15)
-        status = st.stdout if st.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        return "", ""
-    return commit, compute_content_digest({"head": commit, "status": status})
-
-
-def _read_artifact(project_root: Path, relpath: str) -> Optional[dict]:
-    # WP-08: artifacts live under the isolated runtime base (AEGIS_RUNTIME_ROOT),
-    # which differs from project_root in dual-root PR mode. Read from there so the
-    # baseline finds the verified artifacts the scheduler actually wrote.
-    from .artifact import _runtime_base
-    try:
-        p = _runtime_base(project_root) / relpath
-        if not p.is_file():
-            return None
-        data = json.loads(p.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None
-
-
-def _canonical_exec_status(raw: str, findings_count: int) -> str:
-    """Translate a checker's success synonym into the canonical success status the
-    freshness contract recognizes. The asset/health checkers report ``PASS`` on a
-    successful scan; that is a genuine completion, not a failure. The on-disk
-    artifact is NEVER modified — only the manifest's declared status is normalized.
-    A non-success status is preserved verbatim so real failures stay fail-closed."""
-    if raw in COMPLETE_SUCCESS_STATUSES:
-        return raw
-    if raw == "PASS":
-        return "COMPLETED_WITH_FINDINGS" if findings_count > 0 else "COMPLETED_CLEAN"
-    return raw
-
-
-def _classify_core_outcome(outcome: Any, spec: Any, technology: dict,
-                           source_manifest: Any) -> Tuple[str, str]:
-    """Classify a core checker outcome for the baseline manifest (WP-13 WP-02).
-
-    Legitimacy is judged by the TRUSTED registry/technology + TRUSTED Source
-    Manifest + the scheduler outcome — never by ``outcome.reason`` alone:
-      * EXECUTED           — a real scan; an artifact is required.
-      * LEGIT_NOT_APPLICABLE — SKIPPED and the registry's technology gate is
-        genuinely off (recomputed here, not trusted from the reason string).
-      * LEGIT_EMPTY_SOURCE_SCOPE — SKIPPED and the TRUSTED Source Manifest shows
-        zero primary applicable paths for this checker (recomputed here).
-      * ILLEGAL_SKIP       — SKIPPED for an unverifiable/contradicted reason;
-        the caller fails closed (BLOCKED).
-    """
-    if outcome.state != GateState.SKIPPED:
-        return "EXECUTED", ""
-    reason = outcome.reason or ""
-    if reason == "NOT_APPLICABLE":
-        if spec is not None and not spec.applicable(technology):
-            return "LEGIT_NOT_APPLICABLE", ""
-        return "ILLEGAL_SKIP", "NOT_APPLICABLE claimed but the technology gate applies"
-    if reason == "EMPTY_SOURCE_SCOPE":
-        if isinstance(source_manifest, dict) and isinstance(source_manifest.get("files"), list):
-            from .coverage import primary_applicable_paths
-            if not primary_applicable_paths(outcome.checker_id, source_manifest):
-                return "LEGIT_EMPTY_SOURCE_SCOPE", ""
-            return "ILLEGAL_SKIP", "EMPTY_SOURCE_SCOPE claimed but trusted scope is non-empty"
-        return "ILLEGAL_SKIP", "EMPTY_SOURCE_SCOPE unverifiable without a trusted Source Manifest"
-    return "ILLEGAL_SKIP", f"unverified skip reason {reason!r}"
-
-
-def _build_manifest(config: Any, project_root: Path, core_outcomes: list,
-                    run_id: str, mode: str,
-                    source_manifest: Any = None) -> Tuple[Optional[Path], list]:
-    """Assemble a Scan Manifest from the verified core artifacts (runtime state).
-
-    WP-13 WP-02: a checker that is LEGITIMATELY skipped (technology not
-    applicable, or an empty trusted source scope) is recorded as SKIPPED with
-    ``artifact_required: false`` and is NOT required to have a fictional
-    artifact. A skipped checker that cannot be justified (or a required checker
-    that never ran / whose artifact is missing) fails closed (BLOCKED).
-
-    Returns (manifest_path, build_issues). Writing the manifest is NOT a write to
-    the formal baseline; compare stays strictly read-only w.r.t. the baseline.
-    """
-    issues: List[str] = []
-    rels, digests, versions, statuses = {}, {}, {}, {}
-    required: List[str] = []
-    skipped: List[str] = []
-    checker_states: List[dict] = []
-    technology = {
-        k: {"enabled": (v.get("enabled", False) if hasattr(v, "get")
-                        else getattr(v, "enabled", False))}
-        for k, v in config.technology.items()
-    }
-    from .registry import full_registry
-    specs = {s.checker_id: s for s in full_registry().all()
-             if s.checker_id in CHECKER_IDS}
-    present = {o.checker_id for o in core_outcomes}
-    # A REQUIRED core checker (registry required + technology-applicable) that
-    # never produced an outcome is a missing required checker -> fail closed.
-    for cid, spec in specs.items():
-        if spec.required and spec.applicable(technology) and cid not in present:
-            issues.append(f"BASELINE_REQUIRED_CHECKER_MISSING:{cid}")
-
-    for o in core_outcomes:
-        c = o.checker_id
-        spec = specs.get(c)
-        verdict, detail = _classify_core_outcome(o, spec, technology, source_manifest)
-        if verdict == "LEGIT_NOT_APPLICABLE":
-            skipped.append(c)
-            checker_states.append({"checker_id": c, "execution_status": "SKIPPED",
-                                   "applicability": "NOT_APPLICABLE",
-                                   "skip_reason": "NOT_APPLICABLE",
-                                   "artifact_required": False, "artifact_digest": None})
-            continue
-        if verdict == "LEGIT_EMPTY_SOURCE_SCOPE":
-            skipped.append(c)
-            checker_states.append({"checker_id": c, "execution_status": "SKIPPED",
-                                   "applicability": "EMPTY_SOURCE_SCOPE",
-                                   "skip_reason": "EMPTY_SOURCE_SCOPE",
-                                   "artifact_required": False, "artifact_digest": None})
-            continue
-        if verdict == "ILLEGAL_SKIP":
-            issues.append(f"BASELINE_CHECKER_SELF_SKIPPED:{c}")
-            checker_states.append({"checker_id": c, "execution_status": "SKIPPED",
-                                   "applicability": "UNVERIFIED",
-                                   "skip_reason": o.reason or "",
-                                   "artifact_required": True, "artifact_digest": None})
-            continue
-        # EXECUTED: a real scan; an artifact is mandatory.
-        required.append(c)
-        relpath = getattr(o, "artifact", None) or ARTIFACT_RELPATHS.get(c)
-        art = _read_artifact(project_root, relpath) if relpath else None
-        if art is None:
-            issues.append(f"BASELINE_ARTIFACT_MISSING:{c}")
-            checker_states.append({"checker_id": c, "execution_status": "MISSING",
-                                   "applicability": "APPLICABLE", "skip_reason": None,
-                                   "artifact_required": True, "artifact_digest": None})
-            continue
-        rels[c] = relpath
-        digests[c] = _artifact_digest(thaw(art))
-        versions[c] = art.get("version") or ""
-        statuses[c] = _canonical_exec_status(art.get("execution_status") or "",
-                                             getattr(o, "findings_count", 0) or 0)
-        checker_states.append({"checker_id": c, "execution_status": statuses[c],
-                               "applicability": "APPLICABLE", "skip_reason": None,
-                               "artifact_required": True,
-                               "artifact_digest": digests[c]})
-    commit, wt = _git_provenance(project_root)
-    if not commit:
-        issues.append("BASELINE_SCAN_PROVENANCE_UNAVAILABLE")
-    manifest = {
-        "format": _MANIFEST_FORMAT, "schema_version": 2,
-        "project_id": config.project_id, "scan_id": run_id,
-        "source_commit": commit, "working_tree_fingerprint": wt,
-        "scan_timestamp": "", "coverage_complete": (mode == "full"),
-        "profiles": list(config.governance.applicable_profiles),
-        "module_coverage": [m.module_id for m in config.modules],
-        "required_checkers": required,
-        "skipped_checkers": skipped,
-        "checker_states": checker_states,
-        "checker_versions": versions, "checker_execution_status": statuses,
-        "artifact_digests": digests, "artifacts": rels,
-    }
-    mdir = runtime_dir(project_root, f"{RUNS_ROOT}/{run_id}")
-    mdir.mkdir(parents=True, exist_ok=True)
-    mp = mdir / "scan-manifest.yaml"
-    mp.write_text(loader_mod.yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True),
-                  encoding="utf-8")
-    return mp, issues
-
-
-def _normalize_current(bundle: Any, config: Any) -> Tuple[list, dict]:
+def _normalize_current(bundle: Any, config: Any) -> tuple[list, dict]:
     current: List[CanonicalFinding] = []
     norm_results = {}
     for checker, artifact in bundle.artifacts.items():
@@ -286,193 +80,143 @@ def _finding_dicts(findings: list) -> tuple:
     return tuple(out)
 
 
+def _baseline_state(bres: Any) -> str:
+    if bres.status == LOAD_MISSING:
+        return P.BASELINE_NOT_INITIALIZED
+    if bres.status == LOAD_LEGACY or bres.legacy:
+        return P.BASELINE_LEGACY_REQUIRES_MIGRATION
+    return P.BASELINE_FORMAL if bres.status == LOAD_OK else P.BASELINE_CORRUPT_OR_MISMATCHED
+
+
+def _comparison_view(config, scan, state, snapshot, current, normalized, issues, trusted):
+    if state == P.BASELINE_FORMAL and trusted and snapshot is not None:
+        comparison = compare(
+            snapshot, tuple(current), freshness=scan.freshness, config=config,
+            current_normalization=normalized, current_config_digest=compute_config_digest(config),
+            current_ruleset_digest=compute_ruleset_digest(config.governance.applicable_profiles,
+                                                          aegis_dir=str(_AEGIS_DIR)),
+            current_artifact_digests=thaw(scan.bundle.artifact_digests))
+        if comparison.unresolved_scope or comparison.counts.get("NOT_COMPARABLE", 0):
+            issues.append("BASELINE_COMPARISON_WITHHELD_SCOPE")
+        return P.comparison_view(comparison)
+    missing = state == P.BASELINE_NOT_INITIALIZED
+    if missing:
+        issues.append("BASELINE_NOT_INITIALIZED")
+    return {
+        "scan_state": SCAN_NOT_COMPARABLE if missing else scan.freshness.status,
+        "baseline_acceptance_state": "READ_ONLY_NO_ACCEPTANCE",
+        "transitions": [], "view_counts": {},
+        "note": ("no formal baseline; historical issues are NOT presumed exempt" if missing
+                 else "baseline not comparable; no trusted lifecycle conclusion"),
+    }
+
+
 def run_baseline_compare(config: Any, project_root: Any, outcomes: list,
                          run_id: str, *, mode: str = "full",
                          only: Optional[list] = None,
                          source_gate: Any = None,
-                         source_manifest: Any = None) -> BaselineStageResult:
-    """Read-only Baseline Compare stage. See module docstring for fail-closed rules.
-
-    WP-06: ``source_gate`` (the Source Gate outcome) binds the baseline to the
-    verified source snapshot. When the Source Gate is active and did not PASS, the
-    scan evidence is untrusted: the baseline blocks and withholds every trusted
-    lifecycle conclusion (no RESOLVED claim on an unverified source)."""
+                         source_manifest: Any = None,
+                         source_before: Optional[tuple[str, str]] = None) -> BaselineStageResult:
+    """Compare only a complete, trusted scan. Never write the formal baseline."""
     root = Path(project_root)
-    core_outcomes = [o for o in outcomes if o.checker_id in CHECKER_IDS]
-    if not core_outcomes:
-        return _disabled("no core checker ran")
-    bsettings = (config.governance.checker_settings or {}).get("baseline", {}) or {}
-    if bsettings.get("enabled", True) is False:
-        return _disabled("baseline disabled by governance policy")
-
-    # Resolve the formal baseline path (governance.baseline_path or canonical default).
-    bp_cfg = config.governance.baseline_path
-    if bp_cfg:
-        bp = Path(bp_cfg)
-        if not bp.is_absolute():
-            bp = root / bp_cfg
-    else:
-        bp = root / ".aegis/assessments/architecture/baseline.yaml"
-
-    issues: List[str] = []
-    mp, build_issues = _build_manifest(config, root, core_outcomes, run_id, mode,
-                                       source_manifest=source_manifest)
-    issues.extend(build_issues)
-    from .artifact import _runtime_base
-    bundle, missues = load_scan_bundle(mp, artifact_dir=_runtime_base(root))
-    if bundle is None:
-        issues.append("BASELINE_MANIFEST_UNREADABLE")
-        issues.extend(f"BASELINE_MANIFEST:{i.code}" for i in missues)
-        return BaselineStageResult(state=P.BASELINE_NOT_COMPARABLE, block=True,
-                                   issues=tuple(issues), freshness_status=SCAN_NOT_COMPARABLE,
-                                   manifest_path=str(mp))
-    fr = validate_scan_bundle(bundle, expected_project_id=config.project_id, config=config)
-    issues.extend(f"BASELINE_SCAN:{i.code}" for i in missues)
-
-    bres = load_baseline(bp, expected_project_id=config.project_id, project_root=str(root))
-    # Aggregate current findings regardless of comparability (Finding aggregation).
-    current, norm_results = _normalize_current(bundle, config)
-    finding_dicts = _finding_dicts(current)
-
-    # Classify the formal-baseline governance state (card F).
-    if bres.status == LOAD_MISSING:
-        state = P.BASELINE_NOT_INITIALIZED
-    elif bres.status == LOAD_LEGACY or bres.legacy:
-        state = P.BASELINE_LEGACY_REQUIRES_MIGRATION
-    elif bres.status != LOAD_OK:
-        state = P.BASELINE_CORRUPT_OR_MISMATCHED
-    else:
-        state = P.BASELINE_FORMAL
-
-    untrusted_scan = ((fr.status != SCAN_COMPLETE) or bool(missues)
-                      or bool(build_issues))
-    # WP-06: a failed Source Gate means the scanned source itself is unverified —
-    # the baseline must not yield a trusted PASS / RESOLVED claim on it.
-    if (source_gate is not None and getattr(source_gate, "active", False)
-            and getattr(source_gate, "state", None) != GateState.PASS):
-        untrusted_scan = True
+    settings = (config.governance.checker_settings or {}).get("baseline", {}) or {}
+    if not any(o.checker_id in CHECKER_IDS for o in outcomes) or settings.get("enabled", True) is False:
+        return BaselineStageResult(state=P.BASELINE_DISABLED)
+    bp = formal_baseline_path(config)
+    scan = collect_core_scan(config, root, outcomes, run_id, mode=mode,
+                             source_manifest=source_manifest, source_before=source_before,
+                             persist_manifest=True)
+    issues = list(scan.issues)
+    if source_gate is not None and source_gate.active and source_gate.state != GateState.PASS:
         issues.append("BASELINE_SOURCE_GATE_FAILED")
-    legacy_review = None
-    if state == P.BASELINE_LEGACY_REQUIRES_MIGRATION:
-        # AD-7 / §11: never auto-upgrade; surface UNKNOWN identities for review.
-        try:
-            raw = loader_mod.yaml.safe_load(bp.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError, loader_mod.yaml.YAMLError):
-            raw = None
-        legacy_review = P.legacy_migration_review(raw)
-        issues.append("BASELINE_LEGACY_REQUIRES_MIGRATION")
+    bres = load_baseline(bp, expected_project_id=config.project_id, project_root=str(root))
+    state = _baseline_state(bres)
+    current, normalized = _normalize_current(scan.bundle, config)
+    trusted = scan.freshness.ok and not issues
 
-    # Fail-closed gate contribution.
-    block = False
-    # A valid-but-partial INCREMENTAL scan with NO formal baseline makes no
-    # acceptance claim (historical issues are NOT presumed exempt), so it must not
-    # wrongly block a normal clean hook commit (card §9 Fixture 3). This exemption
-    # is narrow: genuine evidence-integrity failures (missing/corrupt/mismatched
-    # artifacts -> build_issues/missues, or NOT_COMPARABLE) always fail closed, and
-    # a formal baseline always requires a trusted COMPLETE scan (card §F).
-    incremental_partial_no_baseline = (
-        mode == "incremental"
-        and state == P.BASELINE_NOT_INITIALIZED
-        and fr.status == SCAN_INCOMPLETE
-        and not missues
-        and not build_issues
-    )
-    if untrusted_scan and not incremental_partial_no_baseline:
-        block = True
-        issues.append(f"BASELINE_SCAN_UNTRUSTED:{fr.status}")
+    # An incremental hook without a formal baseline may lack full coverage.
+    # Missing or untrusted evidence must still block, even in that mode.
+    partial = (mode == "incremental" and state == P.BASELINE_NOT_INITIALIZED
+               and scan.freshness.status == SCAN_INCOMPLETE and not issues
+               and all(tuple(c["reasons"]) == ("COVERAGE_INCOMPLETE",)
+                       for c in scan.freshness.checker_completeness.values()))
+    block = not (trusted or partial)
+    if block:
+        issues.append(f"BASELINE_SCAN_UNTRUSTED:{scan.freshness.status}")
     if state == P.BASELINE_CORRUPT_OR_MISMATCHED:
         block = True
         issues.append(f"BASELINE_CORRUPT_OR_MISMATCHED:{bres.status}")
 
-    comparison_view = None
-    if state == P.BASELINE_FORMAL and not untrusted_scan and bres.snapshot is not None:
-        aegis_dir = Path(__file__).resolve().parent.parent.parent
-        cur_cfg = compute_config_digest(config)
-        cur_ruleset = compute_ruleset_digest(config.governance.applicable_profiles,
-                                             aegis_dir=str(aegis_dir))
-        cmp = compare(bres.snapshot, tuple(current), freshness=fr, config=config,
-                      current_normalization=norm_results,
-                      current_config_digest=cur_cfg,
-                      current_ruleset_digest=cur_ruleset,
-                      current_artifact_digests=thaw(bundle.artifact_digests))
-        comparison_view = P.comparison_view(cmp)
-        if cmp.unresolved_scope or cmp.counts.get("NOT_COMPARABLE", 0):
-            issues.append("BASELINE_COMPARISON_WITHHELD_SCOPE")
-    elif state == P.BASELINE_NOT_INITIALIZED:
-        issues.append("BASELINE_NOT_INITIALIZED")
-        comparison_view = {"scan_state": SCAN_NOT_COMPARABLE,
-                           "baseline_acceptance_state": "READ_ONLY_NO_ACCEPTANCE",
-                           "transitions": [], "view_counts": {},
-                           "note": "no formal baseline; historical issues are NOT presumed exempt"}
-    else:
-        comparison_view = {"scan_state": fr.status,
-                           "baseline_acceptance_state": "READ_ONLY_NO_ACCEPTANCE",
-                           "transitions": [], "view_counts": {},
-                           "note": "baseline not comparable; no trusted lifecycle conclusion"}
+    legacy_review = None
+    if state == P.BASELINE_LEGACY_REQUIRES_MIGRATION:
+        try:
+            raw = loader_mod.yaml.safe_load(bp.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, loader_mod.yaml.YAMLError) as exc:
+            _LOG.warning("Legacy baseline unreadable (%s), reporting empty migration review",
+                         type(exc).__name__)
+            raw = None
+        legacy_review = P.legacy_migration_review(raw)
+        issues.append("BASELINE_LEGACY_REQUIRES_MIGRATION")
 
+    view = _comparison_view(config, scan, state, bres.snapshot, current, normalized, issues, trusted)
     return BaselineStageResult(
-        state=state, block=block, issues=tuple(issues),
-        baseline_status=bres.status, freshness_status=fr.status,
-        comparison=comparison_view, findings=finding_dicts,
-        manifest_path=str(mp), legacy_review=legacy_review)
+        state=state, block=block, issues=tuple(issues), baseline_status=bres.status,
+        freshness_status=scan.freshness.status, comparison=view, findings=_finding_dicts(current),
+        manifest_path=str(scan.manifest_path) if scan.manifest_path else None,
+        legacy_review=legacy_review)
 
 
 def propose_from_real_scan(config: Any, *, baseline_id: str, scripts_dir: Any,
                            run_id: Optional[str] = None, timeout: int = 120,
-                           only: Optional[list] = None,
-                           existing: Any = None) -> Tuple[Any, list]:
-    """PROPOSE (card A / AD-2 first-propose init): run the REAL core checkers,
-    read their verified artifacts, normalize with the frozen Finding identity, and
-    build a Baseline Proposal that preserves the original evidence verbatim. It
-    NEVER auto-classifies findings as historical and NEVER writes a formal baseline.
-    Returns ``(proposal, issues)``; a missing artifact / provenance is reported, not
-    fabricated."""
-    from .scheduler import schedule_checkers
-    from .registry import default_registry
-    from .artifact import new_run_id
-    root = Path(config.project_root)
-    run_id = run_id or new_run_id()
-    technology = {
-        k: {"enabled": (v.get("enabled", False) if hasattr(v, "get")
-                        else getattr(v, "enabled", False))}
-        for k, v in config.technology.items()
-    }
-    outcomes = schedule_checkers(default_registry(), Path(scripts_dir), root, technology,
-                                 mode="ci", timeout=timeout, only=only, run_id=run_id,
-                                 project_id=config.project_id,
-                                 adopted_domains=list(config.governance.adopted_domains))
-    core = [o for o in outcomes if o.checker_id in CHECKER_IDS]
-    commit, wt = _git_provenance(root)
-    issues: List[str] = []
-    if not commit:
-        issues.append("BASELINE_SCAN_PROVENANCE_UNAVAILABLE")
-    pfs: List[Any] = []
-    versions, statuses, digests = {}, {}, {}
-    for o in core:
-        c = o.checker_id
-        relpath = getattr(o, "artifact", None) or ARTIFACT_RELPATHS.get(c)
-        art = _read_artifact(root, relpath) if relpath else None
-        if art is None:
-            issues.append(f"BASELINE_ARTIFACT_MISSING:{c}")
-            continue
-        digests[c] = _artifact_digest(thaw(art))
-        versions[c] = art.get("version") or ""
-        statuses[c] = _canonical_exec_status(art.get("execution_status") or "",
-                                             getattr(o, "findings_count", 0) or 0)
-        nr = normalize_artifact(c, thaw(art), project_id=config.project_id,
-                                project_root=str(root), scan_id=run_id, source_commit=commit)
-        for cf in nr.findings:
-            pfs.append(P.proposal_finding_from_canonical(cf, source_artifact=relpath))
-    aegis_dir = Path(__file__).resolve().parent.parent.parent
+                           only: Optional[list] = None, existing: Any = None) -> tuple[Any, list]:
+    """A proposal may include real findings, never stale or incomplete evidence."""
+    if not valid_component(baseline_id):
+        return None, ["BASELINE_ID_INVALID"]
+    if existing is None:
+        loaded = load_baseline(formal_baseline_path(config), expected_project_id=config.project_id,
+                               project_root=str(config.project_root))
+        if loaded.status not in (LOAD_MISSING, LOAD_OK):
+            return None, [f"BASELINE_EXISTING_{loaded.status}"]
+        existing = loaded.snapshot
+    if existing and (existing.project_id != config.project_id or existing.metadata.baseline_id != baseline_id):
+        return None, ["BASELINE_PARENT_CONFLICT"]
+    # PR verification needs all adopted source scanners, even though only core
+    # findings belong in the baseline. Domain registries remain project-owned.
+    if only is None:
+        only = list(SOURCE_CHECKER_IDS if is_pr_mode(config) else CHECKER_IDS)
+    try:
+        execution = execute_checks(config, full_registry(), Path(scripts_dir),
+                                   only=only, timeout=timeout, run_id=run_id)
+    except ConfigValidationError as exc:
+        _LOG.error("Baseline scan configuration invalidated (%s)", type(exc).__name__)
+        return None, [f"BASELINE_CONFIG:{issue.code}" for issue in exc.issues]
+    scan = collect_core_scan(config, config.project_root, execution.outcomes, execution.run_id,
+                             source_manifest=execution.manifest, source_before=execution.source_before)
+    bundle = scan.bundle
+    issues = list(scan.issues)
+    if execution.source_gate.active and execution.source_gate.state != GateState.PASS:
+        issues.append("BASELINE_SOURCE_GATE_FAILED")
+    for outcome in execution.outcomes:
+        if outcome.checker_id not in CHECKER_IDS and outcome.state in (GateState.UNKNOWN, GateState.BLOCKED):
+            issues.append(f"BASELINE_CHECKER_UNTRUSTED:{outcome.checker_id}")
+    if not scan.freshness.ok or not bundle.artifacts:
+        issues.append(f"BASELINE_SCAN_UNTRUSTED:{scan.freshness.status}")
+    if issues:
+        return None, issues
+
+    current, _ = _normalize_current(bundle, config)
+    paths = {o.checker_id: o.artifact for o in execution.outcomes if o.artifact}
+    findings = tuple(P.proposal_finding_from_canonical(
+        finding, source_artifact=paths[finding.identity.checker_id])
+        for finding in current)
     proposal = P.build_proposal(
         project_id=config.project_id, baseline_id=baseline_id,
-        source_run_id=run_id, scan_id=run_id, scan_timestamp=P._now_iso(),
-        scan_scope="full", profiles=tuple(config.governance.applicable_profiles),
-        module_coverage=tuple(m.module_id for m in config.modules),
-        checker_versions=versions, checker_execution_status=statuses,
-        artifact_digests=digests, config_digest=compute_config_digest(config),
-        ruleset_digest=compute_ruleset_digest(config.governance.applicable_profiles,
-                                              aegis_dir=str(aegis_dir)),
-        source_commit=commit, working_tree_fingerprint=wt,
-        findings=tuple(pfs), existing=existing)
-    return proposal, issues
+        source_run_id=execution.run_id, scan_id=execution.run_id,
+        scan_timestamp=bundle.scan_timestamp, scan_scope="full", profiles=bundle.profiles,
+        module_coverage=bundle.module_coverage, checker_versions=bundle.checker_versions,
+        checker_execution_status=bundle.checker_execution_status, artifact_digests=bundle.artifact_digests,
+        config_digest=compute_config_digest(config),
+        ruleset_digest=compute_ruleset_digest(bundle.profiles, aegis_dir=str(_AEGIS_DIR)),
+        source_commit=bundle.source_commit, working_tree_fingerprint=bundle.working_tree_fingerprint,
+        findings=findings, existing=existing)
+    return proposal, []

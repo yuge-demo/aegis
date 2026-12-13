@@ -915,7 +915,12 @@ class P2C1DispatchTests(FixtureTestCase):
         p = self.flex("p2c1j", java=False, python=True)
         p.add_module("svc", "svc", kind="python", source_roots=("src",))
         p.put("svc/src/app.py", "print('hi')\n")
-        rc, out, _, art = p.run()
+        # Python now ships as a built-in. Simulate an incomplete installation.
+        from unittest.mock import patch
+        with patch.dict(hc.REGISTRY):
+            hc.REGISTRY.pop("python")
+            art = hc.scan_project(p.write_config())
+            rc, out = 0, hc.gate_stdout(art)
         self.assertIn("python", art["summary"]["missing_analyzer_languages"])
         self.assertNotEqual(art["execution_status"], "PASS")
         self.assertEqual(p.gate(out, rc), "REVIEW")

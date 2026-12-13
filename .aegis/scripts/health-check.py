@@ -35,9 +35,12 @@ from pathlib import Path
 AEGIS_DIR = Path(__file__).resolve().parent.parent   # .aegis/
 sys.path.insert(0, str(AEGIS_DIR))
 from core.loader import load_config                  # noqa: E402
+from core import python_health
+from core.health_cache import HealthCache
+from core.health_scope import EXTENSIONS, _module_languages, is_generated
 from core.models import Module                       # noqa: E402
 
-VERSION = "1.1.0-p2c"
+VERSION = "2.0.0"
 DEFAULT_CONFIG_RELPATH = ".aegis/aegis-project.yaml"
 from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
 ARTIFACT_RELPATH = ARTIFACT_RELPATHS["health"]
@@ -48,9 +51,6 @@ STATUS_FINDINGS = "COMPLETED_WITH_FINDINGS"
 STATUS_BLOCKED = "BLOCKED"
 STATUS_UNKNOWN = "UNKNOWN"
 STATUS_SKIPPED = "SKIPPED"
-
-GENERATED_DIRS = {"node_modules", "target", "dist", "build", ".git",
-                  "out", ".gradle", ".idea", "coverage", "bin"}
 
 _NON_BUSINESS_PREFIXES = (
     "java.", "javax.", "jakarta.", "org.springframework.", "org.apache.",
@@ -66,13 +66,9 @@ def _rel(p, root):
     if root is None:
         return str(p)
     try:
-        return str(Path(p).resolve().relative_to(Path(root).resolve()))
+        return Path(p).resolve().relative_to(Path(root).resolve()).as_posix()
     except ValueError:
         return str(p)
-
-
-def _is_generated(path):
-    return bool(set(Path(path).parts) & GENERATED_DIRS)
 
 
 # ---- Java signal helpers (PRESERVED VERBATIM from v0.5.0) ----
@@ -332,7 +328,13 @@ def compute_responsibility_bonus(signals):
     return min(bonus, 6)
 
 
-def analyze_java_file(filepath, project_root=None, framework_adapters=None):
+def _text(filepath, content):
+    if content is None:
+        return Path(filepath).read_text(encoding="utf-8", errors="replace")
+    return content.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def analyze_java_file(filepath, project_root=None, framework_adapters=None, *, content=None):
     """Java LANGUAGE analysis (framework-agnostic core).
 
     Spring/RuoYi-specific signals (DI deps, @Transactional, stereotype path
@@ -342,8 +344,7 @@ def analyze_java_file(filepath, project_root=None, framework_adapters=None):
     adapter the language-level analysis still runs (Spring signals neutral) and
     the capability gap is recorded — framework analysis is never marked executed.
     """
-    with open(filepath, encoding='utf-8', errors='replace') as f:
-        content = f.read()
+    content = _text(filepath, content)
     lines = content.split('\n')
     relpath = _rel(filepath, project_root)
     signals = {
@@ -408,10 +409,9 @@ def count_component_imports(script_content):
     return len(re.findall(r'import\s+\w+\s+from\s+[\'"]\.\.?/', script_content))
 
 
-def analyze_vue_file(filepath, project_root=None):
+def analyze_vue_file(filepath, project_root=None, *, content=None):
     """Multi-signal Vue SFC analysis (historical signals + scoring PRESERVED)."""
-    with open(filepath, encoding='utf-8', errors='replace') as f:
-        content = f.read()
+    content = _text(filepath, content)
     lines = content.split('\n')
     relpath = _rel(filepath, project_root)
     template_lines = extract_sfc_section(content, 'template')
@@ -477,14 +477,13 @@ def compute_vue_score(signals):
 
 # ---- TypeScript Analyzer (NEW in P2-C) ----
 
-def _analyze_script_file(filepath, project_root=None, language="typescript"):
+def _analyze_script_file(filepath, project_root=None, language="typescript", *, content=None):
     """Script analysis shared by TypeScript and JavaScript language analyzers.
 
     Regex-based (framework-agnostic); handles .ts/.tsx/.mts/.cts and
     .js/.jsx/.mjs/.cjs identically. `language` tags the result type.
     """
-    with open(filepath, encoding='utf-8', errors='replace') as f:
-        content = f.read()
+    content = _text(filepath, content)
     lines = content.split('\n')
     relpath = _rel(filepath, project_root)
     func_decls = len(re.findall(r'\bfunction\s+\w+\s*\(', content))
@@ -729,7 +728,7 @@ class LanguageAnalyzer:
     supported_profiles: set = set()
     capabilities: dict = {}
 
-    def analyze(self, filepath, project_root, framework_adapters=None):
+    def analyze(self, filepath, project_root, framework_adapters=None, *, content=None):
         raise NotImplementedError
 
     def metadata(self):
@@ -740,53 +739,64 @@ class LanguageAnalyzer:
                 "capabilities": self.capabilities}
 
 
+class PythonLanguageAnalyzer(LanguageAnalyzer):
+    analyzer_id = "python"
+    supported_languages = {"python"}
+    supported_extensions = EXTENSIONS["python"]
+    supported_profiles = {"python"}
+    capabilities = {"loc": True, "functions": True, "complexity": True, "parameters": True}
+
+    def analyze(self, filepath, project_root, framework_adapters=None, *, content=None):
+        return python_health.analyze_python(Path(filepath), Path(project_root), content)
+
+
 class JavaLanguageAnalyzer(LanguageAnalyzer):
     analyzer_id = "java"
     supported_languages = {"java"}
-    supported_extensions = {".java"}
+    supported_extensions = EXTENSIONS["java"]
     supported_profiles = {"java-spring"}
     capabilities = {"loc": True, "methods": True, "imports": True, "throws": True,
                     "method_length_variance": True, "constructor_params": True}
 
-    def analyze(self, filepath, project_root, framework_adapters=None):
-        return analyze_java_file(filepath, project_root, framework_adapters)
+    def analyze(self, filepath, project_root, framework_adapters=None, *, content=None):
+        return analyze_java_file(filepath, project_root, framework_adapters, content=content)
 
 
 class VueLanguageAnalyzer(LanguageAnalyzer):
     analyzer_id = "vue"
     supported_languages = {"vue"}
-    supported_extensions = {".vue"}
+    supported_extensions = EXTENSIONS["vue"]
     supported_profiles = {"java-spring"}
     capabilities = {"sfc_sections": True, "script_ratio": True, "api_calls": True,
                     "reactive_refs": True, "component_imports": True}
 
-    def analyze(self, filepath, project_root, framework_adapters=None):
-        return analyze_vue_file(filepath, project_root)
+    def analyze(self, filepath, project_root, framework_adapters=None, *, content=None):
+        return analyze_vue_file(filepath, project_root, content=content)
 
 
 class TypeScriptLanguageAnalyzer(LanguageAnalyzer):
     analyzer_id = "typescript"
     supported_languages = {"typescript"}
-    supported_extensions = {".ts", ".tsx", ".mts", ".cts"}
+    supported_extensions = EXTENSIONS["typescript"]
     supported_profiles = {"java-spring"}
     capabilities = {"loc": True, "functions": True, "complexity": True,
                     "imports": True, "any_usage": True}
 
-    def analyze(self, filepath, project_root, framework_adapters=None):
-        return analyze_ts_file(filepath, project_root)
+    def analyze(self, filepath, project_root, framework_adapters=None, *, content=None):
+        return _analyze_script_file(filepath, project_root, "typescript", content=content)
 
 
 class JavaScriptLanguageAnalyzer(LanguageAnalyzer):
     """NEW in P2-C.1 — fixes F-39 (.js/.jsx previously silently skipped)."""
     analyzer_id = "javascript"
     supported_languages = {"javascript"}
-    supported_extensions = {".js", ".jsx", ".mjs", ".cjs"}
+    supported_extensions = EXTENSIONS["javascript"]
     supported_profiles = {"java-spring"}
     capabilities = {"loc": True, "functions": True, "complexity": True,
                     "imports": True, "any_usage": True}
 
-    def analyze(self, filepath, project_root, framework_adapters=None):
-        return analyze_js_file(filepath, project_root)
+    def analyze(self, filepath, project_root, framework_adapters=None, *, content=None):
+        return _analyze_script_file(filepath, project_root, "javascript", content=content)
 
 
 class FrameworkAdapter:
@@ -840,6 +850,7 @@ def register_analyzer(analyzer):
     return analyzer
 
 
+register_analyzer(PythonLanguageAnalyzer())
 register_analyzer(JavaLanguageAnalyzer())
 register_analyzer(VueLanguageAnalyzer())
 register_analyzer(TypeScriptLanguageAnalyzer())
@@ -876,44 +887,7 @@ _EXTRA_SOURCE_EXTS = {".py", ".rb", ".go", ".kt", ".scala", ".rs", ".php",
                       ".cs", ".c", ".cpp", ".h", ".swift", ".m", ".mm"}
 
 
-def _module_languages(module, tech):
-    """Config-driven language dispatch (F-39 fix). Reads REAL technology fields:
-    frontend.framework [vue,react,none] and frontend.language [typescript,javascript].
-    """
-    java_enabled = bool((tech.get("java") or {}).get("enabled", False))
-    fe = tech.get("frontend") or {}
-    frontend_enabled = bool(fe.get("enabled", False))
-    python_enabled = bool((tech.get("python") or {}).get("enabled", False))
-    kind = module.kind
-    if kind in ("java", "library"):
-        if not java_enabled:
-            return set(), "technology.java.enabled is false — Java profile not active"
-        return {"java"}, None
-    if kind == "frontend":
-        if not frontend_enabled:
-            return set(), "technology.frontend.enabled is false — frontend profile not active"
-        framework = fe.get("framework") or "none"
-        language = fe.get("language")
-        if language == "typescript":
-            script = {"typescript"}
-        elif language == "javascript":
-            script = {"javascript"}
-        else:
-            # language unset → scan BOTH script families so nothing is silently missed.
-            script = {"javascript", "typescript"}
-        if framework == "vue":
-            return {"vue"} | script, None
-        # react / none → script languages only (.vue not assumed).
-        return script, None
-    if kind == "python":
-        if python_enabled:
-            return set(), ("technology.python.enabled is true but no Python analyzer "
-                           "is registered (P2-C.1) — enabled language lacks analyzer")
-        return set(), "technology.python.enabled is false — Python profile not active"
-    return set(), f"kind={kind} has no source language for health scanning"
-
-
-def scan_project(config_path):
+def scan_project(config_path, cache_dir=None):
     cfg_result = load_config(str(config_path))
     cfg = cfg_result.config
     # Project root ALWAYS comes from the config model. On load failure we derive a
@@ -929,7 +903,7 @@ def scan_project(config_path):
     errors = []
     blocked = False
     lang_counts = {l: {"total": 0, "INFO": 0, "REVIEW": 0, "BLOCK": 0}
-                   for l in ("java", "vue", "typescript", "javascript")}
+                   for l in EXTENSIONS}
     coverage = {"discovered_files": 0, "analyzed_files": 0, "skipped_files": 0,
                 "unsupported_files": 0, "analyzer_counts": {},
                 "framework_adapter_counts": {}, "coverage_complete": True,
@@ -974,7 +948,11 @@ def scan_project(config_path):
                                     if language_analyzer_for(l) is None)
     coverage["missing_analyzer_languages"] = missing_analyzer_langs
 
+    cache = (HealthCache(cfg, cache_dir, [Path(__file__), Path(python_health.__file__)])
+             if cache_dir and not cfg.source_root else None)
     ext_map = extension_language_map()
+    if not python_enabled:
+        ext_map.pop(".py", None)  # Keep unadopted Python files visible as unsupported.
     prev_findings = _load_previous_snapshot(project_root) or {}
     seen_files = set()
     total_scanned = 0
@@ -1014,7 +992,7 @@ def scan_project(config_path):
                 missing_roots.append(_rel(rp, scan_root))
                 continue
             for f in sorted(rp.rglob("*")):
-                if not f.is_file() or _is_generated(f):
+                if not f.is_file() or is_generated(f, cfg.scan_root):
                     continue
                 discovered.append(f)
         if missing_roots:
@@ -1053,7 +1031,9 @@ def scan_project(config_path):
                         {"file": relf, "extension": ext, "reason": "no registered analyzer"})
                     continue
                 try:
-                    r = analyzer.analyze(str(f), scan_root, adapters_by_lang.get(lang, []))
+                    adapters = adapters_by_lang.get(lang, [])
+                    r = (cache.analyze(analyzer, f, scan_root, adapters) if cache else
+                         analyzer.analyze(str(f), scan_root, adapters))
                 except Exception as e:
                     errors.append(f"read error: {relf}: {e}")
                     continue
@@ -1096,6 +1076,7 @@ def scan_project(config_path):
                     "signals": {k: r[k] for k in ("loc", "methods", "autowired_deps",
                                                   "transactional_count", "method_length_variance",
                                                   "class_name", "script_ratio", "api_calls",
+                                                  "max_parameters", "max_function_lines",
                                                   "reactive_refs", "complexity", "any_usage")
                                 if k in r},
                     "findings": obs,
@@ -1160,6 +1141,8 @@ def scan_project(config_path):
         else:
             status = STATUS_PASS
 
+    if cache and not errors and not blocked:
+        coverage["cache"] = cache.save()
     return _report(status, project_root, module_stats, findings, reasons, errors,
                    lang_counts, total_scanned, applicable_modules, coverage,
                    scanned_paths=sorted(analyzed_paths))
@@ -1168,7 +1151,7 @@ def scan_project(config_path):
 def _report(status, project_root, module_stats, findings, reasons, errors,
             lang_counts, total_scanned, applicable_modules, coverage=None,
             scanned_paths=None):
-    summary: dict = {l: dict(lang_counts[l]) for l in ("java", "vue", "typescript", "javascript")}
+    summary: dict = {l: dict(counts) for l, counts in lang_counts.items()}
     summary["total_findings"] = len(findings)
     summary["total_review"] = sum(1 for f in findings if f["tier"] == "REVIEW")
     summary["total_info"] = sum(1 for f in findings if f["tier"] == "INFO")
@@ -1408,6 +1391,7 @@ def main(argv=None):
     ap.add_argument("mode", nargs="?", default="scan", choices=["scan", "test"])
     ap.add_argument("--config", default=None,
                     help="path to aegis-project.yaml (default: discover from cwd)")
+    ap.add_argument("--cache-dir", type=Path)
     ap.add_argument("--json", action="store_true",
                     help="print compact gate-facing JSON (<=5000 chars) to stdout")
     args = ap.parse_args(argv)
@@ -1418,7 +1402,7 @@ def main(argv=None):
         config_path = Path(args.config).resolve()
     else:
         config_path = Path(os.getcwd()) / DEFAULT_CONFIG_RELPATH
-    report = scan_project(config_path)
+    report = scan_project(config_path, args.cache_dir)
     project_root = report["project_root"]
     write_artifact(report, project_root)
     if args.json:

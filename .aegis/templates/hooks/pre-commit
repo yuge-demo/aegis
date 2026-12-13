@@ -6,9 +6,9 @@
 #                     `aegis-install.py init --target <project> --git-hook`
 #                     (an existing .git/hooks/pre-commit is NEVER overwritten).
 #
-# Runs the unified AEGIS governance entry in incremental mode and propagates
-# its exit code: 0 = PASS/REVIEW/SKIPPED (commit allowed), 2 = FAIL,
-# 3 = BLOCKED/UNKNOWN, 4 = approval required (commit blocked).
+# Runs the unified AEGIS governance entry in incremental mode. Governance
+# outcomes, including approval-required, are advisory for local commits.
+# Setup and staged-evidence failures still stop the hook.
 # The STAGED change (git diff --cached) is fed to the engine as risk evidence so
 # automatic risk identification grades the actual change — never a blind UNKNOWN
 # escalation, and never a caller-supplied downgrade.
@@ -44,13 +44,19 @@ fi
 TMP_CHANGED="$(mktemp "${TMPDIR:-/tmp}/aegis-changed.XXXXXX")"
 TMP_DIFF="$(mktemp "${TMPDIR:-/tmp}/aegis-diff.XXXXXX")"
 trap 'rm -f "$TMP_CHANGED" "$TMP_DIFF"' EXIT
-git diff --cached --name-only > "$TMP_CHANGED" 2>/dev/null || true
-git diff --cached > "$TMP_DIFF" 2>/dev/null || true
+if ! git diff --cached --no-ext-diff --no-textconv --name-only -z > "$TMP_CHANGED" ||
+   ! git diff --cached --no-ext-diff --no-textconv > "$TMP_DIFF"; then
+    echo "AEGIS_GATE: BLOCKED (cannot read staged Git evidence)" >&2
+    exit 3
+fi
 
-# Propagate the engine exit code verbatim (no silent bypass).
+# Show the actual engine result; a governance finding does not replace CI.
 set +e
 python3 "$AEGIS_HOME/scripts/aegis.py" run --config "$CONFIG" --mode incremental \
     --changed-files "$TMP_CHANGED" --diff-file "$TMP_DIFF"
 rc=$?
 set -e
-exit "$rc"
+if [ "$rc" -ne 0 ]; then
+    echo "AEGIS pre-commit: governance result is advisory (exit $rc)" >&2
+fi
+exit 0

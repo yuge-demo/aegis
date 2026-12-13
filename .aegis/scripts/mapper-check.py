@@ -45,6 +45,7 @@ from pathlib import Path
 
 AEGIS_DIR = Path(__file__).resolve().parent.parent   # .aegis/
 sys.path.insert(0, str(AEGIS_DIR))
+from core.mapper_scope import _discover_resource_mappers, _is_mapper_xml, declared_xml
 from core.loader import load_config            # noqa: E402
 from core.models import Module                 # noqa: E402
 
@@ -920,32 +921,6 @@ def _is_system_ref(ref, key, system_set):
     return key in system_set
 
 
-def _discover_resource_mappers(java_modules, project_root):
-    """Candidate production-resource XML under each java module's Maven
-    src/main/resources (excludes target/build/test). Uses the existing
-    module_path + Maven convention — no schema expansion (task §4)."""
-    cands = set()
-    for m in java_modules:
-        res = Path(m.module_path) / "src" / "main" / "resources"
-        if not res.is_dir():
-            continue
-        for x in res.rglob("*.xml"):
-            if set(x.parts) & {"target", "build", "test", "tests"}:
-                continue
-            cands.add(x.resolve())
-    return cands
-
-
-def _is_mapper_xml(path):
-    """True only for a MyBatis <mapper> root document — ordinary XML (spring
-    config, etc.) is never mistaken for a Mapper (task §4)."""
-    try:
-        root = ET.parse(str(path)).getroot()
-    except (ET.ParseError, OSError):
-        return False
-    return isinstance(root.tag, str) and root.tag.lower() == "mapper"
-
-
 # ---------------------------------------------------------------------------
 # Scan orchestration.
 # ---------------------------------------------------------------------------
@@ -988,6 +963,21 @@ def scan_project(config_path: Path):
     msettings = (cfg.governance.checker_settings or {}).get("mapper") or {}
     shared_set = {_norm_table(t) for t in (msettings.get("shared_read_tables") or [])}
     shared_modules = set(msettings.get("shared_read_modules") or [])
+    # 2026-12-03 dynamic_sql_acks：动态 SQL 知情确认（fail-closed 的窄豁免口）。
+    # 背景：RuoYi 代码生成器等场景的语句天然使用 ${...} 动态表名（如 CREATE TABLE ${tableName}），
+    # 无法静态判定操作对象 → 按 fail-closed 语义计入 unknown_count → exit 3 → 门禁 FAIL。
+    # 本设置允许项目按「file:sql_id」精确到语句粒度声明"该语句动态是设计使然"：
+    # 命中的发现保留（classification=ACK_DYNAMIC，可见性不变、仍写入 artifact），
+    # 但不计入 unknown_count（见 F-38 单一计数源——只数 classification==UNKNOWN）。
+    # 语义边界：只豁免「认不出表」这一类；权限豁免仍走 exceptions 通道，两者不混用。
+    dynamic_acks = {}
+    for ack in (msettings.get("dynamic_sql_acks") or []):
+        if not isinstance(ack, str) or ":" not in ack:
+            sf("DYNAMIC_ACK_INVALID",
+               f"dynamic_sql_acks entry must be 'file:sql_id' string, got: {ack!r}")
+            continue
+        file_part, sql_part = ack.rsplit(":", 1)
+        dynamic_acks[(file_part.replace(os.sep, "/"), sql_part)] = True
     all_module_ids = {m.module_id for m in cfg.modules}
     for mid in sorted(shared_modules - all_module_ids):
         sf("SHARED_READ_MODULE_UNKNOWN",
@@ -1042,9 +1032,7 @@ def scan_project(config_path: Path):
                        f"module {m.module_id}: required mapper_root does not exist: "
                        f"{_rel(rp, scan_root)}", module=m.module_id)
                 continue
-            for x in sorted(rp.rglob("*.xml")):
-                if set(x.parts) & {"target", "build"}:   # skip build output
-                    continue
+            for x in sorted(declared_xml(rp, cfg.scan_root)):
                 xml_files.append((m, x))
 
     # de-dup files claimed by multiple modules -> ambiguity
@@ -1056,7 +1044,7 @@ def scan_project(config_path: Path):
     # mapper_root covers -> MAPPER_UNASSIGNED (a cross-module WRITE there must
     # never be silently ignored). Ordinary XML is not flagged.
     unassigned = []
-    for cand in _discover_resource_mappers(java_modules, scan_root):
+    for cand in _discover_resource_mappers(java_modules, cfg.scan_root):
         if cand in file_owners:
             continue
         if _is_mapper_xml(cand):
@@ -1162,13 +1150,16 @@ def scan_project(config_path: Path):
             if not refs and not unresolved:
                 # no table identified and no unresolved include: dynamic/unknown
                 if st["dynamic_dollar"] or _DYN in st["sql"]:
+                    acked = dynamic_acks.get((rel, st["sql_id"]))
                     findings.append(_finding(
                         source_module=src.module_id, target_module=None,
-                        table=None, operation=None, classification="UNKNOWN",
+                        table=None, operation=None,
+                        classification="ACK_DYNAMIC" if acked else "UNKNOWN",
                         file=rel,
                         line=_statement_line(st["content"], st["sql_id"], "", 1),
                         sql_id=st["sql_id"],
-                        evidence="dynamic SQL (${...}) prevents table identification",
+                        evidence="dynamic SQL (${...}) prevents table identification"
+                                 + (" [acknowledged dynamic-by-design]" if acked else ""),
                         exception_status="NONE"))
                 continue
             for ref in refs:
@@ -1179,11 +1170,14 @@ def scan_project(config_path: Path):
                     write_count += 1
                 line = _statement_line(st["content"], st["sql_id"], ref["raw"], 1)
                 if ref["dynamic"]:
+                    acked = dynamic_acks.get((rel, st["sql_id"]))
                     findings.append(_finding(
                         source_module=src.module_id, target_module=None,
-                        table=ref["raw"], operation=op, classification="UNKNOWN",
+                        table=ref["raw"], operation=op,
+                        classification="ACK_DYNAMIC" if acked else "UNKNOWN",
                         file=rel, line=line, sql_id=st["sql_id"],
-                        evidence="dynamic table name (${...}) — owner undeterminable",
+                        evidence="dynamic table name (${...}) — owner undeterminable"
+                                 + (" [acknowledged dynamic-by-design]" if acked else ""),
                         exception_status="NONE"))
                     continue
                 key = _norm_table(ref["name"])

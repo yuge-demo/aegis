@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>AEGIS · 治理中心</title>
+<style>
+:root{--ink:#183630;--quiet:#526b65;--stroke:#dbe4df;--accent:#087666;--gold:#d49735;--red:#b74533;--paper:#f3f6f3;--mono:"SFMono-Regular",Consolas,monospace}
+*{box-sizing:border-box}
+body{color:var(--ink);margin:0;background:var(--paper);font:14px/1.55 "PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{color:#fff;background:#103b35;border-bottom:3px solid #a9dfad}
+.wrap{width:min(1220px,92%);margin:auto}
+header .wrap,.bar,.tools,.row,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header .wrap{height:68px}
+.brand{display:flex;gap:12px;align-items:center}
+.brand strong{font:bold 20px var(--mono);letter-spacing:3px}
+.brand span{border-left:1px solid #548178;padding-left:17px;letter-spacing:2px}
+.meta{color:#cae3db;font:12px var(--mono)}
+main.wrap{padding:30px 0}
+h1,h2,p{margin:0}
+h1{font-size:clamp(25px,2.6vw,34px);line-height:1.3;letter-spacing:.025em;overflow-wrap:anywhere}
+h2{font-size:17px;letter-spacing:.03em}
+p,small,footer,.muted{color:var(--quiet);font-size:13px}
+.lead p{margin-top:7px}
+button,select{color:inherit;font:inherit;background:white;border:1px solid #cbd8d1;border-radius:8px;padding:9px 13px;max-width:100%;cursor:pointer}
+select{padding-right:26px;min-width:115px}
+button:hover,select:hover{border-color:var(--accent);background:#f3faf7}
+button:focus-visible,select:focus-visible{outline:3px solid #db963d;outline-offset:2px}
+.tools{gap:9px;flex-wrap:wrap}
+.cards,.charts{display:grid;gap:16px;margin:22px 0 16px}
+.cards{grid-template-columns:repeat(4,minmax(0,1fr))}
+section,.card,dialog{background:#fff;border:1px solid var(--stroke);border-radius:14px;box-shadow:0 2px 4px #18363004;min-width:0}
+.card{padding:18px 22px;position:relative;overflow:hidden}
+.card:first-child{background:#105b50;color:#fff;border-color:#105b50}
+.card:first-child:after{content:"";position:absolute;right:-63px;top:-70px;width:180px;height:180px;border:1px solid #9ddaa531;border-radius:50%;box-shadow:0 0 0 14px #9ddaa510,0 0 0 28px #9ddaa510,0 0 0 42px #9ddaa510}
+.card:first-child small{color:#d0eadd}
+.card b{display:block;font:600 clamp(28px,3.25vw,42px)/1.4 var(--mono);margin:5px 0 3px;letter-spacing:-1.5px}
+.card span{font-weight:600}
+.charts{grid-template-columns:minmax(0,1.85fr) minmax(300px,1fr);margin-top:0}
+section{padding:21px 24px}
+section p{margin:5px 0 8px}
+.chart{min-height:188px;display:flex;align-items:center;justify-content:center;color:var(--quiet)}
+.chart svg{width:100%;height:auto;display:block;overflow:visible}
+.chart text{fill:var(--quiet);font:12px var(--mono)}
+.chart .grid{stroke:#e2ebe6;stroke-dasharray:4 4}
+.chart .series{fill:none;stroke-width:2.5;stroke-linejoin:round;stroke-linecap:round}
+.legend{display:flex;gap:15px;align-items:center;font-size:12px;color:var(--quiet);flex-wrap:wrap}
+#series{margin-top:8px;gap:5px 14px}
+#series button{padding:1px 0;border:0;overflow-wrap:anywhere}
+#series i{display:inline-block;width:16px;height:3px;margin-right:6px;vertical-align:middle}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:var(--accent)}
+.warn{background:var(--gold)}.bad{background:var(--red)}.other{background:#94a5a0}
+.debtHead{display:flex;gap:8px;align-items:baseline;margin:14px 0 3px}
+.debtHead strong{font:600 28px var(--mono)}
+.track{height:11px;border-radius:4px;background:#edf1ef;display:flex;overflow:hidden;margin:10px 0 12px}
+.track span:first-child{background:#158071}.track span:last-child{background:#c5e7da}
+.row{padding:6px 0;color:var(--quiet)}
+.row b{font:600 15px var(--mono);color:var(--ink)}
+#debt .row:last-child{border-top:1px solid var(--stroke);margin-top:4px;padding-top:10px}
+#debt .urgent{color:var(--red)}
+#notice{margin-top:16px;padding:10px 14px;background:#fff1d9;border-radius:8px}
+table{width:100%;border-collapse:collapse;margin:16px 0 0;text-align:left}
+th{font-size:12px;letter-spacing:.04em;background:#f4f7f5;color:var(--quiet)}
+th,td{padding:11px 12px;border-bottom:1px solid #e5ece8;overflow-wrap:anywhere}
+td{font:13px var(--mono)}
+td:first-child{font-weight:600;max-width:240px}
+tbody tr:hover{background:#f8fbf9}
+.pill{font:600 11px var(--mono);border-radius:5px;padding:5px 9px;color:#465b55;background:#e9efee;display:inline-block}
+.PASS{color:#07614b;background:#dff4e9}
+.REVIEW{color:#85500a;background:#fff1d5}
+.BLOCKED,.FAIL{color:#a23628;background:#fbe6e2}
+.link{border:none;padding:5px;color:var(--accent);font-weight:600;font-size:13px}
+footer{margin-top:17px}
+footer button{padding:5px 10px;font-size:12px}
+button:disabled{opacity:.45;cursor:default}
+.empty{text-align:center;padding:45px 10px;color:var(--quiet)}
+dialog{width:min(490px,94vw);padding:24px;color:var(--ink);max-height:90vh}
+dialog::backdrop{background:#092b2599}
+dialog p{overflow-wrap:anywhere;font-family:var(--mono);margin:8px 0}
+dialog .row{border-top:1px solid var(--stroke);overflow-wrap:anywhere}
+dialog .row strong{margin-right:auto}
+dialog .row small{white-space:nowrap}
+.note{display:block;text-align:center;font-size:12px;margin-top:20px}
+@media(max-width:920px){.charts{grid-template-columns:1fr}.lead{align-items:flex-start;flex-direction:column}.cards{grid-template-columns:1fr 1fr}.card b{font-size:34px}.card{padding:14px 18px}th,td{padding:9px 6px}.chart{min-height:130px}}
+@media(max-width:720px){
+header .wrap{height:58px}.brand span{display:none}.meta{font-size:10px}.brand strong{font-size:16px}.brand{gap:6px}
+main.wrap{padding:20px 0}.cards,.charts{gap:10px;margin-bottom:10px}.cards{margin-top:15px}
+section{padding:16px}.card{padding:12px}.card b{font-size:27px}.card small{font-size:11px}.card span{font-size:13px}
+.tools{width:100%;display:grid;grid-template-columns:1fr 1fr}select{min-width:0;width:100%;font-size:13px;padding:8px}
+#state{width:120px}.legend{gap:9px}.chart{min-height:152px}
+thead{display:none}tbody,table,tr,td{display:block}
+tr{display:grid;grid-template-columns:1fr 1fr;gap:9px 14px;border-top:1px solid var(--stroke);padding:14px 0}
+td{border:0;padding:0;min-width:0;font-size:12px}td:before{content:attr(data-label);display:block;font:11px system-ui;color:var(--quiet);margin-bottom:3px}
+td:first-child{font-size:15px;grid-column:1/-1;max-width:none}td:first-child:before,td:last-child:before{display:none}.link{padding:0}td:last-child{display:flex;align-items:center}footer{font-size:12px}
+}
+@media print{header{background:#fff;color:var(--ink)}.meta{color:var(--quiet)}button{display:none}section,.card{break-inside:avoid}body{print-color-adjust:exact}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<div class="brand"><svg width="31" height="35" viewBox="0 0 32 36" aria-hidden="true"><path d="M16 2 30 7V17Q29 27 16 34Q3 27 2 17V7Z" stroke="#afe2ba" stroke-width="2" fill="none"/><path d="M9 22 16 10 23 22M13 19H19" fill="none" stroke="white" stroke-width="2.6" stroke-linejoin="round"/></svg><strong>AEGIS</strong><span>治理中心</span></div>
+<div class="meta" id="date"></div></div></header>
+<main class="wrap">
+<div class="bar lead"><div><h1 id="title"></h1><p id="scope"></p></div>
+<div class="tools"><select id="project" aria-label="选择项目"><option value="">全部项目</option></select>
+<select id="limit" aria-label="每个项目的运行范围"><option value="12">最近 12 次</option><option value="30">最近 30 次</option><option value="0">全部记录</option></select></div></div>
+<p id="notice" hidden></p>
+<div class="cards" id="metrics" aria-live="polite"></div>
+<div class="charts">
+<section><h2>质量趋势</h2><p>按完成时间排列，同一项目的发现数连线显示</p>
+<div id="trend" class="chart"></div>
+<div class="legend"><span><i class="dot"></i>通过</span><span><i class="dot warn"></i>需复核</span><span><i class="dot bad"></i>失败或阻断</span><span><i class="dot other"></i>其他</span></div><div class="legend" id="series"></div></section>
+<section><h2>技术债分析</h2><p id="debtScope"></p><div id="debt"></div></section>
+</div>
+<section><div class="bar"><h2>运行记录</h2><select id="state" aria-label="筛选门禁状态"><option value="">全部状态</option></select></div>
+<table><thead><tr><th>项目</th><th>完成时间</th><th>门禁</th><th>风险</th><th>发现数</th><th>覆盖项</th><th>用时</th><th>追踪</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="empty" id="empty" hidden>暂无符合条件的运行记录</div>
+<footer><span id="page"></span><div><button id="prev">上一页</button> <button id="next">下一页</button></div></footer>
+</section>
+<small class="note">离线快照 · 覆盖项按检查器与文件配对计数 · 历史记录仅供分析</small>
+</main>
+<dialog id="detail"><div class="bar"><h2>运行详情</h2><button id="close">关闭</button></div><div id="checks"></div></dialog>
+<script type="application/json" id="records">__SNAPSHOT__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), data=JSON.parse($("records").textContent);
+const node=(tag,text,cls)=>{const el=document.createElement(tag);if(text!=null)el.textContent=text;if(cls)el.className=cls;return el};
+const sum=(rows,k)=>rows.reduce((a,r)=>a+r[k],0);
+const pct=(x,y)=>y?(100*x/y).toFixed(1).replace(/\.0$/,"")+"%":"—";
+const stamp=(ts,year=false)=>{const d=new Date(ts),z=n=>String(n).padStart(2,"0");return (year?d.getFullYear()+"/":"")+z(d.getMonth()+1)+"/"+z(d.getDate())+" "+z(d.getHours())+":"+z(d.getMinutes())+":"+z(d.getSeconds())};
+const states=["PASS","REVIEW","FAIL","BLOCKED","UNKNOWN","SKIPPED"];
+const badge=s=>node("span",s,"pill "+s);
+$("title").textContent=data.title;
+$("date").textContent="快照  "+stamp(data.generated,true);
+for(const id of data.projects)$("project").add(new Option(id,id));
+for(const s of states)$("state").add(new Option(s,s));
+if(data.invalid){$("notice").hidden=false;$("notice").textContent="有 "+data.invalid+" 条记录无法读取，已从统计中排除。"}
+let selected=[],page=0;
+function card(label,value,caption){
+ const el=node("div",null,"card");el.append(node("span",label),node("b",value),node("small",caption));return el;
+}
+function debtPanel(latest){
+ const debts=latest.map(r=>r.debt).filter(Boolean), total=sum(debts,"debts_total"), resolved=sum(debts,"resolved_count");
+ $("debtScope").textContent="最近一次运行 · "+debts.length+" 个项目提供债务清单";
+ const el=$("debt");el.replaceChildren();
+ if(!debts.length){el.append(node("div","尚无已验证的技术债记录","empty"));return}
+ const head=node("div",null,"debtHead");head.append(node("strong",String(total-resolved)),node("small","项未解决 / 共 "+total+" 项"));
+ const track=node("div",null,"track");
+ for(const v of [total-resolved,resolved]){const part=node("span");part.style.width=total?100*v/total+"%":"0";track.append(part)}
+ el.append(head,track);
+ for(const [label,key] of [["已解决","resolved_count"],["逾期复核","overdue_review_count"],["检测到复发","reintroduction_detected_count"],["已过期例外","expired_exception_count"]]){
+  const row=node("div",null,"row"),v=sum(debts,key);row.append(node("span",label),node("b",v,v&&key!=="resolved_count"?"urgent":""));el.append(row)
+ }
+}
+function draw(){
+ const chart=$("trend");chart.replaceChildren();$("series").replaceChildren();
+ if(!selected.length){chart.textContent="暂无运行数据";return}
+ const width=Math.max(220,chart.clientWidth),h=205,left=34,right=16,bottom=171;
+ const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+ svg.setAttribute("viewBox","0 0 "+width+" "+h);svg.setAttribute("role","img");svg.setAttribute("aria-label","检查器发现数趋势");
+ function add(tag,attrs,text){
+  const e=document.createElementNS(svg.namespaceURI,tag);
+  for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);
+  if(text!=null)e.textContent=text;svg.append(e);return e
+ }
+ const series=selected.slice(0,60).reverse(),max=Math.max(4,Math.ceil(Math.max(...series.map(r=>r.findings))/4)*4);
+ const x=i=>left+(width-left-right)*(series.length===1 ? .5 : i/(series.length-1)),y=v=>bottom-(bottom-12)*v/max;
+ for(let i=0;i<=4;i++){
+  const yy=y(max*i/4);add("line",{x1:left,x2:width-right,y1:yy,y2:yy,class:"grid"});add("text",{x:left-9,y:yy+4,"text-anchor":"end"},max*i/4)
+ }
+ const groups=new Map();
+ series.forEach((r,i)=>{
+  if(!groups.has(r.project_id))groups.set(r.project_id,[]);
+  groups.get(r.project_id).push(x(i)+","+y(r.findings))
+ });
+ const palette=["#087666","#5165ac","#aa693a","#824f88","#5b8194","#60742d"];
+ for(const [id,points] of groups){
+  const pts=points.join(" "),color=groups.size===1?palette[0]:palette[data.projects.indexOf(id)%palette.length];
+  if(groups.size===1&&points.length>1)add("polygon",{points:left+","+bottom+" "+pts+" "+(width-right)+","+bottom,fill:"#e1f0e9",opacity:".65"});
+  add("polyline",{points:pts,class:"series",stroke:color});
+  if(groups.size>1){
+   const key=node("button"),line=node("i");line.style.background=color;
+   key.append(line,id);key.onclick=()=>{$("project").value=id;refresh()};$("series").append(key)
+  }
+ }
+ series.forEach((r,i)=>{
+  const color=({PASS:"#087666",BLOCKED:"#b74533",FAIL:"#b74533",REVIEW:"#d49735"})[r.overall_gate]||"#94a5a0";
+  const dot=add("circle",{cx:x(i),cy:y(r.findings),r:series.length>30?3:5,fill:color,stroke:"#fff","stroke-width":1.6});
+  const hint=document.createElementNS(svg.namespaceURI,"title");hint.textContent=r.project_id+" · "+stamp(r.generated_at)+" · "+r.findings+" 项 · "+r.overall_gate;dot.append(hint)
+ });
+ const ticks=Math.min(series.length,Math.max(2,Math.floor(width/95)));
+ for(let i=0;i<ticks;i++){
+  const j=ticks===1?0:Math.round(i*(series.length-1)/(ticks-1));
+  add("text",{x:x(j),y:196,"text-anchor":ticks===1?"middle":i===0?"start":i===ticks-1?"end":"middle"},stamp(series[j].generated_at).slice(
+    stamp(series[0].generated_at).slice(0,5)===stamp(series[series.length-1].generated_at).slice(0,5)?6:0, 14))
+ }
+ chart.append(svg)
+}
+function details(r){
+ const el=$("checks");el.replaceChildren(node("p",r.project_id+" · "+r.mode+" · "+r.overall_gate),node("p",r.run_id));
+ if(r.test_scope_gaps) el.append(node("p",r.test_scope_gaps+" 个模块的测试范围未确认。请核对资产报告中的测试目录。文件覆盖率仅统计已声明的范围。"));
+ for(const check of r.checkers){
+  const row=node("div",null,"row");row.append(node("strong",check.id),node("small",check.findings+" 项发现"),badge(check.state));el.append(row)
+ }
+ $("detail").showModal()
+}
+function table(){
+ const list=selected.filter(r=>!$("state").value||r.overall_gate===$("state").value),size=8;
+ const body=$("rows");body.replaceChildren();$("empty").hidden=!!list.length;
+ const labels=[...document.querySelectorAll("th")].map(x=>x.textContent);
+ for(const r of list.slice(page*size,(page+1)*size)){
+  const tr=node("tr"),btn=node("button","详情 ↗","link");btn.onclick=()=>details(r);
+  const cells=[r.project_id,stamp(r.generated_at),badge(r.overall_gate),r.risk_tier,r.findings,r.expected?r.covered+" / "+r.expected:"—",r.elapsed_ms+" ms",btn];
+  cells.forEach((v,i)=>{const cell=node("td");cell.dataset.label=labels[i];cell.append(v);tr.append(cell)});body.append(tr)
+ }
+ $("page").textContent="共 "+list.length+" 次 · 第 "+(page+1)+" / "+Math.max(1,Math.ceil(list.length/size))+" 页";
+ $("prev").disabled=page===0;$("next").disabled=(page+1)*size>=list.length
+}
+function refresh(){
+ const id=$("project").value,limit=Number($("limit").value),seen=new Map(),latest=[];
+ selected=data.runs.filter(r=>{
+  if(id&&id!==r.project_id)return false;
+  const count=seen.get(r.project_id)||0;if(!count)latest.push(r);seen.set(r.project_id,count+1);
+  return !limit||count<limit
+ });
+ const total=selected.length,passes=selected.filter(r=>r.overall_gate==="PASS").length;
+ const covered=sum(selected,"covered"),expected=sum(selected,"expected");
+ const failures=selected.filter(r=>["BLOCKED","FAIL","UNKNOWN"].includes(r.overall_gate)).length;
+ $("scope").textContent=(id?1:data.projects.length)+" 个项目 · "+total+" 次运行 · "+(data.archived?"含已归档记录":"仅活动记录")+(total>60?" · 图表显示最近 60 次":"");
+ $("metrics").replaceChildren(card("门禁通过率",pct(passes,total),passes+" / "+total+" 次通过"),
+ card("文件覆盖率",pct(covered,expected),covered+" / "+expected+" 个应扫项"),
+ card("异常运行",total?failures:"—","失败、阻断或未知"),
+ card("最新发现数",total?sum(latest,"findings"):"—",latest.length+" 个项目最近一次合计"));
+ debtPanel(latest);draw();page=0;table()
+}
+$("project").onchange=$("limit").onchange=refresh;
+$("state").onchange=()=>{page=0;table()};
+$("close").onclick=()=>$("detail").close();
+$("prev").onclick=()=>{page--;table()};$("next").onclick=()=>{page++;table()};
+window.addEventListener("resize",draw);refresh();
+</script>
+</body>
+</html>

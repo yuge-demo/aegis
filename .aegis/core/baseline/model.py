@@ -46,7 +46,7 @@ BASELINE_SCHEMA_VERSION = 1
 # The legacy combined arch+asset baseline format. Recognized and flagged ONLY;
 # never auto-migrated in P2-E.2 (task §5; migration is P2-E.3).
 LEGACY_BASELINE_VERSION = "0.3.0-draft"
-AEGIS_VERSION = "1.1.0"
+AEGIS_VERSION = "2.0.0"
 
 # Lifecycle transition labels (task §7). These are SCAN comparison states, computed
 # by the Compare Engine — distinct from formal baseline acceptance.

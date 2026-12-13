@@ -46,6 +46,7 @@ from core.engine.registry import full_registry, CheckerRegistry  # noqa: E402
 from core.engine.result import GateState  # noqa: E402
 from core.engine.artifact import verify_artifact  # noqa: E402
 from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
+from core.engine.runtime_paths import RUNS_ROOT  # noqa: E402
 from core.engine.approval import AI_PRINCIPAL  # noqa: E402
 import trust_fixtures as tf  # noqa: E402
 
@@ -83,8 +84,11 @@ def write_cross_mapper(root: Path, rel: str, namespace: str, table: str):
 
 
 def git(root: Path, *args):
-    return subprocess.run(["git", *args], cwd=str(root),
-                          capture_output=True, text=True)
+    # The initial fixture commit has a scoped identity. Follow-up commits need
+    # one too, including on runners without user configuration or a mail domain.
+    return subprocess.run(["git", "-c", "user.name=AEGIS Fixture",
+                           "-c", "user.email=fixture@example.invalid", *args],
+                          cwd=str(root), capture_output=True, text=True, check=True)
 
 
 def appr(prop):
@@ -138,7 +142,8 @@ class Fixture1CleanNewProject(_Fixture):
         rc, j, out, err = run_cli(self.root, cfg)
         self.assertEqual(rc, 0, err[:400])
         for cid in CORE_FOUR:
-            rel = ARTIFACT_RELPATHS[cid]
+            rel = j["evidence"]["artifacts"][cid]
+            self.assertEqual(rel, f"{RUNS_ROOT}/{j['run_id']}/{ARTIFACT_RELPATHS[cid]}")
             art_path = self.root / rel
             self.assertTrue(art_path.is_file(), f"{cid} artifact not at {rel}")
             art = json.loads(art_path.read_text(encoding="utf-8"))
@@ -337,7 +342,7 @@ class Fixture4FaultInjection(_Fixture):
         cfg = self.build(debt=False)
         start = time.time()
         res = run_governance(cfg)
-        rel = ARTIFACT_RELPATHS["arch"]
+        rel = res.evidence["artifacts"]["arch"]
         (self.root / rel).unlink()
         art, issues = verify_artifact(self.root, rel, run_id=res.run_id,
                                       project_id=PID, checker_id="arch",
@@ -349,7 +354,7 @@ class Fixture4FaultInjection(_Fixture):
         cfg = self.build(debt=False)
         start = time.time()
         res = run_governance(cfg)
-        rel = ARTIFACT_RELPATHS["arch"]
+        rel = res.evidence["artifacts"]["arch"]
         art_path = self.root / rel
         art = json.loads(art_path.read_text(encoding="utf-8"))
         art["run_id"] = "forged-run-id"

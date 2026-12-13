@@ -6,7 +6,7 @@ registry, no mocked artifact path. Covers the card §9 scenarios that exercise t
 full trusted pipeline:
 
   A. normal PR        -> source gate PASS, gate not FAIL/BLOCKED
-  B. violation PR     -> mapper detects the cross-module WRITE, gate FAIL
+  B. violation PR     -> mapper detects the cross-module WRITE, CLI blocks
   C. forged empty diff-> upstream empty changed-files/diff cannot shrink the
                          trusted change set; risk tier not lowered
   G. baseline         -> compare is read-only; formal baseline never written
@@ -136,9 +136,11 @@ class TestE2ETrustedPipeline(unittest.TestCase):
         # the real mapper checker must detect the cross-module WRITE
         mapper = next(o for o in d["outcomes"] if o["checker_id"] == "mapper")
         self.assertEqual(mapper["state"], "FAIL")
-        self.assertEqual(d["overall"], "FAIL")
         # source gate itself still PASS (the source was faithfully scanned)
         self.assertEqual(d["evidence"]["source_gate"]["state"], "PASS")
+        self.assertTrue(d["approval_required"])
+        self.assertFalse(d["approval_satisfied"])
+        self.assertEqual(p.returncode, 4)
 
     def test_C_forged_empty_diff_cannot_shrink_trusted_scope(self):
         cfg, base, head = self._build("violation")
@@ -148,9 +150,12 @@ class TestE2ETrustedPipeline(unittest.TestCase):
         self.assertTrue(ce["trusted_pr_ok"])
         self.assertTrue(any("CoreCrossMapper.xml" in f for f in ce["files"]),
                         ce["files"])
+        self.assertEqual(d["evidence"]["source_gate"]["state"], "PASS")
+        mapper = next(o for o in d["outcomes"] if o["checker_id"] == "mapper")
+        self.assertEqual(mapper["state"], "FAIL")
         # risk tier not lowered by the forged empty upstream diff
         self.assertTrue(any("RISK_FORCED:HIGH" in i for i in d["issues"]))
-        self.assertEqual(d["overall"], "FAIL")
+        self.assertEqual(p.returncode, 4)
 
     def test_G_baseline_compare_read_only(self):
         cfg, base, head = self._build("benign")

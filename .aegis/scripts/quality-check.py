@@ -232,6 +232,27 @@ def _evaluate(cfg, settings: dict, registry_path: Path) -> dict:
                 f"exist for this logic; {group['heuristic']}",
                 related=("UER-06",), **group))
 
+    # ---- EQ-17 Reuse Before Create: cross-class duplicate private helpers ----
+    phd = settings["private_helper_dup"]
+    helper_groups = []
+    if phd["enabled"]:
+        helper_groups, phd_stats = qduplication.find_duplicate_private_helpers(
+            files, min_arity=phd["min_arity"])
+        report["metrics"]["private_helper_dup_stats"] = phd_stats
+        report["metrics"]["private_helper_dup_groups"] = len(helper_groups)
+        for group in helper_groups:
+            locations = ", ".join(
+                f"{loc['file']}:{loc['start_line']}"
+                for loc in group["locations"])
+            findings.append(_finding(
+                "DUPLICATE_HELPER", "EQ-17", phd["severity"],
+                f"private helper '{group['helper']}' defined in "
+                f"{group['class_count']} classes "
+                f"({', '.join(group['classes'])}): {locations} — reuse the "
+                f"existing one, sink it into a shared owner, or state why a "
+                f"new copy is needed; {group['heuristic']}",
+                related=("EQ-05",), **group))
+
     functions_analyzed = 0
     high_complexity = 0
     max_density = 0.0
@@ -332,6 +353,17 @@ def _evaluate(cfg, settings: dict, registry_path: Path) -> dict:
         report["baseline"]["path"] = str(baseline_path)
         fingerprint = qbaseline.settings_fingerprint(settings)
         head = history.head if history is not None else None
+        # A scheduled or dual-root scan may fail after this checker finishes.
+        # Only a standalone maintenance scan owns the project's trend snapshot.
+        isolated = cfg.runtime_root is not None or cfg.source_root is not None or bool(os.getenv("AEGIS_RUN_ID"))
+
+        def advance(action: str, preview: str) -> None:
+            if isolated:
+                report["baseline"]["action"] = preview
+            else:
+                qbaseline.save_baseline(baseline_path, report["metrics"], fingerprint, head)
+                report["baseline"]["action"] = action
+
         prior, error = qbaseline.load_baseline(baseline_path)
         if error is not None:
             findings.append(_unknown(
@@ -340,20 +372,15 @@ def _evaluate(cfg, settings: dict, registry_path: Path) -> dict:
                 f"baseline was preserved, not overwritten; fail-closed"))
             report["baseline"]["action"] = "unavailable"
         elif prior is None:
-            qbaseline.save_baseline(baseline_path, report["metrics"],
-                                    fingerprint, head)
-            report["baseline"]["action"] = "established"
+            advance("established", "would_establish")
         elif prior.get("settings_fingerprint") != fingerprint:
             findings.append(_finding(
                 "BASELINE_SETTINGS_CHANGED", "EQ-12", SEVERITY_ADVISORY,
                 "quality registry settings changed since the baseline was "
-                "captured; metrics are not comparable across thresholds — "
-                "baseline re-established from the current scan",
+                "captured; metrics are not comparable across thresholds",
                 previous_fingerprint=prior.get("settings_fingerprint"),
                 current_fingerprint=fingerprint))
-            qbaseline.save_baseline(baseline_path, report["metrics"],
-                                    fingerprint, head)
-            report["baseline"]["action"] = "reestablished"
+            advance("reestablished", "would_reestablish")
         else:
             regressions = qbaseline.compare_metrics(
                 report["metrics"], prior["metrics"], bl["tolerance"])
@@ -370,9 +397,7 @@ def _evaluate(cfg, settings: dict, registry_path: Path) -> dict:
                         **regression))
                 report["baseline"]["action"] = "kept"
             else:
-                qbaseline.save_baseline(baseline_path, report["metrics"],
-                                        fingerprint, head)
-                report["baseline"]["action"] = "updated"
+                advance("updated", "would_update")
 
     # ---- status --------------------------------------------------------------
     if any(f["classification"] == "UNKNOWN" for f in findings):

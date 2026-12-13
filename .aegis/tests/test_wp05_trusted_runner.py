@@ -249,10 +249,28 @@ class TestProtectedStoreChecks(_Base):
         self.assertEqual(cm.exception.code, tr.BUNDLE_IN_PROJECT)
 
     def test_workdir_in_project_rejected(self):
+        wd = self.proj / "wd"
         with self.assertRaises(tr.TrustRunnerError) as cm:
             tr.prepare_local_run(self.approvers, project_root=self.proj,
-                                 workdir=self.proj / "wd", secret=self.secret)
+                                 workdir=wd, secret=self.secret)
         self.assertEqual(cm.exception.code, tr.WORKDIR_IN_PROJECT)
+        self.assertFalse(wd.exists())
+
+    def test_new_protected_dirs_are_private_with_group_writable_umask(self):
+        previous = os.umask(0o002)
+        try:
+            wd = self.ext / "work"
+            tr.prepare_local_run(self.approvers, project_root=self.proj,
+                                 workdir=wd, secret=self.secret)
+            bundle = self.ext / "keys" / "public.json"
+            tr.write_protected_bundle(self.bundle(), bundle, self.proj)
+            store = self.ext / "journal" / "ledger.db"
+            ledger = tr.init_protected_ledger(store, self.proj)
+            ledger._close()
+            for path in (wd, bundle.parent, store.parent):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+        finally:
+            os.umask(previous)
 
     def test_ledger_dir_group_writable_rejected(self):
         d = self.ext / "gw"
@@ -455,7 +473,7 @@ class TestDiagnosticsSecretSafety(_Base):
         # Defence in depth: a protected value embedded in a reported path is
         # still scrubbed from every string leaf.
         d = self.ext / self.secret
-        d.mkdir()
+        d.mkdir(mode=0o700)
         b = self.bundle(ledger_path=d / "ledger.db")
         p = tr.write_protected_bundle(b, d / "bundle.json", self.proj)
         env = tr.build_injection_env(b, self.secret, bundle_file=p,

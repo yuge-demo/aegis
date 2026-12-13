@@ -1,7 +1,7 @@
 """Single authoritative Checker Artifact Contract path map (WP-01).
 
 One source of truth for WHERE each checker writes its artifact. Consumed by:
-  * the registry (scheduler quarantine / verify path),
+  * the registry (scheduler verification within the reserved run directory),
   * the production checker scripts (their ARTIFACT_RELPATH write target),
   * the finding normalizer / baseline consumers (read path).
 
@@ -12,11 +12,10 @@ former registry mis-declarations (arch-scan.json / assets/asset-scan.json /
 health/health-scan.json) that never matched any production output and caused
 ARTIFACT_MISSING -> BLOCKED on the real Java + MyBatis main chain.
 
-Every path is rooted at ``.aegis/assessments/`` and validated for containment
-(no absolute path, no ``..`` traversal). Migration: the legacy mis-declared paths
-are recorded in LEGACY_DECLARED_RELPATHS for recognition only — they are never
-silently read as authoritative; a stale artifact at a legacy path is quarantined
-and the canonical path is required.
+Every path is rooted at ``.aegis/assessments/`` relative to the checker's runtime
+root. The engine qualifies these names with the run directory for external
+consumers. The legacy mis-declared paths in LEGACY_DECLARED_RELPATHS are for
+recognition only and never used as fallback evidence.
 """
 
 from __future__ import annotations
@@ -25,6 +24,7 @@ from pathlib import PurePosixPath
 from typing import Dict
 
 ASSESSMENTS_ROOT = ".aegis/assessments"
+LEGACY_ASSET_RELPATH = f"{ASSESSMENTS_ROOT}/architecture/p3a-scan.json"
 
 # checker_id -> canonical artifact relpath (the REAL production write path).
 ARTIFACT_RELPATHS: Dict[str, str] = {

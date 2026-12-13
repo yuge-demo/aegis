@@ -1,5 +1,9 @@
 # INSTALLATION.md — AEGIS v1.0.0
 
+> This page records the original v1.0 installation. For the current checkout,
+> use the [v1.1 installer and hook guide](docs/install.md). The v1.1 CLI needs
+> the complete `.aegis/` core, including the Python modules and schema.
+
 ## Prerequisites
 
 - Python 3.9+
@@ -81,6 +85,18 @@ Populate these files with your project's actual module structure, architecture r
 chmod +x scripts/hooks/pre-commit
 ln -sf ../../scripts/hooks/pre-commit .git/hooks/pre-commit
 ```
+
+Check the effective hook location with `git config --show-origin --get core.hooksPath`.
+If a hook dispatcher is configured there, wire it to call the installed AEGIS
+pre-commit hook for the project and propagate its result. Verify this with an
+actual commit attempt in a disposable clone. A failing check, untrustworthy
+evidence, or missing required approval must leave `HEAD` unchanged.
+
+The `aegis.py run --json` response includes `overall` and `exit_code`. Missing
+approval produces `BLOCKED` and exit `4`. A `BLOCKED` or `UNKNOWN` result without
+an approval blocker exits `3`. An incremental local hook and a full protected
+CI gate evaluate different scopes. Use a required check at the remote merge
+boundary to enforce the full result.
 
 ## Step 5: Verify
 

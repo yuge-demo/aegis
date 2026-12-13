@@ -187,6 +187,7 @@ class TestSchedulerFailClosed(unittest.TestCase):
             "import json,os,sys\n"
             f"sys.path.insert(0, {aegis!r})\n"
             "from core.engine.artifact import stamp_artifact\n"
+            "os.chdir(os.environ['AEGIS_RUNTIME_ROOT'])\n"
             f"os.makedirs({directory!r},exist_ok=True)\n"
             f"d = {{'execution_status':'COMPLETED','summary':{{'scanned_files':{scanned}}},'findings':[]}}\n"
             "d = stamp_artifact(d, run_id=os.environ.get('AEGIS_RUN_ID',''),\n"

@@ -359,14 +359,39 @@ def _load_cfg(config_path):
     return cfgres.config, None
 
 
-def _proposal_path(cfg, baseline_id):
-    from core.engine.runtime_paths import runtime_dir, STATE_ROOT
-    return runtime_dir(cfg.project_root, f"{STATE_ROOT}/baseline-proposals/{cfg.project_id}") / f"{baseline_id}.yaml"
+def _proposal_path(cfg, run_id):
+    from core.engine.runtime_paths import run_directory
+    return run_directory(cfg.artifact_root, run_id) / "baseline-proposal.yaml"
 
 
-def _baseline_path(cfg):
-    return cfg.governance.baseline_path or os.path.join(
-        cfg.project_root, ".aegis", "assessments", "architecture", "baseline.yaml")
+def _load_cli_proposal(cfg, proposal_path):
+    """Keep project records readable and accept only run-bound external proposals."""
+    from core import baseline as B
+    from core.engine.runtime_paths import RUNS_ROOT, validate_export_path
+
+    def invalid(code, message):
+        issue = B.BaselineIssue("PATH", code, "proposal_path", message)
+        return B.ProposalLoadResult(B.PROPOSAL_LOAD_CORRUPT, None, (issue,))
+
+    path = Path(os.path.abspath(proposal_path))
+    root = cfg.project_root
+    run_id = None
+    try:
+        validate_export_path(cfg, path)
+        if path.is_relative_to(cfg.artifact_root / RUNS_ROOT) and path.name == "baseline-proposal.yaml":
+            run_id = path.parent.name
+            if path != _proposal_path(cfg, run_id) or path.is_symlink():
+                return invalid("GOVERNANCE_PATH_ESCAPE", "not a project or run proposal")
+            root = path.parent
+        if not path.is_relative_to(root) or not Path(proposal_path).resolve().is_relative_to(root.resolve()):
+            return invalid("GOVERNANCE_PATH_ESCAPE", "proposal outside its trusted directory")
+    except (OSError, ValueError, RuntimeError) as exc:
+        return invalid("PROPOSAL_PATH_INVALID", type(exc).__name__)
+    result = B.load_proposal(path, expected_project_id=cfg.project_id, project_root=str(root))
+    if result.ok and run_id is not None:
+        if result.proposal.source_run_id != run_id or result.proposal.scan_id != run_id:
+            return invalid("PROPOSAL_RUN_MISMATCH", "proposal belongs to another scan")
+    return result
 
 
 def _trust(cfg):
@@ -401,17 +426,23 @@ def propose_baseline(config_path=None, baseline_id="baseline", proposal_out=None
     if err:
         _emit({"command": "propose", **err}); return 2
     from core.engine.baseline_stage import propose_from_real_scan
-    existing = None
-    bres = B.load_baseline(_baseline_path(cfg), expected_project_id=cfg.project_id,
-                           project_root=str(cfg.project_root))
-    if bres.ok:
-        existing = bres.snapshot
+    from core.engine.runtime_paths import validate_export_path
     scripts_dir = os.path.dirname(os.path.abspath(__file__))
     prop, issues = propose_from_real_scan(cfg, baseline_id=baseline_id,
-                                          scripts_dir=scripts_dir, existing=existing)
-    out = Path(proposal_out) if proposal_out else _proposal_path(cfg, baseline_id)
-    sealed = B.save_proposal(prop, out)
+                                          scripts_dir=scripts_dir)
+    if issues or prop is None:
+        _emit({"command": "propose", "status": "BLOCKED", "issues": issues, "ok": False})
+        return 3
+    try:
+        out = Path(proposal_out) if proposal_out else _proposal_path(cfg, prop.source_run_id)
+        validate_export_path(cfg, out)
+        sealed = B.save_proposal(prop, out)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _emit({"command": "propose", "status": "BLOCKED", "ok": False,
+               "issues": [f"PROPOSAL_WRITE_FAILED:{type(exc).__name__}"]})
+        return 3
     _emit({"command": "propose", "status": "PROPOSED", "proposal_path": str(out),
+           "parent_revision": sealed.parent_revision, "parent_digest": sealed.parent_digest,
            "proposal_digest": sealed.proposal_digest, "statistics": dict(sealed.statistics),
            "findings": len(sealed.findings), "issues": issues, "ok": True})
     return 0
@@ -427,11 +458,10 @@ def review_proposal_cli(config_path=None, proposal_path=None, action="submit",
         _emit({"command": "review", **err}); return 2
     if not proposal_path:
         _emit({"command": "review", "status": "ERROR", "reason": "NO_PROPOSAL_PATH", "ok": False}); return 2
-    res = B.load_proposal(proposal_path, expected_project_id=cfg.project_id,
-                          project_root=str(cfg.project_root))
+    res = _load_cli_proposal(cfg, proposal_path)
     if res.status != B.PROPOSAL_LOAD_OK:
         _emit({"command": "review", "status": "NOT_COMPARABLE", "reason": res.status,
-               "issues": list(res.issues), "ok": False}); return 2
+               "issues": [i.to_dict() for i in res.issues], "ok": False}); return 2
     prop = res.proposal
     try:
         if action == "reject":
@@ -461,11 +491,10 @@ def approve_proposal_cli(config_path=None, proposal_path=None, approval_path=Non
         _emit({"command": "approve", **err}); return 2
     if not proposal_path:
         _emit({"command": "approve", "status": "ERROR", "reason": "NO_PROPOSAL_PATH", "ok": False}); return 2
-    res = B.load_proposal(proposal_path, expected_project_id=cfg.project_id,
-                          project_root=str(cfg.project_root))
+    res = _load_cli_proposal(cfg, proposal_path)
     if res.status != B.PROPOSAL_LOAD_OK:
         _emit({"command": "approve", "status": "NOT_COMPARABLE", "reason": res.status,
-               "issues": list(res.issues), "ok": False}); return 2
+               "issues": [i.to_dict() for i in res.issues], "ok": False}); return 2
     ctx, tr, led, policy = _trust(cfg)
     if not ctx.ok:
         _emit({"command": "approve", "status": "BLOCKED", "reason": "APPROVAL_TRUST_UNAVAILABLE",
@@ -486,33 +515,42 @@ def approve_proposal_cli(config_path=None, proposal_path=None, approval_path=Non
     return 0
 
 
-def apply_proposal_cli(config_path=None, proposal_path=None, actor="human"):
+def apply_proposal_cli(config_path=None, proposal_path=None, actor="human", *, recover=False):
     """APPLY (card D): only a validly-approved Proposal becomes a formal Baseline.
     Atomic write; preserves historical versions; records approval + source artifact;
     prevents duplicate apply; on failure the existing baseline is not corrupted."""
     B, L, _, _ = _aegis_core()
+    from core.engine.runtime_paths import formal_baseline_path
+    command = "recover" if recover else "apply"
     cfg, err = _load_cfg(config_path)
     if err:
-        _emit({"command": "apply", **err}); return 2
+        _emit({"command": command, **err}); return 2
     if not proposal_path:
-        _emit({"command": "apply", "status": "ERROR", "reason": "NO_PROPOSAL_PATH", "ok": False}); return 2
-    res = B.load_proposal(proposal_path, expected_project_id=cfg.project_id,
-                          project_root=str(cfg.project_root))
+        _emit({"command": command, "status": "ERROR", "reason": "NO_PROPOSAL_PATH", "ok": False}); return 2
+    res = _load_cli_proposal(cfg, proposal_path)
     if res.status != B.PROPOSAL_LOAD_OK:
-        _emit({"command": "apply", "status": "NOT_COMPARABLE", "reason": res.status,
-               "issues": list(res.issues), "ok": False}); return 2
+        _emit({"command": command, "status": "NOT_COMPARABLE", "reason": res.status,
+               "issues": [i.to_dict() for i in res.issues], "ok": False}); return 2
     ctx, tr, led, policy = _trust(cfg)
     if not ctx.ok:
-        _emit({"command": "apply", "status": "BLOCKED", "reason": "APPROVAL_TRUST_UNAVAILABLE",
+        _emit({"command": command, "status": "BLOCKED", "reason": "APPROVAL_TRUST_UNAVAILABLE",
                "provenance": ctx.provenance, "ok": False}); return 2
-    bp = _baseline_path(cfg)
+    bp = formal_baseline_path(cfg)
     result = B.apply_proposal(res.proposal, baseline_path=bp, project_root=str(cfg.project_root),
-                              acting_principal=actor, trust_root=tr, ledger=led, policy=policy)
+                              acting_principal=actor, trust_root=tr, ledger=led, policy=policy, recover=recover)
     if not result.ok:
-        _emit({"command": "apply", "status": "FAILED", "issues": list(result.issues), "ok": False}); return 2
-    upd = B.mark_applied(res.proposal, result)
-    B.save_proposal(upd, proposal_path)
-    _emit({"command": "apply", "status": "APPLIED", "baseline_revision": result.baseline_revision,
+        status = "RECOVERY_REQUIRED" if "BASELINE_RECOVERY_REQUIRED" in result.issues else "FAILED"
+        _emit({"command": command, "status": status, "issues": list(result.issues), "ok": False})
+        return 2
+    try:
+        B.save_proposal(B.mark_applied(res.proposal, result), proposal_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _emit({"command": command, "status": "RECOVERY_REQUIRED", "ok": False,
+               "baseline_revision": result.baseline_revision, "baseline_digest": result.baseline_digest,
+               "issues": [f"PROPOSAL_MARK_FAILED:{type(exc).__name__}", "BASELINE_RECOVERY_REQUIRED"]})
+        return 2
+    _emit({"command": command, "status": "APPLIED", "baseline_revision": result.baseline_revision,
+           "baseline_digest": result.baseline_digest, "parent_digest": result.parent_digest,
            "baseline_path": str(bp), "backup_path": result.backup_path,
            "evidence_path": result.evidence_path, "ok": True})
     return 0
@@ -693,19 +731,21 @@ if __name__ == "__main__":
     elif cmd == "approve":
         sys.exit(approve_proposal_cli(opts.get("config"), opts.get("proposal"),
                                       opts.get("approval"), opts.get("actor", "human")))
-    elif cmd == "apply":
-        sys.exit(apply_proposal_cli(opts.get("config"), opts.get("proposal"), opts.get("actor", "human")))
+    elif cmd in ("apply", "recover"):
+        sys.exit(apply_proposal_cli(opts.get("config"), opts.get("proposal"), opts.get("actor", "human"),
+                                    recover=cmd == "recover"))
     elif cmd == "test":
         test_eight_scenarios()
         sys.exit(0)
     else:
-        print("Usage: python3 baseline-check.py [init|compare|propose|review|approve|apply|test] [options]")
+        print("Usage: python3 baseline-check.py [init|compare|propose|review|approve|apply|recover|test] [options]")
         print("  init     - APPROVAL_REQUIRED (no formal write; AD-2 init flow is `propose`)")
         print("  compare  - Read-only lifecycle compare; needs --config and --manifest.")
         print("             Missing/corrupt/legacy/untrusted input exits non-zero, never PASS.")
         print("  propose  - Generate a Baseline Proposal from the real scan (--config, --baseline-id, --out)")
         print("  review   - submit|reject|adjust a proposal (--config, --proposal, --action, --actor, --adjust JSON)")
         print("  approve  - Trusted HUMAN approval (--config, --proposal, --approval PATH, --actor)")
+        print("  recover  - Resume the same interrupted publication (--config, --proposal, --actor)")
         print("  apply    - Apply an approved proposal to the formal baseline (--config, --proposal, --actor)")
         print("  test     - Run legacy 8-scenario test matrix")
         sys.exit(2)

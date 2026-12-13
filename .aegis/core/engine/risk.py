@@ -28,7 +28,10 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..finding.identity import canonical_json
 from ..loader import RegistryParseError, load_yaml_file
-from .runtime_paths import is_runtime_output
+from .artifact import runtime_base
+from .artifact_paths import ARTIFACT_RELPATHS
+from .runtime_paths import RUNS_ROOT, is_runtime_output
+from .static_assertions import TEST_SCRIPT_PATH, verified_expectations
 
 
 class RiskTier:
@@ -176,13 +179,14 @@ _SQL_DESTRUCTIVE = re.compile(r"\b(DROP\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TAB
 _MIGRATION_PATH = re.compile(r"(migration|flyway|liquibase|changelog|/db/|schema\.sql)", re.I)
 _AUTH_PATH = re.compile(r"(security|auth|permission|rbac|acl|login|credential|shiro|jwt)", re.I)
 _AUTH_DIFF = re.compile(r"(@PreAuthorize|@Secured|SecurityConfig|permitAll|hasRole|hasAuthority|"
-                        r"password|secret|token|AuthenticationManager|@PermitAll)", re.I)
+                        r"AuthenticationManager|@PermitAll|"
+                        r"\b(password|secret)\s*[=:]|\btoken\s*=)", re.I)
 _SECURITY_DISABLE = re.compile(r"(permitAll|csrf\(\)\.disable|security\.enabled\s*[:=]\s*false|"
                                r"@PermitAll|disableSecurity|cors\(\)\.disable)", re.I)
 _CONTRACT_PATH = re.compile(r"(/api/|/dto/|controller|contract|/event/|\.proto|openapi|swagger|"
                             r"/feign/|/rpc/|resources?/.*\.ya?ml)", re.I)
 _CONTRACT_DIFF = re.compile(r"(@RequestMapping|@GetMapping|@PostMapping|@PutMapping|@DeleteMapping|"
-                            r"\binterface\s+\w+|@PathVariable|@RequestBody|message\s+\w+\s*\{|"
+                            r"\binterface\s+\w+|@PathVariable|@RequestParam|@RequestBody|@PatchMapping|message\s+\w+\s*\{|"
                             r"\brpc\s+\w+|service\s+\w+\s*\{)", re.I)
 _DEP_MANIFEST = re.compile(r"(pom\.xml|package\.json|build\.gradle|go\.mod|requirements\.txt|"
                            r"Cargo\.toml|build\.gradle\.kts|pyproject\.toml)$", re.I)
@@ -190,10 +194,62 @@ _DEP_DIFF = re.compile(r"(<version>|\"version\"|implementation\s|api\s|dependenc
                        r"require\(|^\s*[\w.-]+\s*=\s*\"?\d)", re.I | re.M)
 _SENSITIVE = re.compile(r"(pii|personal_data|id_card|idcard|bank_account|salary|medical|gdpr|"
                         r"confidential|regulated|encrypt)", re.I)
-_PRIVILEGE = re.compile(r"\b(GRANT|REVOKE|CREATE\s+ROLE|ALTER\s+ROLE|superuser|chmod\s+777|"
-                        r"ADMIN|root\s*privilege)\b", re.I)
+_PRIVILEGE = re.compile(r"\b(GRANT\s+[^\n]+\s+TO|REVOKE\s+[^\n]+\s+FROM|"
+                        r"(?:CREATE|ALTER)\s+ROLE|SUPERUSER|chmod\s+777|root\s*privilege)\b", re.I)
 _IRREVERSIBLE = re.compile(r"(rm\s+-rf|DROP\s+DATABASE|deploy\s+--prod|production\s+release|"
                            r"publish\s+-- irreversible|force\s+push|git\s+push\s+--force)", re.I)
+_DOC_PATH = re.compile(r"\.(?:md|markdown|rst|adoc|txt)$", re.I)
+_CONTROLLER_PATH = re.compile(r"controller.*\.java$", re.I)
+_PUBLIC_METHOD = re.compile(r"(?m)^\s*public\s+(?:[\w<>.,?\[\] ]+\s+)?\w+\s*\(")
+
+
+_HUNK_RANGE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+AssertionLines = Dict[Tuple[str, str], Dict[int, Tuple[str, str]]]
+
+
+def _changed_content(diff: str, verified: Optional[AssertionLines] = None) -> Tuple[str, str, str, set]:
+    """Return changed lines, added lines, proof-filtered lines and paths."""
+    if not any(line.startswith("diff --git ") for line in diff.splitlines()):
+        return diff, diff, diff, set()
+    changes = []
+    added = []
+    assertion_aware = []
+    observed_paths = set()
+    in_hunk = False
+    paths = {"-": "", "+": ""}
+    positions: Dict[str, int] = {}
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            paths = {"-": "", "+": ""}
+        elif not in_hunk and line.startswith(("--- ", "+++ ")):
+            name = line[4:].split("\t", 1)[0].strip('"')
+            if name != "/dev/null":
+                paths[line[0]] = name[2:] if name.startswith(("a/", "b/")) else name
+        elif line.startswith("@@ "):
+            in_hunk = True
+            observed_paths.update(path for path in paths.values() if path)
+            match = _HUNK_RANGE.match(line)
+            positions = {"-": int(match[1]), "+": int(match[2])} if match else {}
+        elif in_hunk and line.startswith(" "):
+            for side in positions:
+                positions[side] += 1
+        elif in_hunk and line.startswith(("+", "-")):
+            side, content = line[0], line[1:]
+            number = positions.get(side, 0)
+            if side in positions:
+                positions[side] += 1
+            path = paths[side]
+            if (_DOC_PATH.search(path) or path in ARTIFACT_RELPATHS.values()
+                    or path.startswith((".aegis/state/", ".aegis/evidence/"))):
+                continue
+            if not content.lstrip().startswith(("//", "/*", "*", "<!--")):
+                changes.append(content)
+                entry = (verified or {}).get((side, path), {}).get(number)
+                assertion_aware.append(entry[1] if entry and entry[0] == content else content)
+                if side == "+":
+                    added.append(content)
+    return "\n".join(changes), "\n".join(added), "\n".join(assertion_aware), observed_paths
 
 
 def _module_of(path: str, modules: Optional[Iterable[Any]]) -> Optional[str]:
@@ -215,7 +271,10 @@ def _module_of(path: str, modules: Optional[Iterable[Any]]) -> Optional[str]:
 
 def identify_change_risk(changed_files: Optional[Iterable[str]] = None,
                          diff_text: str = "",
-                         modules: Optional[Iterable[Any]] = None) -> Dict[str, Any]:
+                         modules: Optional[Iterable[Any]] = None, *,
+                         diff_parts: Optional[Iterable[str]] = None,
+                         verified_local_assertions: Optional[Tuple[str, AssertionLines]] = None,
+                         ) -> Dict[str, Any]:
     """Derive hard triggers from change evidence (R1-A).
 
     Returns {triggers, uncertain, evidence}. ``uncertain`` is True when the
@@ -223,7 +282,15 @@ def identify_change_risk(changed_files: Optional[Iterable[str]] = None,
     assess_risk turns into a safer HIGH floor for consequential actions.
     """
     files = [str(f).replace("\\", "/") for f in (changed_files or [])]
-    diff = diff_text or ""
+    raw_diff = diff_text or ""
+    trusted_diff, assertion_lines = verified_local_assertions or ("", {})
+    parts = [_changed_content(part, assertion_lines if part == trusted_diff else None)
+             for part in (diff_parts if diff_parts is not None else [raw_diff])]
+    diff = "\n".join(content for content, _, _, _ in parts)
+    added_diff = "\n".join(added for _, added, _, _ in parts)
+    assertion_aware_diff = "\n".join(content for _, _, content, _ in parts)
+    observed_paths = set().union(*(paths for _, _, _, paths in parts))
+    code_files = [f for f in files if not _DOC_PATH.search(f)]
     triggers: List[str] = []
     evidence: List[str] = []
 
@@ -232,39 +299,45 @@ def identify_change_risk(changed_files: Optional[Iterable[str]] = None,
             triggers.append(trigger)
         evidence.append(why)
 
-    sql_files = [f for f in files if f.lower().endswith(".sql")]
-    if sql_files or _SQL_DDL.search(diff) or _SQL_DML.search(diff):
+    sql_files = [f for f in code_files if f.lower().endswith(".sql")]
+    if sql_files or _SQL_DDL.search(assertion_aware_diff) or _SQL_DML.search(assertion_aware_diff):
         hit("data_integrity_or_transaction_invariant", "DDL/DML change detected")
-    if _SQL_DESTRUCTIVE.search(diff) or any(_SQL_DESTRUCTIVE.search(f) for f in sql_files):
+    # Destructive SQL is graded on ADDED lines only: a removed legacy DROP/DELETE
+    # makes the change safer — flagging the deleted line mis-graded a mapper
+    # statement rename into a forced CRITICAL (R1-A false positive).
+    if _SQL_DESTRUCTIVE.search(added_diff) or any(_SQL_DESTRUCTIVE.search(f) for f in sql_files):
         hit("destructive_production_data_change", "destructive SQL (DROP/TRUNCATE/DELETE)")
-    if any(_MIGRATION_PATH.search(f) for f in files):
+    if any(_MIGRATION_PATH.search(f) for f in code_files):
         hit("data_integrity_or_transaction_invariant", "migration/schema file changed")
 
-    if any(_AUTH_PATH.search(f) for f in files) or _AUTH_DIFF.search(diff):
+    if any(_AUTH_PATH.search(f) for f in code_files) or _AUTH_DIFF.search(assertion_aware_diff):
         hit("authentication_or_authorization_semantics", "auth/security surface changed")
     if _SECURITY_DISABLE.search(diff):
         hit("disabling_security_control", "security control disabled")
     if _PRIVILEGE.search(diff):
         hit("broad_live_privilege_change", "broad privilege/role change")
 
-    if any(_CONTRACT_PATH.search(f) for f in files) or _CONTRACT_DIFF.search(diff):
+    contract_paths = [f for f in code_files if _CONTRACT_PATH.search(f)]
+    if (_CONTRACT_DIFF.search(assertion_aware_diff)
+            or any(not _CONTROLLER_PATH.search(f) or f not in observed_paths for f in contract_paths)
+            or (contract_paths and _PUBLIC_METHOD.search(diff))):
         hit("public_contract_breaking_change", "API/DTO/event contract surface changed")
 
     if any(_DEP_MANIFEST.search(f) for f in files) and _DEP_DIFF.search(diff):
         hit("major_runtime_or_dependency_upgrade", "dependency manifest version change")
 
-    if _SENSITIVE.search(diff) or any(_SENSITIVE.search(f) for f in files):
+    if _SENSITIVE.search(diff) or any(_SENSITIVE.search(f) for f in code_files):
         hit("sensitive_data_processing_change", "sensitive/regulated data surface")
 
     if _IRREVERSIBLE.search(diff):
         hit("irreversible_production_action", "irreversible/production action marker")
 
-    touched_modules = {m for m in (_module_of(f, modules) for f in files) if m}
+    touched_modules = {m for m in (_module_of(f, modules) for f in code_files) if m}
     if len(touched_modules) > 1:
         hit("cross_module_boundary_change",
             f"change spans modules: {', '.join(sorted(touched_modules))}")
 
-    uncertain = changed_files is None and not diff.strip()
+    uncertain = changed_files is None and not raw_diff.strip()
     if uncertain:
         evidence.append("no change evidence supplied; scope UNKNOWN → safer tier")
     return {"triggers": triggers, "uncertain": uncertain, "evidence": evidence}
@@ -281,6 +354,23 @@ def _is_engine_output(path: str) -> bool:
     The single authority for runtime prefixes is core.engine.runtime_paths.
     """
     return is_runtime_output(path)
+
+
+def _input_status(output: str, run_prefixes: tuple[str, ...]) -> Dict[str, str]:
+    """Compare the same Git inputs on both sides of the snapshot.
+
+    --no-renames -z -uall gives one XY/path per entry. A concurrent scan can
+    create untracked records at any time, even after this scan's checks finish.
+    Keep tracked changes, source files and governance inputs in the drift guard.
+    """
+    records = {}
+    for line in output.split("\0"):
+        if len(line) > 3:
+            xy, path = line[:2], line[3:]
+            if xy == "??" and path.startswith(run_prefixes):
+                continue
+            records[path] = xy
+    return records
 
 
 def _status_label(xy: str, in_git: bool) -> str:
@@ -367,6 +457,27 @@ def _snapshot_manifest(root: Path, files: List[str],
     return manifest, unstable, unreadable
 
 
+def _local_static_test_assertions(
+        git: Any, head: str, manifest: List[Dict[str, Any]]
+) -> AssertionLines:
+    """Verify original and staged harnesses; bind proof to the staged bytes."""
+    verified: AssertionLines = {}
+    for entry in manifest:
+        path = entry["path"]
+        if entry["status"] != "staged" or not TEST_SCRIPT_PATH.search(path):
+            continue
+        old_rc, old = git("show", f"{head}:{path}")
+        new_rc, new = git("show", f":{path}")
+        if old_rc or new_rc or hashlib.sha256(new.encode("utf-8")).hexdigest() != entry["sha256"]:
+            continue
+        before = verified_expectations(old, removed=True)
+        after = verified_expectations(new, removed=False)
+        if before is not None and after is not None:
+            verified["-", path] = before
+            verified["+", path] = after
+    return verified
+
+
 def resolve_change_evidence(project_root: Any,
                             supplied_files: Optional[Iterable[str]] = None,
                             supplied_diff: str = "",
@@ -408,10 +519,10 @@ def resolve_change_evidence(project_root: Any,
 
     def git(*args: str):
         try:
-            p = subprocess.run(["git", "-C", str(root), *args],
-                               capture_output=True, text=True, timeout=30)
+            p = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(root), *args],
+                               capture_output=True, encoding="utf-8", timeout=30)
             return p.returncode, p.stdout
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, UnicodeError, subprocess.TimeoutExpired):
             return 1, ""
 
     rc, _ = git("rev-parse", "--is-inside-work-tree")
@@ -422,11 +533,16 @@ def resolve_change_evidence(project_root: Any,
         if pr_present:
             prov = "trusted-pr+no-baseline" if pr_ok else "trusted-pr-invalid+no-baseline"
         return {"files": eff, "diff": (supplied_diff or "") + "\n" + pr_diff,
+                "diff_parts": (pr_diff, supplied_diff or ""),
                 "manifest": [], "uncertain": True, "provenance": prov, **pr_identity}
 
-    status_map: Dict[str, str] = {}
-    trusted: set = set()
-    rc2, status_out = git("status", "--porcelain", "-uall")
+    run_prefixes = (RUNS_ROOT + "/",)
+    runtime = runtime_base(root).resolve()
+    resolved = root.resolve()
+    if runtime != resolved and runtime.is_relative_to(resolved):
+        run_prefixes += ((runtime.relative_to(resolved) / RUNS_ROOT).as_posix() + "/",)
+    status_args = ("status", "--porcelain", "--no-renames", "-z", "-uall")
+    rc2, status_out = git(*status_args)
     if rc2 != 0:
         # Git status failed: the change set cannot be trusted -> uncertain.
         eff = sorted(f for f in (set(supplied or []) | set(pr_files))
@@ -435,31 +551,35 @@ def resolve_change_evidence(project_root: Any,
         if pr_present:
             prov = "trusted-pr+git-status-failed" if pr_ok else "trusted-pr-invalid+git-status-failed"
         return {"files": eff, "diff": (supplied_diff or "") + "\n" + pr_diff,
+                "diff_parts": (pr_diff, supplied_diff or ""),
                 "manifest": [], "uncertain": True, "provenance": prov, **pr_identity}
-    for line in status_out.splitlines():
-        if len(line) > 3:
-            xy = line[:2]
-            path = line[3:].strip()
-            if " -> " in path:  # rename: take the destination
-                path = path.split(" -> ")[-1]
-            path = path.strip('"').replace("\\", "/")
-            trusted.add(path)
-            status_map[path] = xy
-    rc3, diff_head = git("diff", "HEAD")
-    if rc3 != 0:  # no HEAD yet (fresh repo): fall back to working + staged diffs
-        _, d1 = git("diff")
-        _, d2 = git("diff", "--cached")
-        diff_head = d1 + "\n" + d2
+    status_map = _input_status(status_out, run_prefixes)
+    diff_args = ("diff", "--no-ext-diff", "--no-textconv")
+    _, head = git("rev-parse", "--verify", "HEAD")
+    head = head.strip()
+    rc3, diff_head = git(*diff_args, head or "HEAD")
+    if rc3 != 0:
+        if not head:  # Unborn branch: collect both layers separately.
+            rc_work, work_diff = git(*diff_args)
+            rc_index, index_diff = git(*diff_args, "--cached")
+            rc3 = rc_work or rc_index
+            diff_head = work_diff + "\n" + index_diff
 
-    eff_files = sorted(f for f in (set(supplied or []) | trusted | set(pr_files))
+    eff_files = sorted(f for f in (set(supplied or []) | set(status_map) | set(pr_files))
                        if not _is_engine_output(f))
-    eff_diff = pr_diff + "\n" + (supplied_diff or "") + "\n" + diff_head
+    diff_parts = (pr_diff, supplied_diff or "", diff_head)
+    eff_diff = "\n".join(diff_parts)
     manifest, unstable, unreadable = _snapshot_manifest(root, eff_files, status_map)
-    # TOCTOU guard: re-sample Git status; any drift during collection => uncertain.
-    rc2b, status_out_b = git("status", "--porcelain", "-uall")
-    if rc2b != 0 or status_out_b != status_out:
+    assertion_lines = (
+        _local_static_test_assertions(git, head, manifest)
+        if head and not (rc3 or unstable or unreadable or pr_present) else {}
+    )
+    # TOCTOU guard: re-sample Git status and HEAD before using the source proof.
+    rc2b, status_out_b = git(*status_args)
+    _, head_after = git("rev-parse", "--verify", "HEAD")
+    if rc2b != 0 or _input_status(status_out_b, run_prefixes) != status_map or head_after.strip() != head:
         unstable = True
-    uncertain = unstable or unreadable
+    uncertain = unstable or unreadable or rc3 != 0
     provenance = "git+supplied" if not uncertain else "git+supplied(unstable)"
     if pr_present:
         # WP-01: an invalid/unverifiable trusted PR context can never be trusted.
@@ -467,7 +587,8 @@ def resolve_change_evidence(project_root: Any,
             uncertain = True
         base_prov = "trusted-pr+git+supplied" if pr_ok else "trusted-pr-invalid+git+supplied"
         provenance = base_prov if not uncertain else base_prov + "(unstable)"
-    return {"files": eff_files, "diff": eff_diff, "manifest": manifest,
+    return {"files": eff_files, "diff": eff_diff, "diff_parts": diff_parts, "manifest": manifest,
+            "verified_local_assertions": (diff_head, assertion_lines) if not uncertain else None,
             "uncertain": uncertain, "provenance": provenance, **pr_identity}
 
 

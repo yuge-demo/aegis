@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +34,7 @@ qc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(qc)
 
 from core.models import Module                      # noqa: E402
+from core.engine.run import run_governance          # noqa: E402
 from core.quality import baseline as qbaseline      # noqa: E402
 from core.quality import complexity as qcomplexity  # noqa: E402
 from core.quality import duplication as qdup        # noqa: E402
@@ -105,7 +107,8 @@ def long_low_py() -> str:
 def make_registry(cc_min=3, cc_sev="advisory", cc_enabled=True, min_support=0.0,
                   hotspot_min=5, dup_lines=6, dup_tokens=30, density=0.30,
                   min_func_lines=8, regression_sev="advisory", tolerance=0.0,
-                  baseline_enabled=True, max_commits=200) -> str:
+                  baseline_enabled=True, max_commits=200,
+                  phd_sev="advisory", phd_enabled=True) -> str:
     return f"""version: 1
 checker: quality
 settings:
@@ -125,6 +128,10 @@ settings:
     min_block_lines: {dup_lines}
     min_block_tokens: {dup_tokens}
     severity: advisory
+  private_helper_dup:
+    enabled: {str(phd_enabled).lower()}
+    min_arity: 1
+    severity: {phd_sev}
   complexity:
     enabled: true
     max_branch_density: {density}
@@ -414,6 +421,31 @@ class ComplexityTests(unittest.TestCase):
 
 
 class BaselineTrendTests(unittest.TestCase):
+    def test_parallel_engine_scans_cannot_publish_a_project_baseline(self):
+        project = QualityProject("readonly")
+        project.write_registry(make_registry())
+        clean_history(project)
+        cfg = project.tmp / ".aegis/aegis-project.yaml"
+
+        def compare(_):
+            result = run_governance(cfg, only=["quality"])
+            path = project.tmp / result.evidence["artifacts"]["quality"]
+            self.assertIn(result.run_id, path.parts)
+            return json.loads(path.read_text())["baseline"]["action"]
+
+        def check_read_only(action):
+            before = project.baseline_bytes()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                actions = list(pool.map(compare, range(2)))
+            self.assertEqual(project.baseline_bytes(), before)
+            self.assertEqual(actions, [action, action])
+
+        check_read_only("would_establish")
+        self.assertEqual(project.run()[3]["baseline"]["action"], "established")
+        check_read_only("would_update")
+        project.write_registry(make_registry(hotspot_min=6))
+        check_read_only("would_reestablish")
+
     def test_first_run_establishes_baseline(self):
         project = QualityProject("baseest")
         project.write_registry(make_registry())
@@ -759,6 +791,132 @@ class PureLogicTests(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual(settings["change_coupling"]["cross_module_severity"],
                          "advisory")
+
+
+JAVA_HELPER_A = (
+    "package demo.alpha;\n"
+    "public class AlphaService {\n"
+    "    private Long toLong(Object value) {\n"
+    "        return value == null ? null : Long.valueOf(value.toString());\n"
+    "    }\n"
+    "}\n"
+)
+
+JAVA_HELPER_B = (
+    "package demo.beta;\n"
+    "public class BetaService {\n"
+    "    private Long toLong(Object value) {\n"
+    "        return value == null ? null : ((Number) value).longValue();\n"
+    "    }\n"
+    "}\n"
+)
+
+
+class PrivateHelperDupTests(unittest.TestCase):
+    def test_cross_class_duplicate_helper_detected(self):
+        project = QualityProject("phdup", kind="java")
+        project.write_registry(make_registry())
+        project.commit({
+            "alpha/src/AlphaService.java": JAVA_HELPER_A,
+            "beta/src/BetaService.java": JAVA_HELPER_B,
+        }, "initial")
+        code, out, err, artifact = project.run()
+        self.assertEqual(code, 0, err)
+        helpers = findings_of(artifact, "DUPLICATE_HELPER")
+        self.assertEqual(len(helpers), 1)
+        self.assertEqual(helpers[0]["rule_id"], "EQ-17")
+        self.assertEqual(helpers[0]["severity"], "advisory")
+        evidence = helpers[0]["evidence"]
+        self.assertEqual(evidence["helper"], "toLong#1")
+        self.assertEqual(evidence["class_count"], 2)
+        files = {loc["file"] for loc in evidence["locations"]}
+        self.assertEqual(files, {"alpha/src/AlphaService.java",
+                                 "beta/src/BetaService.java"})
+        self.assertIn("reuse", helpers[0]["message"])
+        self.assertEqual(artifact["metrics"]["private_helper_dup_groups"], 1)
+        self.assertEqual(
+            artifact["metrics"]["private_helper_dup_stats"]["files_scanned"], 2)
+
+    def test_same_file_repeats_are_not_findings(self):
+        # same-name private methods in ONE class are not a cross-class signal
+        project = QualityProject("phdsame", kind="java")
+        project.write_registry(make_registry())
+        java = (
+            "public class One {\n"
+            "    private Long toLong(Object value) { return null; }\n"
+            "    private Long toLong(String value) { return null; }\n"
+            "}\n"
+        )
+        project.commit({"alpha/src/One.java": java}, "initial")
+        code, out, err, artifact = project.run()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(findings_of(artifact, "DUPLICATE_HELPER"), [])
+
+    def test_different_arity_is_not_a_match(self):
+        # toLong#1 vs toLong#2 differ in arity -> no group
+        project = QualityProject("phdarity", kind="java")
+        project.write_registry(make_registry())
+        java_b = (
+            "public class BetaService {\n"
+            "    private Long toLong(Object value, Long fallback) {\n"
+            "        return fallback;\n"
+            "    }\n"
+            "}\n"
+        )
+        project.commit({
+            "alpha/src/AlphaService.java": JAVA_HELPER_A,
+            "beta/src/BetaService.java": java_b,
+        }, "initial")
+        code, out, err, artifact = project.run()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(findings_of(artifact, "DUPLICATE_HELPER"), [])
+
+    def test_blocking_severity_fails_delivery(self):
+        project = QualityProject("phdblock", kind="java")
+        project.write_registry(make_registry(phd_sev="blocking"))
+        project.commit({
+            "alpha/src/AlphaService.java": JAVA_HELPER_A,
+            "beta/src/BetaService.java": JAVA_HELPER_B,
+        }, "initial")
+        code, out, err, artifact = project.run()
+        self.assertEqual(code, 2, err)
+        helpers = findings_of(artifact, "DUPLICATE_HELPER")
+        self.assertEqual(len(helpers), 1)
+        self.assertEqual(helpers[0]["severity"], "blocking")
+
+    def test_disabled_check_emits_no_findings(self):
+        project = QualityProject("phdoff", kind="java")
+        project.write_registry(make_registry(phd_enabled=False))
+        project.commit({
+            "alpha/src/AlphaService.java": JAVA_HELPER_A,
+            "beta/src/BetaService.java": JAVA_HELPER_B,
+        }, "initial")
+        code, out, err, artifact = project.run()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(findings_of(artifact, "DUPLICATE_HELPER"), [])
+        self.assertNotIn("private_helper_dup_groups", artifact["metrics"])
+
+    def test_zero_parameter_methods_are_ignored(self):
+        # getter-style private helpers are noise; min_arity default 1 skips them
+        project = QualityProject("phdzero", kind="java")
+        project.write_registry(make_registry())
+        java_b = (
+            "public class BetaService {\n"
+            "    private Long cacheValue() { return 1L; }\n"
+            "}\n"
+        )
+        java_a = (
+            "public class AlphaService {\n"
+            "    private Long cacheValue() { return 2L; }\n"
+            "}\n"
+        )
+        project.commit({
+            "alpha/src/AlphaService.java": java_a,
+            "beta/src/BetaService.java": java_b,
+        }, "initial")
+        code, out, err, artifact = project.run()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(findings_of(artifact, "DUPLICATE_HELPER"), [])
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from typing import Optional
 
@@ -381,6 +382,14 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(issues, ())
         return upd
 
+    def _new_proposal(self):
+        from core.engine.baseline_stage import propose_from_real_scan
+        proposal, issues = propose_from_real_scan(
+            self.cfg, baseline_id=self.prop.baseline_id, scripts_dir=_AEGIS_DIR / "scripts")
+        self.assertFalse(issues)
+        self.assertEqual(proposal.parent_digest, B.load_baseline(self.bp).snapshot.content_digest)
+        return proposal
+
     def test_no_approval_no_write(self):
         # anchor A1: an unapproved proposal must NOT write a formal baseline.
         res = B.apply_proposal(self.prop, baseline_path=self.bp, project_root=str(self.root),
@@ -429,7 +438,7 @@ class ApplyTests(unittest.TestCase):
                               acting_principal="human-lead", trust_root=self.tr, ledger=self.led)
         self.assertTrue(r1.ok)
         # second apply (new proposal) -> rev2, rev1 preserved
-        prop2 = dataclasses.replace(self.prop, baseline_id=self.prop.baseline_id)
+        prop2 = self._new_proposal()
         a2 = self._approved(prop2)
         r2 = B.apply_proposal(a2, baseline_path=self.bp, project_root=str(self.root),
                               acting_principal="human-lead", trust_root=self.tr, ledger=self.led)
@@ -447,7 +456,8 @@ class ApplyTests(unittest.TestCase):
                                       project_root=str(self.root)).snapshot
         self.assertIsNotNone(target_snap)
         rb_prop = P.proposal_from_snapshot(target_snap, baseline_id=self.prop.baseline_id,
-                                           source_run_id="rollback-1")
+                                           source_run_id="rollback-1",
+                                           existing=B.load_baseline(self.bp).snapshot)
         rb = B.rollback_baseline(self.root, self.bp, project_id=PID, baseline_id=self.prop.baseline_id,
                                  target_revision=1, approval=appr(rb_prop),
                                  acting_principal="human-lead", trust_root=self.tr, ledger=self.led)
@@ -479,20 +489,17 @@ class ApplyTests(unittest.TestCase):
         before_digest = B.load_baseline(self.bp, expected_project_id=PID,
                                         project_root=str(self.root)).snapshot.content_digest
         # fresh approved proposal for rev2
-        a2 = self._approved(dataclasses.replace(self.prop))
-        orig_write = P._atomic_write_text
+        a2 = self._approved(self._new_proposal())
+        replace = os.replace
 
-        def fault(path, text):
+        def fault(temp, path):
             if Path(path) == self.bp:
                 raise OSError("simulated interrupted write")
-            return orig_write(path, text)
+            return replace(temp, path)
 
-        P._atomic_write_text = fault
-        try:
+        with patch("core.storage.os.replace", side_effect=fault):
             r2 = B.apply_proposal(a2, baseline_path=self.bp, project_root=str(self.root),
                                   acting_principal="human-lead", trust_root=self.tr, ledger=self.led)
-        finally:
-            P._atomic_write_text = orig_write
         self.assertFalse(r2.ok)
         self.assertTrue(any(i.startswith("BASELINE_WRITE_FAILED") for i in r2.issues))
         # existing baseline unchanged + still valid
@@ -647,10 +654,9 @@ class EngineWiringTests(unittest.TestCase):
 
     def test_untrusted_scan_blocks(self):
         from core.engine.baseline_stage import run_baseline_compare
-        from core.engine.artifact_paths import ARTIFACT_RELPATHS
         cfg, outcomes, run_id = self._outcomes()
         # corrupt the arch artifact on disk -> untrusted evidence
-        arch_path = self.root / ARTIFACT_RELPATHS["arch"]
+        arch_path = self.root / next(o.artifact for o in outcomes if o.checker_id == "arch")
         arch_path.write_text("{ this is not valid json", encoding="utf-8")
         st = run_baseline_compare(cfg, self.root, outcomes, run_id)
         self.assertTrue(st.block)

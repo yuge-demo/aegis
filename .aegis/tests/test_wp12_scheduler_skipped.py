@@ -282,9 +282,7 @@ class TestWP12StructuralAttacks(_WP12Harness):
         cfg, base, head = self._build_java(mapper_xml=True)
 
         def mutate(outcomes, pre_manifest, config, run_id):
-            arch_spec = _REG.get("arch")
-            assert arch_spec is not None and arch_spec.artifact_relpath
-            (self.runtime / arch_spec.artifact_relpath).unlink()
+            (self.runtime / self._oc(outcomes, "arch").artifact).unlink()
 
         r = self._chain(cfg, base, head, only=list(SOURCE_CHECKER_IDS), mutate=mutate)
         self.assertEqual(r.source_gate.state, GateState.BLOCKED)

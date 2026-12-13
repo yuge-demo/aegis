@@ -20,6 +20,24 @@ primary responsibility. Related data and behavior should remain together when th
 change for the same reason. Split responsibilities when independent change reasons,
 policies, or lifecycle boundaries are present — not merely because a file is long.
 
+**New responsibilities in long files or functions.** For a production behavior
+change that touches a file or function already above, or expected to cross, the
+applicable EQ-07 length review threshold, identify the affected unit's existing
+responsibility and the owner of the proposed behavior before implementation.
+Record the ownership decision in the existing design evidence. If the threshold
+is crossed during implementation, review the decision before adding further
+behavior and verify it against the final diff.
+
+- Fixes and extensions within the same responsibility may stay with the current
+  owner. State the shared change reason and verify the affected behavior.
+- A responsibility with an independent change reason, policy, or lifecycle
+  must have a cohesive owner outside the long unit. Prefer an existing owner.
+  The original entry point may delegate through the existing contract. If a
+  separation cannot safely fit the change, use the bounded EQ-15 exception process.
+- Scope this check to changed production behavior. Use length to trigger review
+  and use responsibility boundaries to decide whether to extract code. Verify
+  ownership from the changed behavior and its consumers.
+
 ## EQ-03 — Dependency direction and boundaries (MUST)
 
 Dependencies must be explicit and intentional. Avoid cycles, hidden shared state,

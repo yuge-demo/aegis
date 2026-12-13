@@ -56,7 +56,7 @@ Applicable rules: EQ-02, EQ-04, EQ-05, EQ-06, EQ-08.
 Input: Expanding implementation.
 Activities:
 - Reassess cohesion, coupling, complexity, error/state handling.
-- If a target file is already a complexity hotspot, do not append unrelated responsibility without rationale.
+- Recheck responsibility placement under EQ-02 when a behavior change touches an existing complexity hotspot, crosses a length review threshold, or changes the agreed behavior owner.
 - Extract only cohesive responsibilities with clear ownership and tests.
 - Do not mechanically split files to satisfy LOC thresholds.
 Output: Updated complexity signals; extraction plan (if needed).

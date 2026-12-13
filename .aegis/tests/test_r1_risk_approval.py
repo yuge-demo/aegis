@@ -165,6 +165,173 @@ class TestPolicyFailClosed(unittest.TestCase):
 
 
 class TestIdentifyChangeRisk(unittest.TestCase):
+    def test_internal_amount_edit_in_admin_controller_is_not_a_hard_trigger(self):
+        path = "ruoyi-admin/src/main/java/com/demo/BudgetSummaryController.java"
+        diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                "@@ -1,2 +1,2 @@\n @GetMapping(\"/list\")\n"
+                "-row.put(\"budgetYearAmount\", gross);\n"
+                "+row.put(\"budgetYearAmount\", net);\n")
+        self.assertEqual(identify_change_risk([path], diff)["triggers"], [])
+
+    def test_doc_examples_are_not_operations(self):
+        path = "docs/security-contract.md"
+        diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                "@@ -0,0 +1 @@\n+Review DROP TABLE and @PreAuthorize examples.\n")
+        self.assertEqual(identify_change_risk([path], diff)["triggers"], [])
+
+    def test_changed_controller_annotation_keeps_contract_trigger(self):
+        path = "src/main/java/com/demo/BudgetSummaryController.java"
+        diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                "@@ -1 +1 @@\n-@GetMapping(\"/old\")\n+@GetMapping(\"/new\")\n")
+        self.assertIn("public_contract_breaking_change",
+                      identify_change_risk([path], diff)["triggers"])
+
+    @staticmethod
+    def _script_diff(path, hunk):
+        return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n" + hunk
+
+    _STATIC_SCRIPT = """const fs = require('fs')
+const path = require('path')
+const assert = require('assert')
+function read(file) {
+  if (!fs.existsSync(file)) {
+    throw new Error('missing input')
+  }
+  return fs.readFileSync(file, 'utf8')
+}
+function assertIncludes(source, fragment, message) {
+  if (!source.includes(fragment)) {
+    throw new Error(message)
+  }
+}
+function assertMatches(source, pattern, message) {
+  if (!pattern.test(source)) {
+    throw new Error(message)
+  }
+}
+const sourcePath = path.resolve(__dirname, 'fixture.txt')
+const controller = read(sourcePath)
+"""
+
+    def _staged_script_risk(self, before, after, supplemental=None):
+        path = "ruoyi-ui/scripts/test-operating-import.js"
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+                return subprocess.check_output(["git", *args], cwd=directory, env=env, text=True)
+
+            git("init", "-q")
+            script = Path(directory) / path
+            script.parent.mkdir(parents=True)
+            script.write_text(before, encoding="utf-8")
+            git("add", path)
+            git("-c", "user.email=test@example.test", "-c", "user.name=Test", "commit", "-qm", "baseline")
+            script.write_text(after, encoding="utf-8")
+            git("add", path)
+            diff = git("diff", "--cached", "--no-ext-diff", "--no-textconv")
+            evidence = resolve_change_evidence(directory, [path], diff if supplemental is None else supplemental)
+            return identify_change_risk(
+                evidence["files"], evidence["diff"], diff_parts=evidence["diff_parts"],
+                verified_local_assertions=evidence.get("verified_local_assertions"),
+            )["triggers"]
+
+    def test_static_contract_test_literals_are_not_production_changes(self):
+        before = self._STATIC_SCRIPT + (
+            "assertMatches(\n"
+            "  controller,\n"
+            r"  /@PreAuthorize\(\"@ss\.hasRole\('eco'\)\"\)\s*@PostMapping\(\"\/old\"\)/," "\n"
+            "  'compare controller text'\n"
+            ")\n"
+            "assertIncludes(controller, 'CREATE TABLE budget_record', 'old fixture')\n")
+        after = self._STATIC_SCRIPT + (
+            "assertMatches(\n"
+            "  controller,\n"
+            r"  /@PreAuthorize\(\"@ss\.hasPermi\('import'\)\"\)\s*@PostMapping\(\"\/new\"\)/," "\n"
+            "  'compare controller text'\n"
+            ")\n"
+            "assertIncludes(controller, '@RequestParam(\"file\")', 'upload contract')\n")
+        self.assertEqual(self._staged_script_risk(before, after), [])
+
+    def test_node_assert_match_can_reference_controller_annotations(self):
+        before = self._STATIC_SCRIPT
+        after = before + (
+            r"assert.match(controller, /@GetMapping\(\"\/list\"\)\s*@PreAuthorize/, 'list permission')" "\n")
+        self.assertEqual(self._staged_script_risk(before, after), [])
+
+    def test_unknown_or_changed_assertion_binding_never_suppresses_risk(self):
+        before = self._STATIC_SCRIPT
+        expectation = "assertIncludes(controller, '@PreAuthorize', 'permission')\n"
+        after = before.replace("source.includes(fragment)", "compare(source, fragment)") + expectation
+        self.assertIn("authentication_or_authorization_semantics", self._staged_script_risk(before, after))
+        imported_assert = before.replace("require('assert')", "require('./custom')") + (
+            "assert.match(controller, /@PreAuthorize/, 'permission')\n")
+        self.assertIn("authentication_or_authorization_semantics",
+                      self._staged_script_risk(before, imported_assert))
+
+    def test_verified_assertions_do_not_hide_new_sql_or_critical_flags(self):
+        before = self._STATIC_SCRIPT
+        after = before + (
+            "assertIncludes(controller, 'CREATE TABLE budget_record', 'new DDL fixture')\n"
+            "assertIncludes(controller, '@PreAuthorize(\"permitAll\")', 'permission')\n")
+        self.assertIn("data_integrity_or_transaction_invariant", self._staged_script_risk(before, after))
+        self.assertIn("disabling_security_control", self._staged_script_risk(before, after))
+
+    def test_supplemental_diff_is_not_covered_by_local_source_proof(self):
+        before = self._STATIC_SCRIPT
+        after = before + "assertIncludes(controller, '@PreAuthorize', 'permission')\n"
+        self.assertIn(
+            "authentication_or_authorization_semantics",
+            self._staged_script_risk(before, after, supplemental="\n@PreAuthorize(\"@ss.hasRole('changed')\")\n"),
+        )
+
+    def test_changed_production_controller_is_detected_alongside_static_test(self):
+        test = "ruoyi-ui/scripts/test-operating-import.js"
+        impl = "src/main/java/BudgetController.java"
+        diff = self._script_diff(test,
+            "@@ -0,0 +1 @@\n+assertIncludes(controller, '@GetMapping', 'list contract')\n")
+        diff += self._script_diff(impl,
+            "@@ -1 +1 @@\n-@PreAuthorize(\"@ss.hasRole('viewer')\")\n+@PreAuthorize(\"@ss.hasRole('owner')\")\n")
+        self.assertIn("authentication_or_authorization_semantics",
+                      identify_change_risk([test, impl], diff)["triggers"])
+
+    def test_assertion_filter_leaves_critical_and_executable_changes_visible(self):
+        path = "ruoyi-ui/scripts/test-operating-import.js"
+        for line, trigger in [
+            ("db.execute('CREATE TABLE budget_record')", "data_integrity_or_transaction_invariant"),
+            ("assertIncludes(schema, 'CREATE TABLE budget_record', 'new fixture')",
+             "data_integrity_or_transaction_invariant"),
+            ("assertIncludes(source, '@PreAuthorize(\"permitAll\")', 'permission')",
+             "disabling_security_control"),
+            ("assertIncludes(loadController(), '@GetMapping', 'list contract')",
+             "public_contract_breaking_change"),
+            ("  /@GetMapping/,", "public_contract_breaking_change"),
+        ]:
+            with self.subTest(line=line):
+                diff = self._script_diff(path, "@@ -0,0 +1 @@\n+" + line + "\n")
+                self.assertIn(trigger, identify_change_risk([path], diff)["triggers"])
+
+    def test_assertion_filter_does_not_apply_outside_node_regression_scripts(self):
+        line = "assertIncludes(controller, '@PreAuthorize', 'permission')"
+        path = "ruoyi-ui/src/service.js"
+        patch = self._script_diff(path, "@@ -0,0 +1 @@\n+" + line + "\n")
+        for diff in (line, patch):
+            with self.subTest(raw=(diff == line)):
+                self.assertIn("authentication_or_authorization_semantics",
+                              identify_change_risk([path], diff)["triggers"])
+
+    def test_generated_scan_text_does_not_grade_the_source_change(self):
+        path = ".aegis/assessments/security/security-scan.json"
+        diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                '@@ -0,0 +1 @@\n+{"secret_count": 0, "reason": "CREATE TABLE DDL"}\n')
+        self.assertEqual(identify_change_risk([], diff)["triggers"], [])
+
+    def test_raw_supplied_risk_remains_a_floor_with_structured_git_input(self):
+        patch = "diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -0,0 +1 @@\n+note\n"
+        supplied = "GRANT SELECT ON budget TO reporting_role;"
+        risk = identify_change_risk(["notes.md"], patch + supplied,
+                                    diff_parts=(patch, supplied))
+        self.assertIn("broad_live_privilege_change", risk["triggers"])
+
     def test_auth_surface(self):
         r = identify_change_risk(["src/main/java/com/demo/SecurityConfig.java"], "")
         self.assertIn("authentication_or_authorization_semantics", r["triggers"])
@@ -172,6 +339,40 @@ class TestIdentifyChangeRisk(unittest.TestCase):
     def test_destructive_sql(self):
         r = identify_change_risk(["db/V1__drop.sql"], "DROP TABLE fa_asset;")
         self.assertIn("destructive_production_data_change", r["triggers"])
+
+    def test_removed_destructive_sql_is_not_introduced_destruction(self):
+        # fd94af4 regression: renaming a mapper delete statement REMOVED the old
+        # `delete from` line; grading the removed line forced CRITICAL.
+        path = "ruoyi-system/src/main/resources/mapper/budget/SysBudgetFormulaMapper.xml"
+        diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                "@@ -1 +1 @@\n-delete from bud_budget_formula where budget_formula_id = #{budgetFormulaId}\n"
+                "+<select id=\"selectFormulaForUpdate\"/>\n")
+        self.assertNotIn("destructive_production_data_change",
+                         identify_change_risk([path], diff)["triggers"])
+
+    def test_added_destructive_sql_still_triggers(self):
+        path = "db/cleanup.sql"
+        diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                "@@ -0,0 +1 @@\n+DELETE FROM bud_budget_formula WHERE status = '9';\n")
+        self.assertIn("destructive_production_data_change",
+                      identify_change_risk([path], diff)["triggers"])
+
+    def test_parser_token_variable_is_not_auth_surface(self):
+        # fd94af4 regression: `String token :` loop vars and toLong(token) in the
+        # formula parser matched the bare `token` auth keyword.
+        path = "ruoyi-system/src/main/java/com/ruoyi/budget/SysBudgetFormulaServiceImpl.java"
+        diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                '@@ -0,0 +3 @@\n+for (String token : formula.getSourceSubjectIds().split(","))\n'
+                "+Long id = toLong(token);\n+parseTokens(tokenType);\n")
+        self.assertNotIn("authentication_or_authorization_semantics",
+                         identify_change_risk([path], diff)["triggers"])
+
+    def test_secret_assignment_keeps_auth_trigger(self):
+        path = "src/main/resources/application-prod.yml"
+        diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                "@@ -0,0 +1 @@\n+password: changeme123\n")
+        self.assertIn("authentication_or_authorization_semantics",
+                      identify_change_risk([path], diff)["triggers"])
 
     def test_contract_surface(self):
         r = identify_change_risk(["src/main/java/com/demo/api/AssetController.java"], "")
@@ -289,12 +490,25 @@ class TestRunGovernanceR1(unittest.TestCase):
         self.assertEqual(r.risk_tier, "LOW")
         self.assertFalse(r.approval_required)
 
+    def test_git_change_evidence_keeps_unicode_path(self):
+        name = "经营性预算 核对.md"
+        (self.tmp / name).write_text("read only\n", encoding="utf-8")
+        ev = resolve_change_evidence(self.tmp)
+        self.assertIn(name, ev["files"])
+        entry = next(row for row in ev["manifest"] if row["path"] == name)
+        self.assertEqual(entry["status"], "untracked")
+        self.assertNotIn(entry["sha256"], ("absent", "unreadable"))
+
     def test_high_auto_blocks_unapproved(self):
         r = self._run(changed_files=["alpha/src/main/java/com/demo/SecurityConfig.java"],
                       diff_text="@PreAuthorize changed")
         self.assertEqual(r.risk_tier, "HIGH")
         self.assertTrue(r.approval_required)
         self.assertFalse(r.approval_satisfied)
+        self.assertEqual(r.overall, GateState.BLOCKED)
+        self.assertEqual(r.to_dict()["exit_code"], 4)
+        self.assertEqual(r.evidence["overall_gate"], GateState.BLOCKED)
+        self.assertEqual(r.evidence["governance"]["final_overall"], GateState.BLOCKED)
 
     def test_high_with_bound_approval_satisfied(self):
         cf = ["alpha/src/main/java/com/demo/SecurityConfig.java"]

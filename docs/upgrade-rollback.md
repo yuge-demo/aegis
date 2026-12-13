@@ -5,6 +5,47 @@ current AEGIS version. Safety contract (ADR-0011): **dry-run by default,
 backup before any change, validate before commit, rollback on any failure.**
 Existing project files are never destroyed.
 
+## Moving to 2.0.0
+
+Keep the current checkout available. Confirm the new checkout with
+`python3 .aegis/scripts/aegis.py --version` before refreshing project locks.
+Project configuration stays at schema 1. The installer records the release
+version in the lock. The workspace file is optional and separate from the
+project config. No new runtime dependency is required.
+
+Run an ordinary serial full scan on a representative checkout first. The new
+Python profile entry changes the rule registry digest. Health and architecture
+reports use new checker versions. Java imports and injections now resolve
+against the longest declared Java or library package prefix. Review any
+changed owners, directions and cycles. Libraries still do not count towards
+Java source coverage. Older findings can stay non-comparable or lack proof of
+resolution after this change. Review `RULESET_DIGEST_CHANGED` and
+`CHECKER_VERSION_CHANGED` before accepting a new baseline through the existing
+[signed proposal workflow](../.aegis/docs/baseline-lifecycle.md). Missing or
+duplicate core file evidence now prevents a successful scan.
+
+When upgrading from 2.0.0-rc1, check the same revision with both full and
+incremental scans. An incremental scan without a formal baseline used to
+tolerate a checker reporting incomplete coverage. Both modes now block in
+that case. Inspect `evidence.coverage.asset.test_scope_gaps` and confirm
+the declared test directories against the repository. Keep unresolved gaps
+visible until the project has the required tests and configuration. Empty
+placeholder directories do not establish test coverage.
+
+For projects using the optional quality registry, keep a copy of
+`quality-baseline.json` before upgrading or rolling back. The engine now
+compares the quality trend snapshot without rewriting it. The [standalone
+quality check](../.aegis/docs/wp-d-quality-check.md) remains its maintenance
+entry point. Avoid concurrent standalone writers.
+
+The first new run creates history. Existing scans without development traces
+stay on disk. To disable acceleration immediately, omit the cache and use
+`--mode full --jobs 1`. To revert the engine, switch to the previous checkout and
+restore the project lock and config from the installer backup if they changed.
+Keep the publication ledger, receipts, backups and current baseline together.
+Complete pending publication recovery before changing writers. Installer rollback
+does not undo an approved baseline update.
+
 ## Commands
 
 ```sh

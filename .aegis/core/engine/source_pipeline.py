@@ -23,14 +23,14 @@ working-tree behavior is preserved unchanged (no source gate added).
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .artifact import _runtime_base
-from .coverage import verify_scan_coverage, primary_applicable_paths
-from .registry import full_registry, is_adopted
+from .artifact import run_artifact_relpath, runtime_base, verify_artifact
+from .coverage import CHECKER_SCOPE_SUFFIXES, verify_scan_coverage, primary_applicable_paths
+from .targets import declared_mappers
+from .registry import CheckerSpec, full_registry, is_adopted
 from .result import CheckerOutcome, GateState
 from .source_adapter import assess_source_scan, build_source_manifest
 from .source_gate import verify_source_artifact
@@ -38,7 +38,7 @@ from .source_gate import verify_source_artifact
 # The six source-scanning checkers (scan the untrusted PR source_root). The five
 # governance checkers (business/contract/debt/arch-role/exception) stay on the
 # trusted governance root and are NOT part of the source-scan coverage contract.
-SOURCE_CHECKER_IDS = ("arch", "mapper", "asset", "health", "quality", "security")
+SOURCE_CHECKER_IDS = tuple(CHECKER_SCOPE_SUFFIXES)
 
 SOURCE_GATE_CHECKER_ID = "source-gate"
 
@@ -68,7 +68,13 @@ def begin_source_scan(config: Any) -> Optional[Dict[str, Any]]:
     resources / project assets are not silently omitted."""
     if not is_pr_mode(config):
         return None
-    return build_source_manifest(config.source_root, all_files=True)
+    manifest = build_source_manifest(config.source_root, all_files=True)
+    if getattr(config, "modules", None) and (config.technology.get("mybatis") or {}).get("enabled"):
+        # Custom mapper roots need not contain a directory named "resources".
+        root = config.scan_root.resolve()
+        manifest["mapper_targets"] = sorted(
+            p.relative_to(root).as_posix() for p in declared_mappers(config) if p.is_relative_to(root))
+    return manifest
 
 
 def _snapshot_consistency(pre: Dict[str, Any], post: Dict[str, Any]) -> List[str]:
@@ -131,17 +137,74 @@ class SourceGateOutcome:
                               else "BLOCKED"))
 
 
-def _read_artifact(runtime: Path, relpath: Optional[str]) -> Optional[Dict[str, Any]]:
-    if not relpath:
-        return None
-    p = runtime / relpath
-    if not p.is_file():
-        return None
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+def _check_source_evidence(config: Any, run_id: str, spec: CheckerSpec,
+                           outcome: Optional[CheckerOutcome], pre_manifest: dict,
+                           trusted_pr: dict, issues: list[str]) -> dict:
+    """Independently check the source identity, actual scope and coverage of one scan."""
+    cid = spec.checker_id
+    primary = primary_applicable_paths(cid, pre_manifest)
+    empty_skip = (not primary and outcome is not None and outcome.state == GateState.SKIPPED
+                  and outcome.reason == "EMPTY_SOURCE_SCOPE")
+    # Empty, verified skips must never consult a previous run's fixed-path report.
+    artifact = None
+    if outcome is not None and outcome.reason == "RUN_DIRECTORY_UNAVAILABLE":
+        issues.append(f"{cid}:RUN_DIRECTORY_UNAVAILABLE")
+    elif not empty_skip:
+        artifact, errors = verify_artifact(
+            config.project_root, run_artifact_relpath(run_id, spec.artifact_relpath), run_id=run_id,
+            project_id=config.project_id, checker_id=cid, run_start_ts=0)
+        issues.extend(f"{cid}:{error}" for error in errors)
+        if (outcome and outcome.artifact_digest and artifact
+                and artifact.get("artifact_digest") != outcome.artifact_digest):
+            issues.append(f"{cid}:ARTIFACT_REPLACED")
+    art = artifact or {}
+    integrity = art.get("source_integrity") or {}
+    if not isinstance(integrity, dict):
+        issues.append(f"{cid}:SOURCE_INTEGRITY_INVALID")
+        art, integrity = {}, {}
+    identity = verify_source_artifact(
+        art, pre_manifest, expected_source_root=config.source_root,
+        expected_run_id=run_id, expected_project_id=config.project_id,
+        trusted_core_root=config.project_root, expected_runtime_root=runtime_base(config.project_root),
+        expected_source_commit_sha=trusted_pr.get("head_sha") or "",
+        expected_pr_number=trusted_pr.get("pr_number") or "",
+        expected_base_sha=trusted_pr.get("base_sha") or "",
+        expected_repository_id=trusted_pr.get("repository_id") or "",
+        expected_trusted_core_sha=trusted_pr.get("trusted_core_sha") or "")
+    count = integrity.get("checker_scan_count", art.get("scan_count", 0))
+    if type(count) is not int or count < 0:
+        issues.append(f"{cid}:SCAN_COUNT_INVALID")
+        count = 0
+    scan = assess_source_scan(pre_manifest, count)
+    coverage = verify_scan_coverage(cid, art, pre_manifest)
+    # Coverage, rather than the coarse manifest file count, decides zero-scan validity.
+    identity_codes = [r["code"] for r in identity["reasons"] if r["code"] != "ZERO_SCAN"]
+    scan_codes = [r["code"] for r in scan["reasons"] if r["code"] != "ZERO_SCAN"]
+    coverage_codes = [r["code"] for r in coverage["reasons"]]
+    issues.extend(f"{cid}:SCAN_{code}" for code in scan_codes)
+    if not empty_skip:
+        issues.extend(f"{cid}:{code}" for code in identity_codes)
+        issues.extend(f"{cid}:COV_{code}" for code in coverage_codes)
+        if outcome is None:
+            issues.append(f"REQUIRED_OUTCOME_MISSING:{cid}")
+        elif primary and outcome.state == GateState.SKIPPED:
+            issues.append(f"REQUIRED_CHECKER_SELF_SKIPPED:{cid}")
+        elif not outcome.applicable or outcome.state == GateState.SKIPPED:
+            issues.append(f"REQUIRED_CHECKER_MISSING:{cid}")
+        if artifact is None:
+            issues.append(f"REQUIRED_ARTIFACT_MISSING:{cid}")
+    return {
+        "artifact_present": artifact is not None,
+        "source_gate_ok": identity["ok"], "source_gate_status": identity["status"],
+        "source_gate_reasons": identity_codes, "scan_ok": scan["ok"],
+        "scan_status": scan["status"], "scan_reasons": scan_codes,
+        "coverage_ok": coverage["ok"], "coverage_status": coverage["status"],
+        "coverage_reasons": coverage_codes, "applicable_count": coverage["applicable_count"],
+        "covered_count": coverage["covered_count"], "uncovered_count": coverage["uncovered_count"],
+        "primary_applicable_count": len(primary), "empty_source_scope": empty_skip,
+        "checker_scan_count": count, "manifest_file_count": pre_manifest.get("file_count", 0),
+        "outcome_state": outcome.state if outcome else "MISSING",
+    }
 
 
 def finalize_source_scan(config: Any, run_id: str,
@@ -165,14 +228,6 @@ def finalize_source_scan(config: Any, run_id: str,
     for fld in _REQUIRED_PR_IDENTITY_FIELDS:
         if not trusted_pr.get(fld):
             issues.append(f"PR_IDENTITY_FIELD_MISSING:{fld}")
-    # Empty-string expectations (never None) so verify_source_artifact always
-    # enforces identity rather than skipping a missing field.
-    head_sha = trusted_pr.get("head_sha") or ""
-    pr_number = trusted_pr.get("pr_number") or ""
-    base_sha = trusted_pr.get("base_sha") or ""
-    repository_id = trusted_pr.get("repository_id") or ""
-    trusted_core_sha = trusted_pr.get("trusted_core_sha") or ""
-
     # F3 / WP-05: re-snapshot and require pre/post identity. Any mutation during
     # the scan window means we cannot prove what was scanned -> fail-closed.
     post_manifest = build_source_manifest(config.source_root, all_files=True)
@@ -194,131 +249,25 @@ def finalize_source_scan(config: Any, run_id: str,
     if pre_manifest.get("file_count", 0) == 0:
         issues.append("SOURCE_EMPTY")
 
-    reg = full_registry()
-    runtime = _runtime_base(config.project_root)
-    om = {o.checker_id: o for o in outcomes}
-    executed = {o.checker_id for o in outcomes
-                if o.applicable and o.state != GateState.SKIPPED}
+    # Independently derive the expected set. Filtering --only or removing
+    # scheduler results must never make source coverage look complete.
+    registry = full_registry()
+    observed = {o.checker_id: o for o in outcomes}
     technology = getattr(config, "technology", {}) or {}
-    adopted_domains = getattr(getattr(config, "governance", None),
-                              "adopted_domains", None)
-    # WP-11 F2: the EXPECTED source-checker set is derived from the trusted
-    # registry + real technology/adoption applicability — NOT from the produced
-    # outcomes. Deleting an outcome / artifact / registry entry can no longer
-    # shrink the required set and manufacture a PASS.
-    expected: List[str] = []
+    adopted = getattr(getattr(config, "governance", None), "adopted_domains", None)
+    coverage = {}
     for cid in SOURCE_CHECKER_IDS:
-        spec = reg.get(cid)
+        spec = registry.get(cid)
         if spec is None:
             issues.append(f"REGISTRY_ENTRY_MISSING:{cid}")
             continue
         if not spec.applicable(technology):
             continue
-        if (spec.adopted_registry_relpath is not None
-                and not is_adopted(spec, config.project_root, adopted_domains)):
+        if spec.adopted_registry_relpath and not is_adopted(spec, config.project_root, adopted):
             continue
-        expected.append(cid)
-    coverage: Dict[str, Any] = {}
-
-    real_executed = False
-    for cid in expected:
-        spec = reg.get(cid)
-        assert spec is not None
-        outcome = om.get(cid)
-        # WP-12: trusted PRIMARY applicable scope, recomputed from the trusted
-        # manifest (never from the outcome). Empty => the checker legitimately
-        # SKIPs; non-empty => it MUST really run and produce a verified artifact.
-        trusted_applicable = primary_applicable_paths(cid, pre_manifest)
-        trusted_empty_skip = (
-            not trusted_applicable and outcome is not None
-            and outcome.state == GateState.SKIPPED
-            and outcome.reason == "EMPTY_SOURCE_SCOPE")
-        artifact = _read_artifact(runtime, spec.artifact_relpath)
-        art = artifact or {}
-        # Source Gate identity verification against the trusted pre-scan manifest.
-        sg = verify_source_artifact(
-            art, pre_manifest,
-            expected_source_commit_sha=head_sha,
-            expected_source_root=config.source_root,
-            expected_run_id=run_id,
-            expected_project_id=config.project_id,
-            expected_pr_number=pr_number,
-            trusted_core_root=config.project_root,
-            expected_base_sha=base_sha,
-            expected_repository_id=repository_id,
-            expected_trusted_core_sha=trusted_core_sha,
-            expected_runtime_root=runtime)
-        integrity = art.get("source_integrity") or {}
-        scan_count = integrity.get("checker_scan_count")
-        if scan_count is None:
-            scan_count = art.get("scan_count", 0)
-        # Manifest-level trust assessment (empty source / containment / read
-        # errors). The coarse whole-manifest ZERO_SCAN is delegated to the
-        # scope-aware coverage contract below so an empty applicable scope can
-        # legitimately SKIP instead of being false-blocked.
-        scan = assess_source_scan(pre_manifest, int(scan_count or 0))
-        # WP-03 / WP-11 F3: trusted scan-coverage contract (mandatory paths /
-        # subset / scope / traversal / symlink / zero-scan), distinct from the
-        # manifest file_count.
-        cov = verify_scan_coverage(cid, art, pre_manifest)
-        coverage[cid] = {
-            "artifact_present": artifact is not None,
-            "source_gate_ok": sg["ok"],
-            "source_gate_status": sg["status"],
-            "source_gate_reasons": [r["code"] for r in sg["reasons"]
-                                    if r["code"] != "ZERO_SCAN"],
-            "scan_ok": scan["ok"],
-            "scan_status": scan["status"],
-            "scan_reasons": [r["code"] for r in scan["reasons"]
-                             if r["code"] != "ZERO_SCAN"],
-            "coverage_ok": cov["ok"],
-            "coverage_status": cov["status"],
-            "coverage_reasons": [r["code"] for r in cov["reasons"]],
-            "applicable_count": cov["applicable_count"],
-            "covered_count": cov["covered_count"],
-            "uncovered_count": cov["uncovered_count"],
-            "primary_applicable_count": len(trusted_applicable),
-            "empty_source_scope": trusted_empty_skip,
-            "checker_scan_count": scan_count,
-            "manifest_file_count": pre_manifest.get("file_count", 0),
-            "outcome_state": outcome.state if outcome else "MISSING",
-        }
-        if trusted_empty_skip:
-            # Legitimate empty-source-scope SKIP: the trusted manifest proves this
-            # checker has no applicable files. No execution / artifact is required
-            # and no ZERO_SCAN is raised. Manifest-level trust failures still surface.
-            for r in scan["reasons"]:
-                if r["code"] == "ZERO_SCAN":
-                    continue
-                issues.append(f"{cid}:SCAN_{r['code']}")
-            continue
-        # Non-empty scope (or an untrustworthy SKIPPED claim): full verification.
-        for r in sg["reasons"]:
-            if r["code"] == "ZERO_SCAN":
-                continue  # scope-aware coverage contract is the zero-scan authority
-            issues.append(f"{cid}:{r['code']}")
-        for r in scan["reasons"]:
-            if r["code"] == "ZERO_SCAN":
-                continue  # scope-aware coverage contract is the zero-scan authority
-            issues.append(f"{cid}:SCAN_{r['code']}")
-        for r in cov["reasons"]:
-            issues.append(f"{cid}:COV_{r['code']}")
-        # F2: every expected checker with a non-empty scope must have a real
-        # executed outcome + artifact; deleting either cannot manufacture a SKIP.
-        if outcome is None:
-            issues.append(f"REQUIRED_OUTCOME_MISSING:{cid}")
-        elif trusted_applicable and outcome.state == GateState.SKIPPED:
-            # WP-12: a checker may not self-declare SKIPPED while the trusted
-            # manifest still lists applicable files (forged EMPTY_SOURCE_SCOPE or
-            # an unauthorized skip). BLOCKED. Checked before the generic
-            # not-executed signal so the precise self-skip reason is surfaced.
-            issues.append(f"REQUIRED_CHECKER_SELF_SKIPPED:{cid}")
-        elif cid not in executed:
-            issues.append(f"REQUIRED_CHECKER_MISSING:{cid}")
-        else:
-            real_executed = True
-        if artifact is None:
-            issues.append(f"REQUIRED_ARTIFACT_MISSING:{cid}")
+        coverage[cid] = _check_source_evidence(
+            config, run_id, spec, observed.get(cid), pre_manifest, trusted_pr, issues)
+    real_executed = any(not c["empty_source_scope"] for c in coverage.values())
 
     if issues:
         state = GateState.BLOCKED

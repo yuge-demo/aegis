@@ -184,6 +184,9 @@ def _checker_completeness(bundle: ScanBundle, checker: str, issues: list) -> dic
         reasons.append(f"EXECUTION_NOT_COMPLETE:{exec_status}")
     cov = bundle.coverage_complete
     if present and artifact.get("coverage_complete") is False:
+        # This is a gap in the checker's own scope, even in an incremental bundle.
+        issues.append(_issue("CHECKER_COVERAGE_INCOMPLETE", f"artifacts.{checker}.coverage_complete",
+                             f"checker '{checker}' reported incomplete coverage"))
         cov = False
     if cov is not True:
         reasons.append("COVERAGE_INCOMPLETE")

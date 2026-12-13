@@ -35,7 +35,6 @@ from java_fixture import build_java_project  # noqa: E402
 from core.engine.baseline_stage import run_baseline_compare  # noqa: E402
 from core.engine.result import CheckerOutcome, GateState  # noqa: E402
 from core.engine.source_pipeline import SOURCE_CHECKER_IDS  # noqa: E402
-from core.engine.artifact_paths import ARTIFACT_RELPATHS  # noqa: E402
 from core.engine.run import apply_baseline_policy  # noqa: E402
 from core.baseline.proposal import BASELINE_FORMAL  # noqa: E402
 from core.baseline.model import SCAN_COMPLETE  # noqa: E402
@@ -288,7 +287,7 @@ class TestWP02BaselineLegitimateSkipped(_WP12Harness):
     def test_07_missing_artifact_on_executed_checker_blocked(self):
         cfg, base, head = self._build_java(mapper_xml=True)
         r = self._chain(cfg, base, head, only=list(SOURCE_CHECKER_IDS))
-        (self.runtime / ARTIFACT_RELPATHS["arch"]).unlink()
+        (self.runtime / self._oc(r.outcomes, "arch").artifact).unlink()
         bl = self._baseline(base, head, r)
         self.assertIn("BASELINE_ARTIFACT_MISSING:arch", ";".join(bl.issues))
         self.assertTrue(bl.block)

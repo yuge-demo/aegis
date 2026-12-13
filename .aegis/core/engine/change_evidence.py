@@ -23,11 +23,16 @@ unchanged. Nothing here executes PR code: Git reads commits/diff as data only.
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from .runtime_paths import is_runtime_output
 
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
@@ -134,16 +139,15 @@ def trusted_pr_diff(root: Any, base_sha: str, head_sha: str
     textconv are disabled so no PR-controlled command runs. ok=False on any Git
     failure (the caller treats that as uncertain, never a trustworthy PASS)."""
     root = Path(root)
-    rc, diff = _git(root, "diff", "--no-ext-diff", "--no-textconv",
+    rc, diff = _git(root, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv",
                     "--find-renames", "--binary", base_sha, head_sha)
     if rc != 0:
         return "", [], False
     rc2, names = _git(root, "diff", "--no-ext-diff", "--no-textconv",
-                      "--find-renames", "--name-only", base_sha, head_sha)
+                      "--no-renames", "--name-only", "-z", base_sha, head_sha)
     if rc2 != 0:
         return diff, [], False
-    files = sorted({ln.strip().replace("\\", "/")
-                    for ln in names.splitlines() if ln.strip()})
+    files = sorted({name for name in names.split("\0") if name})
     return diff, files, True
 
 
@@ -182,3 +186,67 @@ def build_trusted_change_evidence(root: Any,
         return out
     out.update(ok=True, files=files, diff=diff, provenance="trusted-pr")
     return out
+
+
+def _worktree_entry(path: Path, tracked: bool) -> bytes:
+    """Hash the actual file, independent of Git's stat cache. Never follow a link."""
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        if tracked:  # tracked deletion, still present in the index
+            return b"deleted"
+        raise
+    digest = hashlib.sha256()
+    if stat.S_ISLNK(before.st_mode):
+        digest.update(os.fsencode(os.readlink(path)))
+    elif stat.S_ISREG(before.st_mode):
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    else:
+        raise ValueError("unsupported working-tree entry")
+    after = path.lstat()
+    if (before.st_ino, before.st_size, before.st_mode, before.st_mtime_ns) != (
+            after.st_ino, after.st_size, after.st_mode, after.st_mtime_ns):
+        raise ValueError("unstable working-tree file")
+    return str(before.st_mode).encode() + b":" + digest.digest()
+
+
+def git_provenance(root: Path, runtime_root: Optional[Path] = None) -> tuple[str, str]:
+    """Bind HEAD, index stages and actual bytes of Git-visible project inputs."""
+    def git(*args: str) -> bytes:
+        return subprocess.run(["git", "-C", str(root), *args], env=_git_env(), check=True,
+                              capture_output=True, timeout=30).stdout
+
+    try:
+        root = root.resolve()
+        commit = git("rev-parse", "--verify", "HEAD").strip()
+        index = {}
+        for row in git("ls-files", "--stage", "-z", "--", ".").split(b"\0"):
+            if row:
+                entry, name = row.split(b"\t", 1)
+                if not entry.endswith(b" 0"):
+                    raise ValueError("unmerged index")
+                index[name] = entry
+        others = git("ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+        names = set(index).union(filter(None, others.split(b"\0")))
+        runtime = (runtime_root or root).resolve()
+        digest = hashlib.sha256(b"aegis-worktree-v2\0" + commit + b"\0")
+        checked = set()
+        for name in sorted(names):
+            rel = os.fsdecode(name)
+            path = root / rel
+            if is_runtime_output(rel) or (runtime != root and path.is_relative_to(runtime)
+                                          and is_runtime_output(path.relative_to(runtime))):
+                continue
+            if path.parent not in checked:
+                if not path.is_relative_to(root) or path.parent.resolve() != path.parent:
+                    raise ValueError("redirected working-tree path")
+                checked.add(path.parent)
+            value = _worktree_entry(path, name in index)
+            digest.update(name + b"\0" + index.get(name, b"untracked") + b"\0" + value + b"\0")
+        return commit.decode("ascii"), digest.hexdigest()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        logging.getLogger(__name__).error("Cannot establish baseline Git provenance (%s)",
+                                          type(exc).__name__)
+        return "", ""

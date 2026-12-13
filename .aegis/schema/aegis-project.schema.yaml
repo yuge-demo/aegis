@@ -296,6 +296,18 @@ fields:
                 required: false
                 default: []
                 items: {type: string, min_length: 1}
+              dynamic_sql_acks:
+                # 2026-12-03: per-statement acknowledgement for dynamic-by-design SQL
+                # (e.g. code-generator CREATE TABLE ${tableName}). Format: "file:sql_id"
+                # (file = project-root-relative path with '/' separators). A matched
+                # UNKNOWN-eligible finding stays visible as classification=ACK_DYNAMIC
+                # but is NOT counted into unknown_count (F-38 single counting source
+                # counts UNKNOWN only). Narrow, additive, optional extension;
+                # schema_version stays 1. Default [] = fail-closed unchanged.
+                type: list
+                required: false
+                default: []
+                items: {type: string, min_length: 3}
           health:
             type: map
             required: false

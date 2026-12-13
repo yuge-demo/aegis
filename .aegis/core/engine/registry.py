@@ -17,8 +17,9 @@ checker does not write (no ARTIFACT_MISSING -> BLOCKED on the real main chain).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
 
 from .artifact_paths import ARTIFACT_RELPATHS
 
@@ -39,13 +40,14 @@ class CheckerSpec:
     adopted_registry_relpath: Optional[str] = None
     description: str = ""
 
-    def applicable(self, technology: Dict[str, Any]) -> bool:
+    def applicable(self, technology: Mapping[str, Any]) -> bool:
         if self.requires_technology is None:
             return True
         tech = technology.get(self.requires_technology) or {}
-        if isinstance(tech, dict):
+        if isinstance(tech, Mapping):
             return bool(tech.get("enabled", False))
-        return bool(tech)
+        # Other callers may supply a technology flag or a typed settings object.
+        return bool(getattr(tech, "enabled", tech))
 
 
 class CheckerRegistry:
@@ -67,7 +69,7 @@ class CheckerRegistry:
     def all(self) -> List[CheckerSpec]:
         return list(self._specs.values())
 
-    def applicable(self, technology: Dict[str, Any]) -> List[CheckerSpec]:
+    def applicable(self, technology: Mapping[str, Any]) -> List[CheckerSpec]:
         return [s for s in self._specs.values() if s.applicable(technology)]
 
     def __len__(self) -> int:

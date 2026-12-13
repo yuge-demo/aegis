@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """AEGIS v1.1 R5 — local Hook / CI gate contract tests (code-level).
 
-Verifies the local pre-commit hook actually invokes the unified engine,
-propagates its exit code verbatim (PASS allowed; FAIL/BLOCKED/UNKNOWN/approval
-block the commit), has no silent bypass, feeds the staged change as risk
-evidence, and that the installer never overwrites an existing user hook.
+Verifies the local pre-commit hook invokes the unified engine, reports its
+outcomes as advisory, feeds the staged change as risk evidence, and that the
+installer never overwrites an existing user hook. Setup errors remain blocking.
 Verifies the CI template runs the unified full-domain entry fail-closed with
 traceable evidence upload and a stable required-status-check job name.
 
-Hook exit-code propagation is tested with a stub aegis.py (deterministic gate
-codes); the real engine end-to-end hook run is exercised in the regression step.
+Hook result handling is tested with a stub aegis.py (deterministic gate codes).
 GitHub server-side protection is READ-ONLY reported separately (no auth here).
 """
 import os
@@ -97,21 +95,24 @@ class TestHookContract(unittest.TestCase):
     def test_pass_allows_commit(self):
         self.assertEqual(self._run_hook("0").returncode, 0)
 
-    def test_fail_blocks_commit(self):
-        self.assertEqual(self._run_hook("2").returncode, 2)
+    def test_fail_is_visible_but_does_not_block_commit(self):
+        proc = self._run_hook("2")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("advisory", proc.stderr)
 
-    def test_blocked_blocks_commit(self):
-        self.assertEqual(self._run_hook("3").returncode, 3)
+    def test_blocked_is_advisory(self):
+        self.assertEqual(self._run_hook("3").returncode, 0)
 
-    def test_unknown_blocks_commit(self):
+    def test_unknown_is_advisory(self):
         # UNKNOWN maps to exit 3 in the unified gate contract
-        self.assertEqual(self._run_hook("3").returncode, 3)
+        self.assertEqual(self._run_hook("3").returncode, 0)
 
-    def test_approval_required_blocks_commit(self):
-        self.assertEqual(self._run_hook("4").returncode, 4)
+    def test_approval_required_is_advisory(self):
+        self.assertEqual(self._run_hook("4").returncode, 0)
 
-    def test_no_silent_bypass_on_fail(self):
-        self.assertEqual(self._run_hook("2").returncode, 2)  # empty stage too
+    def test_advisory_failure_is_not_silent(self):
+        proc = self._run_hook("2")
+        self.assertIn("2", proc.stderr)
 
     def test_missing_config_blocks(self):
         (self.project / ".aegis" / "aegis-project.yaml").unlink()
@@ -126,6 +127,11 @@ class TestHookContract(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertTrue(self.record.exists())
         self.assertIn("benign.txt", self.record.read_text(encoding="utf-8"))
+
+    def test_git_evidence_failure_blocks_before_the_engine_runs(self):
+        proc = self._run_hook("0", env_extra={"GIT_INDEX_FILE": str(self.root)})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.record.exists())
 
 
 class TestInstallerProtectsUserHook(unittest.TestCase):

@@ -25,6 +25,16 @@ Before extracting code, compare semantics, invariants and reasons to change.
 Do not merge similar-looking but independent domain rules.
 Do not copy an existing business rule without a documented reason.
 
+## Reuse Before Create
+Before adding any private helper method or utility class, search for an existing
+equivalent first (name and signature, across modules), then decide: reuse the
+existing one, sink it into a shared utility owner, or create new with a stated
+reason why the first two fail.
+The quality checker reports a DUPLICATE_HELPER signal when the same private
+method signature (name and arity) appears in more than one class. Treat it as
+a review prompt for reuse, not a mechanical merge order: similar-looking but
+independent domain rules stay separate (see DRY above).
+
 ## Abstraction and wrappers
 Before adding Service, Helper, Factory, Adapter, Facade, Wrapper, Hook, Manager or Registry, state its responsibility.
 Valid reasons: policy, validation, transformation, external isolation, stable contract, lifecycle/resource management,

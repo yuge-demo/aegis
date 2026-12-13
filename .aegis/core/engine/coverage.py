@@ -40,7 +40,7 @@ CHECKER_SCOPE_SUFFIXES: Dict[str, frozenset] = {
                         ".java", ".js", ".jsx", ".mjs", ".cjs",
                         ".ts", ".tsx", ".mts", ".cts", ".py"}),
     # health analyzes only languages with a registered analyzer.
-    "health": frozenset({".java", ".vue", ".ts", ".tsx", ".mts", ".cts",
+    "health": frozenset({".py", ".java", ".vue", ".ts", ".tsx", ".mts", ".cts",
                          ".js", ".jsx", ".mjs", ".cjs"}),
     # quality change-coupling discovers source by module kind (union of kinds).
     "quality": frozenset({".java", ".vue", ".js", ".jsx", ".ts", ".tsx", ".py",
@@ -98,8 +98,9 @@ def primary_applicable_paths(checker_id: str, manifest: Dict[str, Any]) -> List[
     """
     basenames = CHECKER_SCOPE_BASENAMES.get(checker_id, frozenset())
     if checker_id == "mapper":
+        explicit = set(manifest.get("mapper_targets", []))
         return sorted(f.get("path", "") for f in manifest.get("files", [])
-                      if _is_mapper_primary_target(f.get("path", "")))
+                      if f.get("path") in explicit or _is_mapper_primary_target(f.get("path", "")))
     suffixes = CHECKER_PRIMARY_SUFFIXES.get(
         checker_id, CHECKER_SCOPE_SUFFIXES.get(checker_id, frozenset()))
     out = []
@@ -180,6 +181,7 @@ def verify_scan_coverage(checker_id: str,
         scanned_paths = []
 
     covered: List[str] = []
+    seen = set()
     for p in scanned_paths:
         if not _is_safe_relpath(p):
             add("SCAN_PATH_TRAVERSAL", str(p))
@@ -193,6 +195,10 @@ def verify_scan_coverage(checker_id: str,
         if not _in_scope(checker_id, p):
             add("SCAN_PATH_OUT_OF_SCOPE", p)
             continue
+        if p in seen:
+            add("SCAN_PATH_DUPLICATE", p)
+            continue
+        seen.add(p)
         covered.append(p)
     # reported count must agree with the reported path list
     if paths_valid and scanned_count != len(scanned_paths):

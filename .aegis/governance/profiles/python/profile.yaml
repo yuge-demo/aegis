@@ -1,0 +1,20 @@
+profile:
+  name: python
+  version: "1.0.0"
+  language: Python 3
+  test_framework: unittest or pytest
+  min_tool_versions:
+    python: "3.10"
+health:
+  analyzer: python
+  extensions: [".py"]
+  parsing: "Read source bytes with the running interpreter's AST, without importing the project."
+  review_signals:
+    file_lines: 800
+    function_lines: 100
+    complexity: 15
+    parameters: 5
+  semantics: >
+    Review an exceeded threshold. Count positional, keyword-only and variadic parameters.
+    Count branches inside each function separately from nested functions and classes.
+    Parse errors prevent a successful health scan. No tests are run by this analyzer.

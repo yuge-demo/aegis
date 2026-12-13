@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from core.engine import source_pipeline as sp
-from core.engine.artifact import stamp_artifact, write_artifact_atomic, _runtime_base
+from core.engine.artifact import stamp_artifact, write_artifact_atomic, runtime_base, run_artifact_relpath
 from core.engine.registry import full_registry
 from core.engine.result import CheckerOutcome, GateState, aggregate_gate
 from core.engine.source_adapter import build_source_manifest, scan_integrity_block
@@ -74,7 +74,7 @@ def _valid_artifact(cid: str, manifest: Dict[str, Any], src: Path, core: Path,
     report = stamp_artifact(report, run_id=run_id, project_id=project_id,
                             checker_id=cid, execution_status="COMPLETED",
                             exit_code=0, scanned_files=scan_count)
-    write_artifact_atomic(core, spec.artifact_relpath, report)
+    write_artifact_atomic(core, run_artifact_relpath(run_id, spec.artifact_relpath), report)
     return report
 
 
@@ -165,7 +165,7 @@ class TestSourcePipelineIntegration(unittest.TestCase):
         # tamper one artifact's manifest digest (replay/foreign manifest)
         spec = _REG.get("arch")
         assert spec is not None and spec.artifact_relpath
-        p = _runtime_base(self.core) / spec.artifact_relpath
+        p = runtime_base(self.core) / run_artifact_relpath(self.run_id, spec.artifact_relpath)
         import json
         data = json.loads(p.read_text(encoding="utf-8"))
         data["source_integrity"]["source_manifest_digest"] = "sm:sha256:" + "0" * 64
